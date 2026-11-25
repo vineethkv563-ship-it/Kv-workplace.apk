@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <cache-path name="reports" path="reports/" />
+    <cache-path name="camera_captures" path="camera_captures/" />
+    <files-path name="exported_reports" path="reports/" />
+    <files-path name="housekeeping_photos" path="housekeeping_photos/" />
+</paths>

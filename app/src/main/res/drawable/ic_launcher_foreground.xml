@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Outer Architectural Hexagonal Shield Frame inside 66dp safe zone -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M54,23 L80,38 L80,70 L54,85 L28,70 L28,38 Z"
+        android:strokeWidth="3.2"
+        android:strokeColor="#3B82F6"
+        android:strokeLineJoin="round" />
+
+    <!-- Subtle inner highlight accent -->
+    <path
+        android:fillColor="#162344"
+        android:pathData="M54,26.5 L77,39.8 L77,68.2 L54,81.5 L31,68.2 L31,39.8 Z" />
+
+    <!-- Bold Geometric Monogram Letter K (Ice White) -->
+    <path
+        android:fillColor="#F8FAFC"
+        android:pathData="M35.5,41 L41.5,41 L41.5,52.2 L50.8,41 L57.5,41 L46.6,53.6 L57.8,67 L50.8,67 L41.5,55.5 L41.5,67 L35.5,67 Z" />
+
+    <!-- Bold Geometric Monogram Letter V (Luminous Cobalt-Ice) -->
+    <path
+        android:fillColor="#60A5FA"
+        android:pathData="M55.2,41 L61.5,41 L66.6,58.8 L71.7,41 L77.8,41 L69.6,67 L63.5,67 Z" />
+</vector>

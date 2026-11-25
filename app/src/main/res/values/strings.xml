@@ -1,0 +1,27 @@
+<resources>
+    <string name="app_name">KV Workplace</string>
+    <string name="app_tagline">Controlled Work Launcher &amp; Enterprise Workforce Control</string>
+    <string name="portal_employee">Employee Portal</string>
+    <string name="portal_admin">Admin Console</string>
+    <string name="sign_in_cta">Authenticate Session</string>
+    <string name="employee_id_label">Employee ID</string>
+    <string name="admin_username_label">Admin Username</string>
+    <string name="password_label">Access Credential</string>
+    <string name="server_url_label">Backend API Endpoint</string>
+    <string name="nav_launcher">Launcher</string>
+    <string name="nav_shift">Shift</string>
+    <string name="nav_calls">Calls</string>
+    <string name="nav_security">Security</string>
+    <string name="nav_overview">Overview</string>
+    <string name="nav_workforce">Staff &amp; Apps</string>
+    <string name="nav_location_admin">Location</string>
+    <string name="nav_reports">Reports</string>
+    <string name="clock_in">Start Shift</string>
+    <string name="clock_out">End Shift</string>
+    <string name="pause_break">Start Break</string>
+    <string name="resume_shift">Resume Shift</string>
+    <string name="sync_now">Sync Queue</string>
+    <string name="export_xlsx">Export Excel (.xlsx)</string>
+    <string name="export_csv">Export CSV</string>
+    <string name="dpc_receiver_description">KV Workplace Device Policy Controller locks the device to approved corporate apps and blocks personal apps and system home escape until staff logout.</string>
+</resources>

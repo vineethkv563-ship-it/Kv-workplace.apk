@@ -1,0 +1,66 @@
+package com.example.data.remote
+
+import com.squareup.moshi.Moshi
+import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
+import okhttp3.OkHttpClient
+import okhttp3.logging.HttpLoggingInterceptor
+import retrofit2.Response
+import retrofit2.Retrofit
+import retrofit2.converter.moshi.MoshiConverterFactory
+import retrofit2.http.Body
+import retrofit2.http.GET
+import retrofit2.http.Header
+import retrofit2.http.POST
+import java.util.concurrent.TimeUnit
+
+interface OfficeOsApiService {
+
+    @GET("api/v1/health")
+    suspend fun checkHealth(): Response<HealthResponseDto>
+
+    @POST("api/v1/auth/login")
+    suspend fun login(@Body request: LoginRequestDto): Response<LoginResponseDto>
+
+    @POST("api/v1/sync/batch")
+    suspend fun syncBatch(
+        @Header("Authorization") bearerToken: String,
+        @Body payload: SyncBatchRequestDto
+    ): Response<SyncBatchResponseDto>
+}
+
+object OfficeOsApiFactory {
+
+    private val moshi: Moshi = Moshi.Builder()
+        .addLast(KotlinJsonAdapterFactory())
+        .build()
+
+    fun create(baseUrl: String): OfficeOsApiService {
+        val safeBaseUrl = runCatching {
+            val trimmed = baseUrl.trim()
+            val withScheme = if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
+                trimmed
+            } else {
+                "https://$trimmed"
+            }
+            if (withScheme.endsWith("/")) withScheme else "$withScheme/"
+        }.getOrDefault("http://10.0.2.2:4000/")
+
+        val logging = HttpLoggingInterceptor().apply {
+            level = HttpLoggingInterceptor.Level.BASIC
+        }
+
+        val okHttp = OkHttpClient.Builder()
+            .connectTimeout(6, TimeUnit.SECONDS)
+            .readTimeout(10, TimeUnit.SECONDS)
+            .writeTimeout(10, TimeUnit.SECONDS)
+            .addInterceptor(logging)
+            .build()
+
+        return Retrofit.Builder()
+            .baseUrl(safeBaseUrl)
+            .client(okHttp)
+            .addConverterFactory(MoshiConverterFactory.create(moshi))
+            .build()
+            .create(OfficeOsApiService::class.java)
+    }
+}

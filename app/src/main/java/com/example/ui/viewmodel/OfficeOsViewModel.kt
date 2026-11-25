@@ -1,0 +1,910 @@
+package com.example.ui.viewmodel
+
+import android.content.Intent
+import android.net.Uri
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.viewModelScope
+import com.example.data.local.AllowedAppEntity
+import com.example.data.local.AttendanceSessionEntity
+import com.example.data.local.CallDurationEntity
+import com.example.data.local.EmployeeEntity
+import com.example.data.local.GeofenceSiteEntity
+import com.example.data.local.LocationPingEntity
+import com.example.data.local.ManagedDeviceEntity
+import com.example.data.local.SecurityAuditEntity
+import com.example.data.local.SessionPreferences
+import com.example.data.local.SupervisorDeploymentEntity
+import com.example.data.local.UserRole
+import com.example.data.repository.AuthResult
+import com.example.data.repository.OfficeOsRepository
+import com.example.device.CallDurationMonitor
+import com.example.device.DevicePostureSnapshot
+import com.example.device.TelephonyMonitorState
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
+
+data class OfficeOsUiState(
+    val isLoading: Boolean = true,
+    val currentUser: EmployeeEntity? = null,
+    val savedStaffEmployee: EmployeeEntity? = null,
+    val preferences: SessionPreferences = SessionPreferences(),
+    val activeSession: AttendanceSessionEntity? = null,
+    val myAttendance: List<AttendanceSessionEntity> = emptyList(),
+    val myCallLogs: List<CallDurationEntity> = emptyList(),
+    val supervisors: List<SupervisorDeploymentEntity> = emptyList(),
+    val allowedApps: List<AllowedAppEntity> = emptyList(),
+    val allEmployees: List<EmployeeEntity> = emptyList(),
+    val allAttendance: List<AttendanceSessionEntity> = emptyList(),
+    val allLocationPings: List<LocationPingEntity> = emptyList(),
+    val allCallLogs: List<CallDurationEntity> = emptyList(),
+    val geofenceSites: List<GeofenceSiteEntity> = emptyList(),
+    val managedDevices: List<ManagedDeviceEntity> = emptyList(),
+    val auditLogs: List<SecurityAuditEntity> = emptyList(),
+    val pendingSyncCount: Int = 0,
+    val devicePosture: DevicePostureSnapshot? = null,
+    val telephonyState: TelephonyMonitorState = TelephonyMonitorState(),
+    val activeDialerCallStartMs: Long? = null,
+    val activeDialerCategory: String = "CLIENT",
+    val activeDialerDirection: String = "OUTBOUND",
+    val nowMillis: Long = System.currentTimeMillis(),
+    val isBusy: Boolean = false,
+    val authError: String? = null,
+    val statusBanner: String? = null,
+    val backendHealthStatus: String? = null,
+    val pendingShareIntent: Intent? = null,
+    val isKeystoreBacked: Boolean = false
+)
+
+private data class CoreRecordsBundle(
+    val employees: List<EmployeeEntity>,
+    val attendance: List<AttendanceSessionEntity>,
+    val locations: List<LocationPingEntity>,
+    val calls: List<CallDurationEntity>,
+    val sites: List<GeofenceSiteEntity>,
+    val devices: List<ManagedDeviceEntity>,
+    val audits: List<SecurityAuditEntity>,
+    val pendingSync: Int,
+    val supervisors: List<SupervisorDeploymentEntity>,
+    val allowedApps: List<AllowedAppEntity>
+)
+
+private data class TransientUiState(
+    val isBusy: Boolean = false,
+    val authError: String? = null,
+    val statusBanner: String? = null,
+    val backendHealthStatus: String? = null,
+    val pendingShareIntent: Intent? = null,
+    val activeDialerCallStartMs: Long? = null,
+    val activeDialerCategory: String = "CLIENT",
+    val activeDialerDirection: String = "OUTBOUND"
+)
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class OfficeOsViewModel(
+    private val repository: OfficeOsRepository,
+    private val callDurationMonitor: CallDurationMonitor
+) : ViewModel() {
+
+    private val transientState = MutableStateFlow(TransientUiState())
+    // Ticks once per minute for shift-window/SLA checks; live stopwatch text uses an isolated leaf composable
+    // so the full screen tree NEVER recomposes every second.
+    private val minuteTicker = MutableStateFlow(System.currentTimeMillis())
+    // Cached once and refreshed only on explicit compliance scan (never called inside combine).
+    private val devicePostureState = MutableStateFlow(repository.inspectDevicePosture())
+    private val keystoreBackedFlag: Boolean = repository.isKeystoreHardwareAvailable()
+
+    private val activeUserIdFlow = repository.sessionPreferencesFlow
+        .map { it.activeUserId }
+        .distinctUntilChanged()
+
+    private val activeSessionFlow = activeUserIdFlow.flatMapLatest { userId ->
+        if (userId == null) flowOf(null) else repository.observeActiveSession(userId)
+    }.distinctUntilChanged()
+
+    private val myAttendanceFlow = activeUserIdFlow.flatMapLatest { userId ->
+        if (userId == null) flowOf(emptyList()) else repository.observeEmployeeAttendance(userId)
+    }.distinctUntilChanged()
+
+    private val myCallsFlow = activeUserIdFlow.flatMapLatest { userId ->
+        if (userId == null) flowOf(emptyList()) else repository.observeEmployeeCallLogs(userId)
+    }.distinctUntilChanged()
+
+    private val coreRecordsFlow = combine(
+        combine(
+            repository.allEmployeesFlow.distinctUntilChanged(),
+            repository.allAttendanceFlow.distinctUntilChanged(),
+            repository.allLocationPingsFlow.distinctUntilChanged(),
+            repository.allCallLogsFlow.distinctUntilChanged()
+        ) { employees, attendance, locations, calls ->
+            listOf(employees, attendance, locations, calls)
+        },
+        combine(
+            repository.geofenceSitesFlow.distinctUntilChanged(),
+            repository.allDevicesFlow.distinctUntilChanged(),
+            repository.auditLogsFlow.distinctUntilChanged(),
+            repository.pendingSyncCountFlow.distinctUntilChanged()
+        ) { sites, devices, audits, pendingSync ->
+            listOf(sites, devices, audits, pendingSync)
+        },
+        combine(
+            repository.allSupervisorsFlow.distinctUntilChanged(),
+            repository.allowedWorkAppsFlow.distinctUntilChanged()
+        ) { supervisors, apps ->
+            supervisors to apps
+        }
+    ) { first, second, (supervisors, apps) ->
+        @Suppress("UNCHECKED_CAST")
+        CoreRecordsBundle(
+            employees = first[0] as List<EmployeeEntity>,
+            attendance = first[1] as List<AttendanceSessionEntity>,
+            locations = first[2] as List<LocationPingEntity>,
+            calls = first[3] as List<CallDurationEntity>,
+            sites = second[0] as List<GeofenceSiteEntity>,
+            devices = second[1] as List<ManagedDeviceEntity>,
+            audits = second[2] as List<SecurityAuditEntity>,
+            pendingSync = second[3] as Int,
+            supervisors = supervisors,
+            allowedApps = apps
+        )
+    }.distinctUntilChanged()
+
+    private val employeePersonalFlow = combine(
+        activeSessionFlow,
+        myAttendanceFlow,
+        myCallsFlow
+    ) { active, myAtt, myCalls ->
+        PersonalSnapshot(active, myAtt, myCalls)
+    }.distinctUntilChanged()
+
+    private val auxStateFlow = combine(
+        transientState,
+        minuteTicker,
+        devicePostureState
+    ) { transient, now, posture ->
+        Triple(transient, now, posture)
+    }
+
+    val uiState: StateFlow<OfficeOsUiState> = combine(
+        repository.sessionPreferencesFlow.distinctUntilChanged(),
+        employeePersonalFlow,
+        coreRecordsFlow,
+        callDurationMonitor.state,
+        auxStateFlow
+    ) { prefs, personal, core, telephony, (transient, now, posture) ->
+        // Resolve currentUser synchronously in the same combine frame so there is NEVER
+        // a transient (isLoading = false, currentUser = null) frame that triggers launcher exit flicker.
+        val resolvedUser = prefs.activeUserId?.let { activeId ->
+            core.employees.firstOrNull { it.id == activeId }
+        }
+        val stillBootstrapping = core.employees.isEmpty()
+
+        val savedStaff = prefs.savedStaffUserId?.let { savedId ->
+            core.employees.firstOrNull { it.id == savedId }
+        } ?: prefs.savedStaffEmployeeCode?.let { savedCode ->
+            core.employees.firstOrNull { it.employeeCode.equals(savedCode, ignoreCase = true) }
+        }
+        OfficeOsUiState(
+            isLoading = stillBootstrapping,
+            currentUser = resolvedUser,
+            savedStaffEmployee = savedStaff,
+            preferences = prefs,
+            activeSession = personal.activeSession,
+            myAttendance = personal.attendance,
+            myCallLogs = personal.calls,
+            supervisors = core.supervisors,
+            allowedApps = core.allowedApps,
+            allEmployees = core.employees,
+            allAttendance = core.attendance,
+            allLocationPings = core.locations,
+            allCallLogs = core.calls,
+            geofenceSites = core.sites,
+            managedDevices = core.devices,
+            auditLogs = core.audits,
+            pendingSyncCount = core.pendingSync,
+            devicePosture = posture,
+            telephonyState = telephony,
+            activeDialerCallStartMs = transient.activeDialerCallStartMs,
+            activeDialerCategory = transient.activeDialerCategory,
+            activeDialerDirection = transient.activeDialerDirection,
+            nowMillis = now,
+            isBusy = transient.isBusy,
+            authError = transient.authError,
+            statusBanner = transient.statusBanner,
+            backendHealthStatus = transient.backendHealthStatus,
+            pendingShareIntent = transient.pendingShareIntent,
+            isKeystoreBacked = keystoreBackedFlag
+        )
+    }
+        .distinctUntilChanged()
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5000),
+            initialValue = OfficeOsUiState(isLoading = true)
+        )
+
+    init {
+        viewModelScope.launch {
+            repository.ensureBootstrapData()
+        }
+        viewModelScope.launch {
+            while (true) {
+                delay(60_000L)
+                minuteTicker.value = System.currentTimeMillis()
+            }
+        }
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        callDurationMonitor.stopMonitoring()
+    }
+
+    fun clearAuthError() {
+        transientState.value = transientState.value.copy(authError = null)
+    }
+
+    fun clearStatusBanner() {
+        transientState.value = transientState.value.copy(statusBanner = null)
+    }
+
+    fun showStatus(message: String) {
+        transientState.value = transientState.value.copy(statusBanner = message)
+    }
+
+    fun consumeShareIntent() {
+        transientState.value = transientState.value.copy(pendingShareIntent = null)
+    }
+
+    fun signIn(identifier: String, password: String, portalRole: String) {
+        viewModelScope.launch {
+            transientState.value = transientState.value.copy(isBusy = true, authError = null)
+            when (val result = repository.authenticate(identifier, password, portalRole)) {
+                is AuthResult.Success -> {
+                    val banner = when (portalRole) {
+                        UserRole.ADMIN -> "Signed in to KV Workplace Admin Console"
+                        UserRole.SUPERVISOR -> "Signed in to Supervisor Walkthrough Dashboard"
+                        else -> "App login saved for ${result.employee.fullName}. Tap Shift Login inside the app to launch Work Mode."
+                    }
+                    transientState.value = transientState.value.copy(
+                        isBusy = false,
+                        authError = null,
+                        statusBanner = banner
+                    )
+                }
+
+                is AuthResult.Error -> {
+                    transientState.value = transientState.value.copy(
+                        isBusy = false,
+                        authError = result.message
+                    )
+                }
+            }
+        }
+    }
+
+    fun shiftLoginSavedStaff() {
+        viewModelScope.launch {
+            transientState.value = transientState.value.copy(isBusy = true, authError = null)
+            when (val result = repository.shiftLoginWithSavedAccount()) {
+                is AuthResult.Success -> {
+                    transientState.value = transientState.value.copy(
+                        isBusy = false,
+                        authError = null,
+                        statusBanner = "Shift started • KV Workplace Launcher active"
+                    )
+                }
+
+                is AuthResult.Error -> {
+                    transientState.value = transientState.value.copy(
+                        isBusy = false,
+                        authError = result.message
+                    )
+                }
+            }
+        }
+    }
+
+    fun shiftLogout(onCompleted: () -> Unit = {}) {
+        val user = uiState.value.currentUser
+        val actor = user?.employeeCode ?: "UNKNOWN"
+        callDurationMonitor.stopMonitoring()
+        viewModelScope.launch {
+            repository.shiftLogout(actor, user)
+            transientState.value = TransientUiState(
+                statusBanner = "Shift logged out. Returned to normal UI."
+            )
+            onCompleted()
+        }
+    }
+
+    fun forgetSavedStaffAccount() {
+        val actor = uiState.value.savedStaffEmployee?.employeeCode ?: "STAFF"
+        viewModelScope.launch {
+            repository.forgetSavedStaffAccount(actor)
+            transientState.value = transientState.value.copy(
+                authError = null,
+                statusBanner = "Saved staff credentials cleared. Enter a new Employee ID."
+            )
+        }
+    }
+
+    fun signOut() {
+        val actor = uiState.value.currentUser?.employeeCode ?: "UNKNOWN"
+        callDurationMonitor.stopMonitoring()
+        viewModelScope.launch {
+            repository.signOut(actor)
+            transientState.value = TransientUiState(statusBanner = "Session locked and exited KV Workplace Launcher.")
+        }
+    }
+
+    fun acceptByodPrivacyConsent() {
+        val user = uiState.value.currentUser ?: return
+        viewModelScope.launch {
+            repository.acceptPrivacyConsent(user)
+            transientState.value = transientState.value.copy(
+                statusBanner = "BYOD workplace policy accepted."
+            )
+        }
+    }
+
+    fun clockIn() {
+        val user = uiState.value.currentUser ?: return
+        viewModelScope.launch {
+            transientState.value = transientState.value.copy(isBusy = true)
+            val res = repository.clockIn(user)
+            transientState.value = transientState.value.copy(
+                isBusy = false,
+                statusBanner = res.fold(
+                    onSuccess = { "Shift started. KV Workplace Launcher active." },
+                    onFailure = { it.message ?: "Unable to start shift." }
+                )
+            )
+        }
+    }
+
+    fun toggleBreak() {
+        val user = uiState.value.currentUser ?: return
+        viewModelScope.launch {
+            val res = repository.toggleBreak(user)
+            transientState.value = transientState.value.copy(
+                statusBanner = res.fold(
+                    onSuccess = {
+                        if (it.status == "ON_BREAK") "Break started. Shift timer paused."
+                        else "Shift resumed. Break logged (${it.breakMinutes}m total)."
+                    },
+                    onFailure = { it.message ?: "Unable to update break." }
+                )
+            )
+        }
+    }
+
+    fun clockOut() {
+        val user = uiState.value.currentUser ?: return
+        viewModelScope.launch {
+            transientState.value = transientState.value.copy(isBusy = true)
+            val res = repository.clockOut(user)
+            transientState.value = transientState.value.copy(
+                isBusy = false,
+                statusBanner = res.fold(
+                    onSuccess = { "Shift completed and queued for sync." },
+                    onFailure = { it.message ?: "Unable to end shift." }
+                )
+            )
+        }
+    }
+
+    fun captureAdminLocationAudit() {
+        val admin = uiState.value.currentUser ?: return
+        viewModelScope.launch {
+            transientState.value = transientState.value.copy(isBusy = true)
+            val res = repository.captureAdminLocationAudit(admin)
+            transientState.value = transientState.value.copy(
+                isBusy = false,
+                statusBanner = res.fold(
+                    onSuccess = { ping ->
+                        val status = if (ping.withinGeofence) "INSIDE perimeter" else "OUTSIDE perimeter"
+                        "Admin GPS audit captured (${ping.distanceToSiteMeters.toInt()}m • $status)."
+                    },
+                    onFailure = { it.message ?: "Unable to capture GPS fix." }
+                )
+            )
+        }
+    }
+
+    fun logSupervisorCall(supervisor: SupervisorDeploymentEntity) {
+        val actor = uiState.value.currentUser?.employeeCode ?: "PRE_LOGIN_STAFF"
+        viewModelScope.launch {
+            repository.logSupervisorDirectCall(actor, supervisor)
+        }
+    }
+
+    fun logLauncherAppOpened(app: AllowedAppEntity) {
+        val actor = uiState.value.currentUser?.employeeCode ?: "STAFF"
+        viewModelScope.launch {
+            repository.logLauncherAppLaunch(actor, app)
+        }
+    }
+
+    fun toggleAllowedApp(app: AllowedAppEntity, enabled: Boolean) {
+        val adminCode = uiState.value.currentUser?.employeeCode ?: "admin"
+        viewModelScope.launch {
+            repository.setAllowedAppEnabled(adminCode, app, enabled)
+            transientState.value = transientState.value.copy(
+                statusBanner = "${app.displayName} ${if (enabled) "enabled" else "restricted"} in Staff Launcher."
+            )
+        }
+    }
+
+    fun addAllowedApp(
+        displayName: String,
+        description: String,
+        category: String,
+        packageName: String,
+        workingHoursOnly: Boolean
+    ) {
+        val adminCode = uiState.value.currentUser?.employeeCode ?: "admin"
+        viewModelScope.launch {
+            val res = repository.addAllowedWorkApp(
+                adminCode = adminCode,
+                displayName = displayName,
+                description = description,
+                category = category,
+                packageName = packageName,
+                workingHoursOnly = workingHoursOnly
+            )
+            transientState.value = transientState.value.copy(
+                statusBanner = res.fold(
+                    onSuccess = { "Added '${it.displayName}' to approved launcher apps." },
+                    onFailure = { it.message ?: "Unable to add approved application." }
+                )
+            )
+        }
+    }
+
+    fun removeAllowedApp(app: AllowedAppEntity) {
+        val adminCode = uiState.value.currentUser?.employeeCode ?: "admin"
+        viewModelScope.launch {
+            repository.removeAllowedWorkApp(adminCode, app)
+            transientState.value = transientState.value.copy(
+                statusBanner = "Removed '${app.displayName}' from approved launcher apps."
+            )
+        }
+    }
+
+    fun emergencyAdminUnlock(
+        adminIdentifier: String,
+        adminPassword: String,
+        onUnlocked: () -> Unit,
+        onError: (String) -> Unit
+    ) {
+        val activeUser = uiState.value.currentUser
+        callDurationMonitor.stopMonitoring()
+        viewModelScope.launch {
+            val res = repository.emergencyAdminUnlock(
+                adminIdentifier = adminIdentifier,
+                adminPassword = adminPassword,
+                activeEmployee = activeUser
+            )
+            res.fold(
+                onSuccess = { msg ->
+                    transientState.value = TransientUiState(statusBanner = msg)
+                    onUnlocked()
+                },
+                onFailure = { err ->
+                    onError(err.message ?: "Emergency unlock denied.")
+                }
+            )
+        }
+    }
+
+    fun saveSupervisor(
+        existingId: String?,
+        fullName: String,
+        roleTitle: String,
+        department: String,
+        phoneNumber: String,
+        shiftType: String,
+        shiftWindow: String
+    ) {
+        val adminCode = uiState.value.currentUser?.employeeCode ?: "admin"
+        viewModelScope.launch {
+            val res = repository.saveSupervisor(
+                adminCode = adminCode,
+                existingId = existingId,
+                fullName = fullName,
+                roleTitle = roleTitle,
+                department = department,
+                phoneNumber = phoneNumber,
+                shiftType = shiftType,
+                shiftWindow = shiftWindow
+            )
+            transientState.value = transientState.value.copy(
+                statusBanner = res.fold(
+                    onSuccess = { "Updated supervisor deployment for ${it.fullName}." },
+                    onFailure = { it.message ?: "Failed to save supervisor." }
+                )
+            )
+        }
+    }
+
+    fun deleteSupervisor(supervisor: SupervisorDeploymentEntity) {
+        val adminCode = uiState.value.currentUser?.employeeCode ?: "admin"
+        viewModelScope.launch {
+            repository.deleteSupervisor(adminCode, supervisor)
+            transientState.value = transientState.value.copy(
+                statusBanner = "Removed ${supervisor.fullName} from supervisor roster."
+            )
+        }
+    }
+
+    fun toggleNativeTelephonyMonitor(enable: Boolean) {
+        val user = uiState.value.currentUser ?: return
+        if (!enable) {
+            callDurationMonitor.stopMonitoring()
+            transientState.value = transientState.value.copy(
+                statusBanner = "Native call-duration monitor paused."
+            )
+            return
+        }
+        val started = callDurationMonitor.startMonitoring { completed ->
+            viewModelScope.launch {
+                repository.recordCallDuration(
+                    employee = user,
+                    direction = completed.direction,
+                    category = transientState.value.activeDialerCategory,
+                    durationSeconds = completed.durationSeconds,
+                    source = "NATIVE_TELEPHONY",
+                    startedAt = completed.startedAt,
+                    endedAt = completed.endedAt
+                )
+                transientState.value = transientState.value.copy(
+                    statusBanner = "Recorded native ${completed.direction.lowercase()} call duration: ${completed.durationSeconds}s."
+                )
+            }
+        }
+        transientState.value = transientState.value.copy(
+            statusBanner = if (started) {
+                "Native TelephonyManager listener active (duration-only, zero audio)."
+            } else {
+                "Grant Phone State permission to enable native dialer call-duration tracking."
+            }
+        )
+    }
+
+    fun refreshPhoneStatePermission() {
+        callDurationMonitor.refreshPermissionStatus()
+    }
+
+    fun updateDialerMeta(category: String, direction: String) {
+        transientState.value = transientState.value.copy(
+            activeDialerCategory = category,
+            activeDialerDirection = direction
+        )
+    }
+
+    fun startWorkCallSessionTimer() {
+        transientState.value = transientState.value.copy(
+            activeDialerCallStartMs = System.currentTimeMillis(),
+            statusBanner = "Work call duration timer active."
+        )
+    }
+
+    fun finishWorkCallSessionTimer() {
+        val user = uiState.value.currentUser ?: return
+        val startedAt = transientState.value.activeDialerCallStartMs ?: return
+        val endedAt = System.currentTimeMillis()
+        val durationSec = ((endedAt - startedAt) / 1000L).coerceAtLeast(1L)
+        val category = transientState.value.activeDialerCategory
+        val direction = transientState.value.activeDialerDirection
+
+        transientState.value = transientState.value.copy(activeDialerCallStartMs = null)
+        viewModelScope.launch {
+            repository.recordCallDuration(
+                employee = user,
+                direction = direction,
+                category = category,
+                durationSeconds = durationSec,
+                source = "WORK_DIALER",
+                startedAt = startedAt,
+                endedAt = endedAt
+            )
+            transientState.value = transientState.value.copy(
+                statusBanner = "Logged work call duration (${durationSec}s • $category)."
+            )
+        }
+    }
+
+    fun rescanDeviceCompliance() {
+        val user = uiState.value.currentUser ?: return
+        viewModelScope.launch {
+            val device = repository.recordDevicePosture(user)
+            devicePostureState.value = repository.inspectDevicePosture()
+            transientState.value = transientState.value.copy(
+                statusBanner = "Compliance scan complete: ${device.complianceStatus}."
+            )
+        }
+    }
+
+    fun updateServerUrl(url: String) {
+        viewModelScope.launch {
+            repository.updateServerUrl(url)
+            transientState.value = transientState.value.copy(
+                statusBanner = "Updated backend URL to $url"
+            )
+        }
+    }
+
+    fun testBackendConnection() {
+        viewModelScope.launch {
+            transientState.value = transientState.value.copy(isBusy = true)
+            val result = repository.testBackendConnection()
+            transientState.value = transientState.value.copy(
+                isBusy = false,
+                backendHealthStatus = result.fold(
+                    onSuccess = { it },
+                    onFailure = { "Offline-first mode: ${it.message ?: "Server unreachable"}" }
+                )
+            )
+        }
+    }
+
+    fun syncNow() {
+        repository.triggerImmediateSync()
+        transientState.value = transientState.value.copy(
+            statusBanner = "Triggered WorkManager sync batch."
+        )
+    }
+
+    fun enrollEmployee(
+        employeeCode: String,
+        fullName: String,
+        department: String,
+        designation: String,
+        shiftName: String,
+        shiftStartHour: Int,
+        shiftEndHour: Int,
+        initialPassword: String
+    ) {
+        val adminCode = uiState.value.currentUser?.employeeCode ?: "admin"
+        viewModelScope.launch {
+            val res = repository.enrollEmployee(
+                adminCode = adminCode,
+                employeeCode = employeeCode,
+                fullName = fullName,
+                department = department,
+                designation = designation,
+                shiftName = shiftName,
+                shiftStartHour = shiftStartHour,
+                shiftEndHour = shiftEndHour,
+                initialPassword = initialPassword
+            )
+            transientState.value = transientState.value.copy(
+                statusBanner = res.fold(
+                    onSuccess = { "Enrolled ${it.employeeCode} (${it.fullName}). Ready for staff login." },
+                    onFailure = { it.message ?: "Failed to enroll employee." }
+                )
+            )
+        }
+    }
+
+    fun toggleEmployeeStatus(employee: EmployeeEntity) {
+        val adminCode = uiState.value.currentUser?.employeeCode ?: "admin"
+        viewModelScope.launch {
+            repository.setEmployeeStatus(adminCode, employee, !employee.isActive)
+            transientState.value = transientState.value.copy(
+                statusBanner = "${employee.employeeCode} set to ${if (!employee.isActive) "ACTIVE" else "SUSPENDED"}."
+            )
+        }
+    }
+
+    fun updateGeofenceSite(
+        existingId: String?,
+        name: String,
+        address: String,
+        latitude: Double,
+        longitude: Double,
+        radiusMeters: Double
+    ) {
+        val adminCode = uiState.value.currentUser?.employeeCode ?: "admin"
+        viewModelScope.launch {
+            repository.saveGeofenceSite(
+                adminCode = adminCode,
+                existingId = existingId,
+                name = name,
+                address = address,
+                latitude = latitude,
+                longitude = longitude,
+                radiusMeters = radiusMeters
+            )
+            transientState.value = transientState.value.copy(
+                statusBanner = "Geofence perimeter '$name' updated (${radiusMeters.toInt()}m)."
+            )
+        }
+    }
+
+    fun exportAndShareExcel() {
+        viewModelScope.launch {
+            transientState.value = transientState.value.copy(isBusy = true)
+            val result = repository.generateExcelReportForShare()
+            transientState.value = result.fold(
+                onSuccess = { (file, intent) ->
+                    transientState.value.copy(
+                        isBusy = false,
+                        pendingShareIntent = intent,
+                        statusBanner = "Generated ${file.fileName} (${file.byteSize / 1024} KB • ${file.recordCount} rows)."
+                    )
+                },
+                onFailure = {
+                    transientState.value.copy(
+                        isBusy = false,
+                        statusBanner = "Excel export failed: ${it.message}"
+                    )
+                }
+            )
+        }
+    }
+
+    fun exportAndShareCsv() {
+        viewModelScope.launch {
+            transientState.value = transientState.value.copy(isBusy = true)
+            val result = repository.generateCsvReportForShare()
+            transientState.value = result.fold(
+                onSuccess = { (file, intent) ->
+                    transientState.value.copy(
+                        isBusy = false,
+                        pendingShareIntent = intent,
+                        statusBanner = "Generated ${file.fileName} (${file.recordCount} rows)."
+                    )
+                },
+                onFailure = {
+                    transientState.value.copy(
+                        isBusy = false,
+                        statusBanner = "CSV export failed: ${it.message}"
+                    )
+                }
+            )
+        }
+    }
+
+    fun saveExcelToSafUri(uri: Uri) {
+        viewModelScope.launch {
+            transientState.value = transientState.value.copy(isBusy = true)
+            val res = repository.saveExcelReportToUri(uri)
+            transientState.value = transientState.value.copy(
+                isBusy = false,
+                statusBanner = res.fold(
+                    onSuccess = { bytes -> "Saved Excel workbook (${bytes / 1024} KB) to device storage." },
+                    onFailure = { "Save failed: ${it.message}" }
+                )
+            )
+        }
+    }
+
+    fun saveCsvToSafUri(uri: Uri) {
+        viewModelScope.launch {
+            transientState.value = transientState.value.copy(isBusy = true)
+            val res = repository.saveCsvReportToUri(uri)
+            transientState.value = transientState.value.copy(
+                isBusy = false,
+                statusBanner = res.fold(
+                    onSuccess = { bytes -> "Saved CSV report (${bytes} B) to device storage." },
+                    onFailure = { "Save failed: ${it.message}" }
+                )
+            )
+        }
+    }
+
+    fun exportAndShareShiftRoster() {
+        viewModelScope.launch {
+            transientState.value = transientState.value.copy(isBusy = true)
+            val result = repository.generateShiftRosterCsvForShare()
+            transientState.value = result.fold(
+                onSuccess = { (file, intent) ->
+                    transientState.value.copy(
+                        isBusy = false,
+                        pendingShareIntent = intent,
+                        statusBanner = "Exported shift roster ${file.fileName} (${file.recordCount} staff)."
+                    )
+                },
+                onFailure = {
+                    transientState.value.copy(
+                        isBusy = false,
+                        statusBanner = "Shift roster export failed: ${it.message}"
+                    )
+                }
+            )
+        }
+    }
+
+    fun saveShiftRosterToSafUri(uri: Uri) {
+        viewModelScope.launch {
+            transientState.value = transientState.value.copy(isBusy = true)
+            val res = repository.saveShiftRosterCsvToUri(uri)
+            transientState.value = transientState.value.copy(
+                isBusy = false,
+                statusBanner = res.fold(
+                    onSuccess = { bytes -> "Saved Shift Roster CSV (${bytes} B). Edit in Excel & import back anytime." },
+                    onFailure = { "Shift roster save failed: ${it.message}" }
+                )
+            )
+        }
+    }
+
+    fun importShiftRosterFromUri(uri: Uri) {
+        val adminCode = uiState.value.currentUser?.employeeCode ?: "admin"
+        viewModelScope.launch {
+            transientState.value = transientState.value.copy(isBusy = true)
+            val res = repository.importShiftRosterFromUri(adminCode, uri)
+            transientState.value = transientState.value.copy(
+                isBusy = false,
+                statusBanner = res.fold(
+                    onSuccess = { summary ->
+                        if (summary.updatedCount > 0) {
+                            val skipNote = if (summary.skippedCount > 0) " (${summary.skippedCount} skipped)" else ""
+                            "Shift roster imported: updated ${summary.updatedCount} staff$skipNote."
+                        } else {
+                            val reason = summary.errors.firstOrNull() ?: "No matching Employee IDs found."
+                            "Shift roster import skipped: $reason"
+                        }
+                    },
+                    onFailure = { "Shift roster import failed: ${it.message}" }
+                )
+            )
+        }
+    }
+
+    fun updateEmployeeShift(
+        employee: EmployeeEntity,
+        shiftName: String,
+        startHour: Int,
+        startMinute: Int,
+        endHour: Int,
+        endMinute: Int
+    ) {
+        val adminCode = uiState.value.currentUser?.employeeCode ?: "admin"
+        viewModelScope.launch {
+            val res = repository.updateEmployeeShift(
+                adminCode = adminCode,
+                employee = employee,
+                shiftName = shiftName,
+                startHour = startHour,
+                startMinute = startMinute,
+                endHour = endHour,
+                endMinute = endMinute
+            )
+            transientState.value = transientState.value.copy(
+                statusBanner = res.fold(
+                    onSuccess = { "Updated shift for ${it.employeeCode}: ${it.shiftName}." },
+                    onFailure = { it.message ?: "Failed to update employee shift." }
+                )
+            )
+        }
+    }
+
+    private data class PersonalSnapshot(
+        val activeSession: AttendanceSessionEntity?,
+        val attendance: List<AttendanceSessionEntity>,
+        val calls: List<CallDurationEntity>
+    )
+
+    class Factory(
+        private val repository: OfficeOsRepository,
+        private val callDurationMonitor: CallDurationMonitor
+    ) : ViewModelProvider.Factory {
+        @Suppress("UNCHECKED_CAST")
+        override fun <T : ViewModel> create(modelClass: Class<T>): T {
+            return OfficeOsViewModel(repository, callDurationMonitor) as T
+        }
+    }
+}

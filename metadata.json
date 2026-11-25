@@ -1,0 +1,6 @@
+{
+  "name": "KV Workplace",
+  "description": "KV Workplace corporate employee launcher, supervisor shift deployment direct-calling, attendance control, admin location management, BYOD compliance, and Excel reporting.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
