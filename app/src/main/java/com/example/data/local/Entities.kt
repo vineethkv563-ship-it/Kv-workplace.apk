@@ -3,6 +3,7 @@ package com.example.data.local
 import androidx.room.Entity
 import androidx.room.Index
 import androidx.room.PrimaryKey
+import java.util.Locale
 import java.util.UUID
 
 object SyncState {
@@ -14,6 +15,32 @@ object UserRole {
     const val EMPLOYEE = "EMPLOYEE"
     const val SUPERVISOR = "SUPERVISOR"
     const val ADMIN = "ADMIN"
+}
+
+object StaffGender {
+    const val MALE = "MALE"
+    const val FEMALE = "FEMALE"
+    const val ALL = "ALL"
+
+    fun normalize(raw: String?): String {
+        val cleaned = raw?.trim()?.uppercase(Locale.US).orEmpty()
+        return when {
+            cleaned == FEMALE || cleaned == "F" || cleaned.contains("FEMALE") || cleaned.contains("LADIES") || cleaned.contains("WOMAN") -> FEMALE
+            cleaned == ALL || cleaned.contains("ALL") || cleaned.contains("ANY") -> ALL
+            else -> MALE
+        }
+    }
+
+    fun staffGroupLabel(gender: String): String =
+        if (normalize(gender) == FEMALE) "Ladies Staff" else "Gents Staff"
+
+    fun supervisorGroupLabel(gender: String): String =
+        if (normalize(gender) == FEMALE) "Ladies Supervisor" else "Gents Supervisor"
+}
+
+object ShiftContactType {
+    const val SHIFT_MOBILE = "SHIFT_MOBILE"
+    const val SUPERVISOR = "SUPERVISOR"
 }
 
 object ShiftStatus {
@@ -71,15 +98,46 @@ data class EmployeeEntity(
     val createdAt: Long = System.currentTimeMillis(),
     // Official HR Master Profile Fields (Strictly Admin-Managed, Read-Only for Employees)
     val photoPath: String? = null,
-    val companyName: String = "KV Workplace Enterprise Pvt. Ltd.",
+    val companyId: String = "comp-carelon",
+    val companyName: String = "Carelon",
     val workLocation: String = "Tower A (HQ) • Central Operations Campus",
     val contactNumber: String = "+1 555-019-2000",
     val officialEmail: String = "",
     val dateOfJoining: String = "2024-03-15",
-    val reportingSupervisor: String = "Rajesh Verma (SUP-101)"
+    val reportingSupervisor: String = "Rajesh Verma (SUP-101)",
+    // Gender, Master Staff Sheet, Floor Directory & Role-Based Permissions
+    val gender: String = StaffGender.MALE,
+    val buildingName: String = "Tower A (HQ)",
+    val assignedFloorName: String = "1st Floor",
+    val assignedAreaName: String = "Main Wing",
+    val assignedSupervisorCode: String = "SUP-101",
+    val assignedSupervisorPhone: String = "+91 9876540101",
+    val authorizedLocationsCsv: String = "",
+    val canAccessDutyPhotos: Boolean = false,
+    // First-Time Login, Password Lifecycle, Lockout & Super Admin Controls
+    val mustChangePassword: Boolean = false,
+    val initialPasswordActive: Boolean = false,
+    val isSuperAdmin: Boolean = false,
+    val failedLoginAttempts: Int = 0,
+    val lockedUntilMillis: Long = 0L,
+    val employeeCategory: String = "Permanent",
+    val passwordUpdatedAt: Long = 0L,
+    val lastLoginAt: Long = 0L,
+    val adminPermissionsCsv: String = "ALL"
 ) {
+    // Convenience aliases for unified UI access (non-persisted getters)
+    val building: String get() = buildingName
+    val assignedFloor: String get() = assignedFloorName
+    val assignedWorkArea: String get() = assignedAreaName
+    val authorizedBuildings: String get() = authorizedLocationsCsv
+
     fun resolvedOfficialEmail(): String =
         officialEmail.ifBlank { "${employeeCode.lowercase().replace("-", "")}@kvworkplace.com" }
+
+    fun normalizedCompanyKey(): String = companyName.trim().lowercase(Locale.US)
+
+    fun authorizedBuildingList(): List<String> =
+        authorizedLocationsCsv.split(",").map { it.trim() }.filter { it.isNotBlank() }
 }
 
 @Entity(
@@ -95,7 +153,10 @@ data class SupervisorDeploymentEntity(
     val shiftType: String = SupervisorShiftSlot.PRESENT_SHIFT,
     val shiftWindow: String,
     val isActive: Boolean = true,
-    val updatedAt: Long = System.currentTimeMillis()
+    val updatedAt: Long = System.currentTimeMillis(),
+    val contactType: String = ShiftContactType.SUPERVISOR,
+    val supervisorGender: String = StaffGender.MALE,
+    val shiftName: String = "Morning Shift"
 )
 
 @Entity(
@@ -115,6 +176,15 @@ data class AllowedAppEntity(
     val sortOrder: Int = 0
 )
 
+data class ShiftLockEvaluation(
+    val canLogout: Boolean,
+    val remainingMillis: Long,
+    val trustedElapsedMillis: Long,
+    val requiredDurationMillis: Long,
+    val clockTamperingDetected: Boolean,
+    val wallClockSkewMillis: Long
+)
+
 @Entity(
     tableName = "attendance_sessions",
     indices = [Index(value = ["employeeId", "dateKey"]), Index(value = ["syncStatus"])]
@@ -122,6 +192,7 @@ data class AllowedAppEntity(
 data class AttendanceSessionEntity(
     @PrimaryKey val id: String = UUID.randomUUID().toString(),
     val employeeId: String,
+    val companyId: String = "",
     val employeeCode: String,
     val employeeName: String,
     val dateKey: String,
@@ -137,8 +208,92 @@ data class AttendanceSessionEntity(
     val siteName: String = "KV Workplace HQ",
     val isLate: Boolean = false,
     val notes: String = "",
+    val assignedFloorName: String = "",
+    val assignedAreaName: String = "",
+    val serverClockInAt: Long = clockInAt,
+    val nineHourUnlockAt: Long = clockInAt + 9L * 3_600_000L,
+    val emergencyUnlocked: Boolean = false,
+    val emergencyUnlockReason: String = "",
+    val clockInElapsedRealtimeMs: Long = 0L,
+    val accumulatedDutyMsBeforeReboot: Long = 0L,
+    val configuredShiftDurationMinutes: Int = 540,
+    val remoteUnlockIssuedBy: String = "",
+    val remoteUnlockAt: Long? = null,
     val syncStatus: String = SyncState.PENDING
-)
+) {
+    /**
+     * Evaluates shift lock status using both wall clock and monotonic elapsedRealtime
+     * to prevent offline system date/time tampering from unlocking the device early.
+     */
+    fun evaluateShiftLock(
+        wallNowMillis: Long,
+        currentElapsedRealtimeMs: Long? = null,
+        blockClockTampering: Boolean = true
+    ): ShiftLockEvaluation {
+        val requiredDurationMs = (nineHourUnlockAt - serverClockInAt)
+            .takeIf { it > 0L }
+            ?: (configuredShiftDurationMinutes.coerceIn(30, 24 * 60) * 60_000L)
+
+        if (emergencyUnlocked) {
+            val rawElapsed = (wallNowMillis - serverClockInAt).coerceAtLeast(0L)
+            return ShiftLockEvaluation(
+                canLogout = true,
+                remainingMillis = 0L,
+                trustedElapsedMillis = rawElapsed,
+                requiredDurationMillis = requiredDurationMs,
+                clockTamperingDetected = false,
+                wallClockSkewMillis = 0L
+            )
+        }
+
+        val wallElapsed = (wallNowMillis - serverClockInAt).coerceAtLeast(0L)
+        if (!blockClockTampering || clockInElapsedRealtimeMs <= 0L || currentElapsedRealtimeMs == null) {
+            val remaining = (requiredDurationMs - wallElapsed).coerceAtLeast(0L)
+            return ShiftLockEvaluation(
+                canLogout = remaining == 0L,
+                remainingMillis = remaining,
+                trustedElapsedMillis = wallElapsed,
+                requiredDurationMillis = requiredDurationMs,
+                clockTamperingDetected = false,
+                wallClockSkewMillis = 0L
+            )
+        }
+
+        val monotonicSinceBootOrStart = if (currentElapsedRealtimeMs >= clockInElapsedRealtimeMs) {
+            accumulatedDutyMsBeforeReboot + (currentElapsedRealtimeMs - clockInElapsedRealtimeMs)
+        } else {
+            // Device rebooted: elapsedRealtime restarted at 0
+            accumulatedDutyMsBeforeReboot + currentElapsedRealtimeMs
+        }.coerceAtLeast(0L)
+
+        // Detect forward clock jump (> 5 minutes ahead of monotonic uptime)
+        val skewMs = wallElapsed - monotonicSinceBootOrStart
+        val tampered = skewMs > 5L * 60_000L
+        val trustedElapsed = if (tampered) monotonicSinceBootOrStart else minOf(wallElapsed, monotonicSinceBootOrStart + 60_000L)
+        val remaining = (requiredDurationMs - trustedElapsed).coerceAtLeast(0L)
+
+        return ShiftLockEvaluation(
+            canLogout = remaining == 0L && !tampered,
+            remainingMillis = remaining,
+            trustedElapsedMillis = trustedElapsed,
+            requiredDurationMillis = requiredDurationMs,
+            clockTamperingDetected = tampered,
+            wallClockSkewMillis = skewMs.coerceAtLeast(0L)
+        )
+    }
+
+    fun canNormalShiftLogout(
+        serverNowMillis: Long,
+        currentElapsedRealtimeMs: Long? = null,
+        blockClockTampering: Boolean = true
+    ): Boolean = evaluateShiftLock(serverNowMillis, currentElapsedRealtimeMs, blockClockTampering).canLogout
+
+    fun remainingShiftLockMillis(
+        serverNowMillis: Long,
+        currentElapsedRealtimeMs: Long? = null,
+        blockClockTampering: Boolean = true
+    ): Long = evaluateShiftLock(serverNowMillis, currentElapsedRealtimeMs, blockClockTampering).remainingMillis
+}
 
 @Entity(
     tableName = "location_pings",
@@ -147,6 +302,7 @@ data class AttendanceSessionEntity(
 data class LocationPingEntity(
     @PrimaryKey val id: String = UUID.randomUUID().toString(),
     val employeeId: String,
+    val companyId: String = "",
     val employeeCode: String,
     val sessionId: String? = null,
     val latitude: Double,
@@ -167,6 +323,7 @@ data class LocationPingEntity(
 data class CallDurationEntity(
     @PrimaryKey val id: String = UUID.randomUUID().toString(),
     val employeeId: String,
+    val companyId: String = "",
     val employeeCode: String,
     val sessionId: String? = null,
     val direction: String, // OUTBOUND, INBOUND
@@ -198,6 +355,7 @@ data class GeofenceSiteEntity(
 data class ManagedDeviceEntity(
     @PrimaryKey val id: String = UUID.randomUUID().toString(),
     val employeeId: String,
+    val companyId: String = "",
     val employeeCode: String,
     val deviceModel: String,
     val manufacturer: String,

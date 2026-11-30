@@ -34,10 +34,30 @@ data class SessionPreferences(
     val privacyConsentAccepted: Boolean = false,
     val privacyConsentTimestamp: Long? = null,
     val lastSyncTimestamp: Long? = null,
-    val lastSyncMessage: String = "Offline-first Room queue active"
+    val lastSyncMessage: String = "Offline-first Room queue active",
+    // Verified Multi-Tenant Company Identity (Encrypted via Android Keystore AES-256-GCM)
+    val verifiedCompanyId: String? = null,
+    val verifiedCompanyCode: String? = null,
+    val verifiedCompanyName: String? = null,
+    val verifiedCompanyLogo: String? = null,
+    val verifiedCompanyStatus: String? = null,
+    val companyVerifiedAt: Long? = null,
+    val deviceFingerprint: String? = null,
+    // Persistent Duty Hours Lock Checkpoint (Survives Reboot & Offline Periods)
+    val dutyLockActive: Boolean = false,
+    val dutyShiftId: String? = null,
+    val dutyShiftDurationMinutes: Int = 540,
+    val dutyLockLastCheckpointWallMs: Long = 0L,
+    val dutyLockRebootCount: Int = 0
 ) {
     val hasSavedStaffCredentials: Boolean
         get() = !savedStaffUserId.isNullOrBlank() && !savedStaffEmployeeCode.isNullOrBlank()
+
+    val hasVerifiedActiveCompany: Boolean
+        get() = !verifiedCompanyId.isNullOrBlank() &&
+            !verifiedCompanyCode.isNullOrBlank() &&
+            !verifiedCompanyName.isNullOrBlank() &&
+            verifiedCompanyStatus.equals(CompanyStatus.ACTIVE, ignoreCase = true)
 
     companion object {
         const val DEFAULT_SERVER_URL = "http://10.0.2.2:4000/"
@@ -69,6 +89,18 @@ class SecureVault(private val context: Context) {
         val KEY_CONSENT_TS = longPreferencesKey("privacy_consent_ts")
         val KEY_LAST_SYNC_TS = longPreferencesKey("last_sync_ts")
         val KEY_LAST_SYNC_MSG = stringPreferencesKey("last_sync_msg")
+        val KEY_COMPANY_ID = stringPreferencesKey("enc_verified_company_id")
+        val KEY_COMPANY_CODE = stringPreferencesKey("enc_verified_company_code")
+        val KEY_COMPANY_NAME = stringPreferencesKey("enc_verified_company_name")
+        val KEY_COMPANY_LOGO = stringPreferencesKey("enc_verified_company_logo")
+        val KEY_COMPANY_STATUS = stringPreferencesKey("enc_verified_company_status")
+        val KEY_COMPANY_VERIFIED_AT = longPreferencesKey("verified_company_at")
+        val KEY_DEVICE_FINGERPRINT = stringPreferencesKey("enc_device_fingerprint")
+        val KEY_DUTY_LOCK_ACTIVE = booleanPreferencesKey("duty_lock_active")
+        val KEY_DUTY_SHIFT_ID = stringPreferencesKey("enc_duty_shift_id")
+        val KEY_DUTY_DURATION_MIN = longPreferencesKey("duty_shift_duration_min")
+        val KEY_DUTY_CHECKPOINT_WALL = longPreferencesKey("duty_checkpoint_wall")
+        val KEY_DUTY_REBOOT_COUNT = longPreferencesKey("duty_reboot_count")
     }
 
     val preferencesFlow: Flow<SessionPreferences> = context.officeOsDataStore.data.map { prefs ->
@@ -85,7 +117,19 @@ class SecureVault(private val context: Context) {
             privacyConsentAccepted = prefs[KEY_CONSENT_ACCEPTED] ?: false,
             privacyConsentTimestamp = prefs[KEY_CONSENT_TS],
             lastSyncTimestamp = prefs[KEY_LAST_SYNC_TS],
-            lastSyncMessage = prefs[KEY_LAST_SYNC_MSG] ?: "Offline-first Room queue active"
+            lastSyncMessage = prefs[KEY_LAST_SYNC_MSG] ?: "Offline-first Room queue active",
+            verifiedCompanyId = prefs[KEY_COMPANY_ID]?.let { decryptSafe(it) },
+            verifiedCompanyCode = prefs[KEY_COMPANY_CODE]?.let { decryptSafe(it) },
+            verifiedCompanyName = prefs[KEY_COMPANY_NAME]?.let { decryptSafe(it) },
+            verifiedCompanyLogo = prefs[KEY_COMPANY_LOGO]?.let { decryptSafe(it) },
+            verifiedCompanyStatus = prefs[KEY_COMPANY_STATUS]?.let { decryptSafe(it) },
+            companyVerifiedAt = prefs[KEY_COMPANY_VERIFIED_AT],
+            deviceFingerprint = prefs[KEY_DEVICE_FINGERPRINT]?.let { decryptSafe(it) },
+            dutyLockActive = prefs[KEY_DUTY_LOCK_ACTIVE] ?: false,
+            dutyShiftId = prefs[KEY_DUTY_SHIFT_ID]?.let { decryptSafe(it) },
+            dutyShiftDurationMinutes = (prefs[KEY_DUTY_DURATION_MIN] ?: 540L).toInt(),
+            dutyLockLastCheckpointWallMs = prefs[KEY_DUTY_CHECKPOINT_WALL] ?: 0L,
+            dutyLockRebootCount = (prefs[KEY_DUTY_REBOOT_COUNT] ?: 0L).toInt()
         )
     }
 
@@ -134,7 +178,39 @@ class SecureVault(private val context: Context) {
             prefs.remove(KEY_ROLE)
             prefs.remove(KEY_TOKEN)
             prefs[KEY_SHIFT_ACTIVE] = false
+            prefs[KEY_DUTY_LOCK_ACTIVE] = false
+            prefs.remove(KEY_DUTY_SHIFT_ID)
         }
+    }
+
+    suspend fun saveDutyLockCheckpoint(
+        active: Boolean,
+        shiftId: String?,
+        durationMinutes: Int = 540,
+        wallCheckpointMs: Long = System.currentTimeMillis()
+    ) {
+        context.officeOsDataStore.edit { prefs ->
+            prefs[KEY_DUTY_LOCK_ACTIVE] = active
+            if (active && !shiftId.isNullOrBlank()) {
+                prefs[KEY_DUTY_SHIFT_ID] = encryptSafe(shiftId)
+                prefs[KEY_DUTY_DURATION_MIN] = durationMinutes.toLong()
+                prefs[KEY_DUTY_CHECKPOINT_WALL] = wallCheckpointMs
+            } else {
+                prefs.remove(KEY_DUTY_SHIFT_ID)
+                prefs[KEY_DUTY_REBOOT_COUNT] = 0L
+            }
+        }
+    }
+
+    suspend fun incrementDutyRebootCount(wallNowMs: Long = System.currentTimeMillis()): Int {
+        var nextCount = 1
+        context.officeOsDataStore.edit { prefs ->
+            val current = (prefs[KEY_DUTY_REBOOT_COUNT] ?: 0L).toInt()
+            nextCount = current + 1
+            prefs[KEY_DUTY_REBOOT_COUNT] = nextCount.toLong()
+            prefs[KEY_DUTY_CHECKPOINT_WALL] = wallNowMs
+        }
+        return nextCount
     }
 
     suspend fun updateServerUrl(url: String) {
@@ -160,14 +236,103 @@ class SecureVault(private val context: Context) {
         }
     }
 
+    suspend fun saveVerifiedCompany(
+        companyId: String,
+        companyCode: String,
+        companyName: String,
+        companyLogo: String = "",
+        companyStatus: String = CompanyStatus.ACTIVE,
+        deviceFingerprint: String? = null,
+        verifiedAt: Long = System.currentTimeMillis()
+    ) {
+        context.officeOsDataStore.edit { prefs ->
+            prefs[KEY_COMPANY_ID] = encryptSafe(companyId)
+            prefs[KEY_COMPANY_CODE] = encryptSafe(companyCode.trim().uppercase())
+            prefs[KEY_COMPANY_NAME] = encryptSafe(companyName.trim())
+            prefs[KEY_COMPANY_LOGO] = encryptSafe(companyLogo.trim())
+            prefs[KEY_COMPANY_STATUS] = encryptSafe(companyStatus.trim().uppercase())
+            prefs[KEY_COMPANY_VERIFIED_AT] = verifiedAt
+            if (!deviceFingerprint.isNullOrBlank()) {
+                prefs[KEY_DEVICE_FINGERPRINT] = encryptSafe(deviceFingerprint)
+            }
+        }
+    }
+
+    suspend fun clearVerifiedCompany() {
+        context.officeOsDataStore.edit { prefs ->
+            prefs.remove(KEY_COMPANY_ID)
+            prefs.remove(KEY_COMPANY_CODE)
+            prefs.remove(KEY_COMPANY_NAME)
+            prefs.remove(KEY_COMPANY_LOGO)
+            prefs.remove(KEY_COMPANY_STATUS)
+            prefs.remove(KEY_COMPANY_VERIFIED_AT)
+        }
+    }
+
+    suspend fun getOrCreateDeviceFingerprint(): String {
+        val current = getSnapshot().deviceFingerprint
+        if (!current.isNullOrBlank()) return current
+        val created = "DEV-${java.util.UUID.randomUUID().toString().uppercase().take(12)}"
+        context.officeOsDataStore.edit { prefs ->
+            prefs[KEY_DEVICE_FINGERPRINT] = encryptSafe(created)
+        }
+        return created
+    }
+
     fun isKeystoreHardwareAvailable(): Boolean {
         return runCatching { getOrCreateSecretKey() != null }.getOrDefault(false)
     }
 
-    fun hashPassword(rawPassword: String): String {
+    fun hashPassword(rawPassword: String): String = hashPasswordPbkdf2(rawPassword)
+
+    fun hashPasswordLegacySha256(rawPassword: String): String {
         val digest = MessageDigest.getInstance("SHA-256")
         val hashBytes = digest.digest("$SALT::$rawPassword".toByteArray(Charsets.UTF_8))
         return hashBytes.joinToString("") { "%02x".format(it) }
+    }
+
+    fun hashPasswordPbkdf2(rawPassword: String): String {
+        val saltBytes = ByteArray(16)
+        java.security.SecureRandom().nextBytes(saltBytes)
+        val iterations = 120_000
+        val derived = derivePbkdf2(rawPassword, saltBytes, iterations)
+        val saltHex = saltBytes.joinToString("") { "%02x".format(it) }
+        val hashHex = derived.joinToString("") { "%02x".format(it) }
+        return "PBKDF2$$iterations$$saltHex$$hashHex"
+    }
+
+    fun verifyPasswordHash(rawPassword: String, storedHash: String): Boolean {
+        if (storedHash.isBlank()) return false
+        if (storedHash.startsWith("PBKDF2$")) {
+            val parts = storedHash.split("$")
+            if (parts.size != 4) return false
+            val iterations = parts[1].toIntOrNull() ?: return false
+            val saltBytes = hexToBytes(parts[2]) ?: return false
+            val expectedBytes = hexToBytes(parts[3]) ?: return false
+            val actualBytes = derivePbkdf2(rawPassword, saltBytes, iterations)
+            return MessageDigest.isEqual(actualBytes, expectedBytes)
+        }
+        // Backward compatibility for legacy SHA-256 hashes
+        val legacyExpected = hashPasswordLegacySha256(rawPassword)
+        return MessageDigest.isEqual(
+            legacyExpected.toByteArray(Charsets.UTF_8),
+            storedHash.toByteArray(Charsets.UTF_8)
+        )
+    }
+
+    private fun derivePbkdf2(rawPassword: String, salt: ByteArray, iterations: Int): ByteArray {
+        val spec = javax.crypto.spec.PBEKeySpec(rawPassword.toCharArray(), salt, iterations, 256)
+        val factory = javax.crypto.SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
+        return factory.generateSecret(spec).encoded
+    }
+
+    private fun hexToBytes(hex: String): ByteArray? {
+        if (hex.length % 2 != 0) return null
+        return runCatching {
+            ByteArray(hex.length / 2) { idx ->
+                hex.substring(idx * 2, idx * 2 + 2).toInt(16).toByte()
+            }
+        }.getOrNull()
     }
 
     private fun getOrCreateSecretKey(): SecretKey? {

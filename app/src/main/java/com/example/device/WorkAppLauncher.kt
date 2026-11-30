@@ -29,13 +29,41 @@ object WorkAppLauncher {
 
     @SuppressLint("MissingPermission")
     fun callSupervisorDirectly(context: Context, phoneNumber: String): Result<String> {
+        return dialPhoneNumber(context, phoneNumber, contactLabel = "supervisor", preferDirectCall = true)
+    }
+
+    /**
+     * Play-policy compliant native phone dialer launcher (Intent.ACTION_DIAL with tel: URI).
+     */
+    fun openPhoneDialer(
+        context: Context,
+        phoneNumber: String,
+        contactLabel: String = "contact"
+    ): Result<String> = dialPhoneNumber(
+        context = context,
+        phoneNumber = phoneNumber,
+        contactLabel = contactLabel,
+        preferDirectCall = false
+    )
+
+    /**
+     * Opens the native phone dialer (or direct call when requested and CALL_PHONE is granted)
+     * for calling an assigned supervisor or floor-assigned staff member.
+     */
+    @SuppressLint("MissingPermission")
+    fun dialPhoneNumber(
+        context: Context,
+        phoneNumber: String,
+        contactLabel: String = "contact",
+        preferDirectCall: Boolean = false
+    ): Result<String> {
         val sanitized = phoneNumber.filter { it.isDigit() || it == '+' }
         if (sanitized.isBlank()) {
-            return Result.failure(IllegalArgumentException("Supervisor phone number not configured by Admin."))
+            return Result.failure(IllegalArgumentException("Mobile number not configured for $contactLabel."))
         }
 
         val uri = Uri.parse("tel:$sanitized")
-        val useDirectCall = hasDirectCallPermission(context)
+        val useDirectCall = preferDirectCall && hasDirectCallPermission(context)
 
         return runCatching {
             val intent = Intent(
@@ -46,9 +74,9 @@ object WorkAppLauncher {
             }
             context.startActivity(intent)
             if (useDirectCall) {
-                "Calling supervisor directly..."
+                "Calling $contactLabel ($sanitized)..."
             } else {
-                "Opened native dialer with supervisor line ready."
+                "Opened phone dialer for $contactLabel ($sanitized)."
             }
         }
     }

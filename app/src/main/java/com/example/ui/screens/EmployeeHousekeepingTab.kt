@@ -1,14 +1,10 @@
 package com.example.ui.screens
 
-import android.Manifest
-import android.content.pm.PackageManager
-import android.net.Uri
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.PickVisualMediaRequest
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -18,51 +14,47 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.AddAPhoto
-import androidx.compose.material.icons.outlined.CheckCircle
-import androidx.compose.material.icons.outlined.CleaningServices
 import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.LocationOn
-import androidx.compose.material.icons.outlined.PhotoLibrary
-import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.QrCodeScanner
 import androidx.compose.material.icons.outlined.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.core.content.ContextCompat
+import com.example.data.local.AttendanceSessionEntity
 import com.example.data.local.CleaningComplaintEntity
-import com.example.data.local.ComplaintStatus
+import com.example.data.local.ComplaintHistoryEntity
 import com.example.data.local.EmployeeEntity
 import com.example.data.local.QrScanType
-import com.example.device.PhotoStorageManager
 import com.example.ui.components.EmptyLedgerCard
-import com.example.ui.components.PhotoEvidenceThumbnail
 import com.example.ui.components.QrScannerDialog
 import com.example.ui.components.SectionHeader
 import com.example.ui.components.StatusPill
@@ -83,129 +75,129 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
+private data class StaffFloorZoneItem(
+    val id: String,
+    val zoneId: String,
+    val qrCode: String,
+    val floorName: String,
+    val wing: String,
+    val areaName: String,
+    val metaLine: String
+)
+
 /**
- * Housekeeping Staff Floor Assignment, QR Check-In/Out & Cleaning Complaint Workflow screen
- * embedded directly inside the locked KV Workplace Launcher.
+ * Staff Portal Floors Tab:
+ * Combines Floor Deployment QR Check-In / Check-Out, Assigned Floor Zones, QR Scan History,
+ * and the strict Floor-Isolated Complaint Queue in one unified workspace.
  */
 @Composable
 fun EmployeeHousekeepingTab(
     employee: EmployeeEntity,
+    activeShift: AttendanceSessionEntity?,
     hkState: HousekeepingUiState,
+    authorizedComplaints: List<CleaningComplaintEntity>,
+    complaintHistory: List<ComplaintHistoryEntity>,
+    highlightedComplaintId: String?,
     nowMillis: Long,
     onScanQr: (rawPayload: String, scanType: String) -> Unit,
-    onUpdateComplaintStatus: (complaintId: String, nextStatus: String, afterPhotoPath: String?) -> Unit,
+    onClaimWorkInProgress: (complaintId: String) -> Unit,
+    onCompleteWithPhoto: (complaintId: String, photoPath: String?, remarks: String) -> Unit,
     onDismissWarning: () -> Unit,
     onShowMessage: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val context = LocalContext.current
     val todayKey = remember { SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date()) }
+    val deployedFloorName = remember(activeShift?.assignedFloorName, employee.assignedFloorName) {
+        activeShift?.assignedFloorName?.takeIf { it.isNotBlank() }
+            ?: employee.assignedFloorName.takeIf { it.isNotBlank() }
+            ?: employee.department
+    }
 
     val myAssignments = remember(hkState.assignments, employee.id, employee.employeeCode) {
         hkState.assignments.filter {
             it.isActive && (it.employeeId == employee.id || it.employeeCode.equals(employee.employeeCode, ignoreCase = true))
         }
     }
+
+    val floorZoneItems = remember(myAssignments, hkState.zones, deployedFloorName) {
+        if (myAssignments.isNotEmpty()) {
+            myAssignments.map { a ->
+                StaffFloorZoneItem(
+                    id = a.id,
+                    zoneId = a.zoneId,
+                    qrCode = a.qrCode,
+                    floorName = a.floorName,
+                    wing = a.wing,
+                    areaName = a.areaName,
+                    metaLine = "${a.qrCode} • ${a.scheduleType} • ${a.shiftName}"
+                )
+            }
+        } else {
+            hkState.zones
+                .filter { it.isActive && it.floorName.equals(deployedFloorName.trim(), ignoreCase = true) }
+                .map { z ->
+                    StaffFloorZoneItem(
+                        id = z.id,
+                        zoneId = z.id,
+                        qrCode = z.qrCode,
+                        floorName = z.floorName,
+                        wing = z.wing,
+                        areaName = z.areaName,
+                        metaLine = "${z.qrCode} • ${z.building} • Deployed Floor QR"
+                    )
+                }
+        }
+    }
+
     val myScans = remember(hkState.qrScans, employee.id, employee.employeeCode) {
         hkState.qrScans.filter {
             it.employeeId == employee.id || it.employeeCode.equals(employee.employeeCode, ignoreCase = true)
         }
     }
-    val myComplaints = remember(hkState.complaints, employee.id, employee.employeeCode) {
-        hkState.complaints.filter {
-            it.assignedEmployeeId == employee.id || it.assignedEmployeeCode.equals(employee.employeeCode, ignoreCase = true)
-        }.sortedByDescending { it.status != ComplaintStatus.VERIFIED }
+
+    val activeFloorScan = remember(myScans, todayKey) {
+        myScans.firstOrNull { it.dateKey == todayKey && it.isAuthorized && it.checkOutAt == null }
     }
 
+    val openComplaintCount = remember(authorizedComplaints) {
+        authorizedComplaints.count { !it.isClosed() }
+    }
+
+    var selectedSubTab by rememberSaveable { mutableIntStateOf(0) }
     var showScanner by remember { mutableStateOf(false) }
     var scannerInitialType by remember { mutableStateOf(QrScanType.CHECK_IN) }
 
-    // Track locally attached after-cleaning photo per complaint before submission
-    val afterPhotos = remember { mutableStateMapOf<String, String>() }
-    var activePhotoComplaintId by remember { mutableStateOf<String?>(null) }
-    var pendingCameraUri by remember { mutableStateOf<Uri?>(null) }
-
-    val takeAfterPictureLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.TakePicture()
-    ) { saved ->
-        val uri = pendingCameraUri
-        val targetId = activePhotoComplaintId
-        pendingCameraUri = null
-        activePhotoComplaintId = null
-        if (saved && uri != null && targetId != null) {
-            val stored = PhotoStorageManager.persistCompressedPhoto(context, uri, "after")
-            if (stored != null) {
-                afterPhotos[targetId] = stored
-                onShowMessage("After-cleaning photo attached. Ready to submit for verification.")
-            }
+    // Jump straight to Floor Complaints when opened from a complaint notification deep link
+    LaunchedEffect(highlightedComplaintId) {
+        if (!highlightedComplaintId.isNullOrBlank()) {
+            selectedSubTab = 1
         }
-    }
-
-    val cameraPermissionLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestPermission()
-    ) { granted ->
-        val targetId = activePhotoComplaintId
-        if (granted && targetId != null) {
-            val (uri, _) = PhotoStorageManager.createTempCameraCaptureUri(context, "after_clean")
-            pendingCameraUri = uri
-            takeAfterPictureLauncher.launch(uri)
-        } else {
-            activePhotoComplaintId = null
-            onShowMessage("Camera permission denied. Use Pick Photo from gallery instead.")
-        }
-    }
-
-    val afterPhotoPickerLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.PickVisualMedia()
-    ) { uri ->
-        val targetId = activePhotoComplaintId
-        activePhotoComplaintId = null
-        if (uri != null && targetId != null) {
-            val stored = PhotoStorageManager.persistCompressedPhoto(context, uri, "after")
-            if (stored != null) {
-                afterPhotos[targetId] = stored
-                onShowMessage("After-cleaning photo attached.")
-            }
-        }
-    }
-
-    fun captureAfterPhoto(complaintId: String) {
-        activePhotoComplaintId = complaintId
-        val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
-            PackageManager.PERMISSION_GRANTED
-        if (granted) {
-            val (uri, _) = PhotoStorageManager.createTempCameraCaptureUri(context, "after_clean")
-            pendingCameraUri = uri
-            takeAfterPictureLauncher.launch(uri)
-        } else {
-            cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
-        }
-    }
-
-    fun pickAfterPhoto(complaintId: String) {
-        activePhotoComplaintId = complaintId
-        afterPhotoPickerLauncher.launch(
-            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-        )
     }
 
     LazyColumn(
         modifier = modifier
             .fillMaxSize()
-            .background(ObsidianDeep)
-            .statusBarsPadding(),
+            .background(ObsidianDeep),
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        // Header + Primary Scan Floor QR Button
-        item {
+        // Always-Visible Floor Deployment QR Check-In / Check-Out Hero Card
+        item(key = "floor_qr_hero") {
             Surface(
                 shape = RoundedCornerShape(20.dp),
                 color = ObsidianSurface,
-                border = BorderStroke(1.dp, ObsidianBorder),
-                modifier = Modifier.fillMaxWidth()
+                border = BorderStroke(
+                    width = 1.dp,
+                    color = if (activeFloorScan != null) EmeraldLive.copy(alpha = 0.65f) else CobaltBright.copy(alpha = 0.4f)
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("staff_floor_qr_hero_card")
             ) {
-                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -213,20 +205,33 @@ fun EmployeeHousekeepingTab(
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "Floor Assignments & QR Check-In",
+                                text = "FLOOR DEPLOYMENT QR",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (activeFloorScan != null) Color(0xFF34D399) else CobaltBright
+                            )
+                            Text(
+                                text = "Floor QR Check-In & Check-Out",
                                 style = MaterialTheme.typography.titleMedium,
                                 color = IceText
                             )
                             Text(
-                                text = "${employee.employeeCode} • ${employee.fullName}",
+                                text = if (activeFloorScan != null) {
+                                    "On Floor: ${activeFloorScan.floorName} • ${activeFloorScan.areaName} (${activeFloorScan.qrCode}) since ${TelemetryFormatters.formatShortTime(activeFloorScan.scannedAt)}"
+                                } else {
+                                    "${employee.employeeCode} • $deployedFloorName • Scan wall QR on arrival"
+                                },
                                 style = MaterialTheme.typography.bodySmall,
-                                color = IceMuted
+                                color = if (activeFloorScan != null) Color(0xFF34D399) else IceMuted,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
+                        Spacer(modifier = Modifier.width(8.dp))
                         StatusPill(
-                            label = "${myAssignments.size} ZONES",
-                            containerColor = ObsidianElevated,
-                            contentColor = CobaltBright
+                            label = if (activeFloorScan != null) "ON FLOOR" else "${floorZoneItems.size} ZONES",
+                            containerColor = if (activeFloorScan != null) Color(0xFF064E3B) else ObsidianElevated,
+                            contentColor = if (activeFloorScan != null) Color(0xFF34D399) else CobaltBright,
+                            leadingDot = activeFloorScan != null
                         )
                     }
 
@@ -271,172 +276,238 @@ fun EmployeeHousekeepingTab(
             }
         }
 
-        // Assigned Floors & Areas
-        item {
-            SectionHeader(
-                title = "My Assigned Floors & Areas",
-                subtitle = "Visit each assigned zone and scan its wall-mounted QR code"
-            )
-        }
-
-        if (myAssignments.isEmpty()) {
-            item {
-                EmptyLedgerCard(
-                    icon = Icons.Outlined.LocationOn,
-                    title = "No Floors Assigned Yet",
-                    description = "Your Admin or Supervisor has not assigned a floor zone to ${employee.employeeCode} yet."
-                )
-            }
-        } else {
-            items(myAssignments, key = { it.id }) { assignment ->
-                val latestZoneScan = myScans.firstOrNull {
-                    it.zoneId == assignment.zoneId && it.dateKey == todayKey && it.isAuthorized
-                }
-                val checkedIn = latestZoneScan != null && latestZoneScan.checkOutAt == null
+        // Sub-Tab Switcher: Floor QR Deployment vs Floor Complaints
+        item(key = "floor_subtab_switcher") {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
                 Surface(
-                    shape = RoundedCornerShape(16.dp),
-                    color = ObsidianSurface,
-                    border = BorderStroke(1.dp, if (checkedIn) EmeraldLive.copy(alpha = 0.6f) else ObsidianBorder),
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .clickable { selectedSubTab = 0 }
+                        .testTag("staff_floor_qr_subtab"),
+                    shape = RoundedCornerShape(12.dp),
+                    color = if (selectedSubTab == 0) CobaltBright else ObsidianSurface,
+                    border = BorderStroke(1.dp, if (selectedSubTab == 0) CobaltBright else ObsidianBorder)
                 ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(14.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "${assignment.floorName} • ${assignment.wing}",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = CobaltBright
-                            )
-                            Text(
-                                text = assignment.areaName,
-                                style = MaterialTheme.typography.titleMedium,
-                                color = IceText
-                            )
-                            Text(
-                                text = "${assignment.qrCode} • ${assignment.scheduleType} • ${assignment.shiftName}",
-                                style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
-                                color = IceMuted
-                            )
-                            if (latestZoneScan != null) {
-                                Text(
-                                    text = if (latestZoneScan.checkOutAt != null) {
-                                        "Visited ${TelemetryFormatters.formatShortTime(latestZoneScan.scannedAt)} – ${TelemetryFormatters.formatShortTime(latestZoneScan.checkOutAt)}"
-                                    } else {
-                                        "Checked in at ${TelemetryFormatters.formatShortTime(latestZoneScan.scannedAt)}"
-                                    },
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = Color(0xFF34D399)
-                                )
-                            }
-                        }
-                        StatusPill(
-                            label = if (checkedIn) "ON FLOOR" else if (latestZoneScan != null) "VISITED" else "PENDING",
-                            containerColor = if (checkedIn) Color(0xFF064E3B) else ObsidianElevated,
-                            contentColor = if (checkedIn) Color(0xFF34D399) else AmberShift,
-                            leadingDot = checkedIn
+                    Box(contentAlignment = Alignment.Center) {
+                        Text(
+                            text = "Floor QR (${floorZoneItems.size})",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = if (selectedSubTab == 0) IceText else IceMuted
+                        )
+                    }
+                }
+                Surface(
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .clickable { selectedSubTab = 1 }
+                        .testTag("staff_floor_complaints_subtab"),
+                    shape = RoundedCornerShape(12.dp),
+                    color = if (selectedSubTab == 1) CobaltBright else ObsidianSurface,
+                    border = BorderStroke(1.dp, if (selectedSubTab == 1) CobaltBright else ObsidianBorder)
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Text(
+                            text = if (openComplaintCount > 0) "Complaints ($openComplaintCount)" else "Complaints",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = if (selectedSubTab == 1) IceText else IceMuted
                         )
                     }
                 }
             }
         }
 
-        // Assigned Cleaning Complaints
-        item {
-            SectionHeader(
-                title = "Assigned Cleaning Complaints",
-                subtitle = "Update status & upload an after-cleaning photograph for supervisor verification"
-            )
-        }
-
-        if (myComplaints.isEmpty()) {
-            item {
-                EmptyLedgerCard(
-                    icon = Icons.Outlined.CleaningServices,
-                    title = "All Clear — No Cleaning Tickets",
-                    description = "Supervisor complaints reported for your assigned floors will appear here automatically."
-                )
-            }
-        } else {
-            items(myComplaints, key = { it.id }) { ticket ->
-                StaffComplaintCard(
-                    ticket = ticket,
-                    attachedAfterPhoto = afterPhotos[ticket.id] ?: ticket.afterPhotoPath,
-                    nowMillis = nowMillis,
-                    onAccept = { onUpdateComplaintStatus(ticket.id, ComplaintStatus.ACCEPTED, null) },
-                    onStartCleaning = { onUpdateComplaintStatus(ticket.id, ComplaintStatus.IN_PROGRESS, null) },
-                    onCaptureAfterPhoto = { captureAfterPhoto(ticket.id) },
-                    onPickAfterPhoto = { pickAfterPhoto(ticket.id) },
-                    onSubmitVerification = { photoPath ->
-                        onUpdateComplaintStatus(ticket.id, ComplaintStatus.VERIFICATION_PENDING, photoPath)
-                    }
-                )
-            }
-        }
-
-        // Personal QR Scan History
-        if (myScans.isNotEmpty()) {
-            item {
+        if (selectedSubTab == 0) {
+            // Assigned Floors & Deployed Floor QR Zones
+            item(key = "assigned_floors_header") {
                 SectionHeader(
-                    title = "My Recent QR Scan History",
-                    subtitle = "Check-in & check-out floor presence log"
+                    title = "My Floor Deployment Zones",
+                    subtitle = "Visit each assigned floor area and scan its wall-mounted QR code"
                 )
             }
-            items(myScans.take(10), key = { it.id }) { scan ->
-                Surface(
-                    shape = RoundedCornerShape(14.dp),
-                    color = ObsidianSurface,
-                    border = BorderStroke(1.dp, if (scan.isAuthorized) ObsidianBorder else CrimsonAlert.copy(alpha = 0.6f)),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Row(
+
+            if (floorZoneItems.isEmpty()) {
+                item(key = "empty_floors") {
+                    EmptyLedgerCard(
+                        icon = Icons.Outlined.LocationOn,
+                        title = "No Floor Zones Assigned Yet",
+                        description = "Your Admin or Supervisor has not assigned a floor QR zone to ${employee.employeeCode} yet. You can still scan a floor QR code above."
+                    )
+                }
+            } else {
+                items(floorZoneItems, key = { it.id }) { zoneItem ->
+                    val latestZoneScan = myScans.firstOrNull {
+                        it.zoneId == zoneItem.zoneId && it.dateKey == todayKey && it.isAuthorized
+                    }
+                    val checkedIn = latestZoneScan != null && latestZoneScan.checkOutAt == null
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = ObsidianSurface,
+                        border = BorderStroke(
+                            width = 1.dp,
+                            color = if (checkedIn) EmeraldLive.copy(alpha = 0.65f) else ObsidianBorder
+                        ),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(12.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
+                            .testTag("floor_zone_card_${zoneItem.qrCode}")
                     ) {
                         Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            modifier = Modifier.weight(1f)
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 14.dp, top = 12.dp, bottom = 12.dp, end = 8.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Icon(
-                                imageVector = if (scan.isAuthorized) Icons.Outlined.History else Icons.Outlined.WarningAmber,
-                                contentDescription = null,
-                                tint = if (scan.isAuthorized) CobaltBright else Color(0xFFF87171),
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Column {
+                            Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = "${scan.qrCode} • ${scan.floorName} • ${scan.areaName}",
-                                    style = MaterialTheme.typography.labelLarge,
+                                    text = "${zoneItem.floorName} • ${zoneItem.wing}",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = CobaltBright
+                                )
+                                Text(
+                                    text = zoneItem.areaName,
+                                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
                                     color = IceText
                                 )
                                 Text(
-                                    text = "In: ${TelemetryFormatters.formatDateTime(scan.scannedAt)}" +
-                                        (scan.checkOutAt?.let { " • Out: ${TelemetryFormatters.formatShortTime(it)}" } ?: "") +
-                                        (scan.verifiedBySupervisorCode?.let { " • Verified ($it)" } ?: ""),
-                                    style = MaterialTheme.typography.labelSmall,
+                                    text = zoneItem.metaLine,
+                                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
                                     color = IceMuted
                                 )
+                                if (latestZoneScan != null) {
+                                    Text(
+                                        text = if (latestZoneScan.checkOutAt != null) {
+                                            "Visited ${TelemetryFormatters.formatShortTime(latestZoneScan.scannedAt)} – ${TelemetryFormatters.formatShortTime(latestZoneScan.checkOutAt)}"
+                                        } else {
+                                            "Checked in at ${TelemetryFormatters.formatShortTime(latestZoneScan.scannedAt)}"
+                                        },
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = Color(0xFF34D399)
+                                    )
+                                }
+                            }
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                StatusPill(
+                                    label = if (checkedIn) "ON FLOOR" else if (latestZoneScan != null) "VISITED" else "PENDING",
+                                    containerColor = if (checkedIn) Color(0xFF064E3B) else ObsidianElevated,
+                                    contentColor = if (checkedIn) Color(0xFF34D399) else AmberShift,
+                                    leadingDot = checkedIn
+                                )
+                                IconButton(
+                                    onClick = {
+                                        scannerInitialType = if (checkedIn) QrScanType.CHECK_OUT else QrScanType.CHECK_IN
+                                        showScanner = true
+                                    },
+                                    modifier = Modifier.testTag("zone_scan_button_${zoneItem.qrCode}")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Outlined.QrCodeScanner,
+                                        contentDescription = "Scan QR for ${zoneItem.areaName}",
+                                        tint = if (checkedIn) Color(0xFF34D399) else CobaltBright
+                                    )
+                                }
                             }
                         }
-                        StatusPill(
-                            label = if (scan.isAuthorized) scan.scanType else "UNASSIGNED",
-                            containerColor = if (scan.isAuthorized) ObsidianElevated else Color(0xFF7F1D1D),
-                            contentColor = if (scan.isAuthorized) Color(0xFF34D399) else Color(0xFFFCA5A5)
-                        )
                     }
                 }
             }
+
+            // Personal QR Scan History
+            item(key = "scan_history_header") {
+                SectionHeader(
+                    title = "My Floor QR Scan History",
+                    subtitle = "Check-in & check-out deployment log"
+                )
+            }
+
+            if (myScans.isEmpty()) {
+                item(key = "empty_scan_history") {
+                    EmptyLedgerCard(
+                        icon = Icons.Outlined.History,
+                        title = "No QR Scans Recorded Yet",
+                        description = "Tap QR Check-In above and scan the wall-mounted floor deployment QR code when you arrive on your floor."
+                    )
+                }
+            } else {
+                items(myScans.take(15), key = { it.id }) { scan ->
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = ObsidianSurface,
+                        border = BorderStroke(
+                            width = 1.dp,
+                            color = if (scan.isAuthorized) ObsidianBorder else CrimsonAlert.copy(alpha = 0.6f)
+                        ),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(12.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(
+                                    imageVector = if (scan.isAuthorized) Icons.Outlined.History else Icons.Outlined.WarningAmber,
+                                    contentDescription = null,
+                                    tint = if (scan.isAuthorized) CobaltBright else Color(0xFFF87171),
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Column {
+                                    Text(
+                                        text = "${scan.qrCode} • ${scan.floorName} • ${scan.areaName}",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = IceText
+                                    )
+                                    Text(
+                                        text = "In: ${TelemetryFormatters.formatDateTime(scan.scannedAt)}" +
+                                            (scan.checkOutAt?.let { " • Out: ${TelemetryFormatters.formatShortTime(it)}" } ?: "") +
+                                            (scan.verifiedBySupervisorCode?.let { " • Verified ($it)" } ?: ""),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = IceMuted
+                                    )
+                                }
+                            }
+                            StatusPill(
+                                label = if (scan.isAuthorized) scan.scanType else "UNASSIGNED",
+                                containerColor = if (scan.isAuthorized) ObsidianElevated else Color(0xFF7F1D1D),
+                                contentColor = if (scan.isAuthorized) Color(0xFF34D399) else Color(0xFFFCA5A5)
+                            )
+                        }
+                    }
+                }
+            }
+        } else {
+            // Strict Floor-Isolated Complaint Queue
+            item(key = "floor_complaints_section") {
+                StaffFloorComplaintsSection(
+                    staff = employee,
+                    activeShift = activeShift,
+                    authorizedComplaints = authorizedComplaints,
+                    allHistory = complaintHistory,
+                    highlightedComplaintId = highlightedComplaintId,
+                    nowMillis = nowMillis,
+                    onClaimWorkInProgress = onClaimWorkInProgress,
+                    onCompleteWithPhoto = onCompleteWithPhoto,
+                    onShowMessage = onShowMessage
+                )
+            }
         }
 
-        item { Spacer(modifier = Modifier.height(16.dp)) }
+        item(key = "bottom_spacer") { Spacer(modifier = Modifier.height(16.dp)) }
     }
 
     if (showScanner) {
@@ -462,168 +533,5 @@ fun EmployeeHousekeepingTab(
                 }
             }
         )
-    }
-}
-
-@Composable
-private fun StaffComplaintCard(
-    ticket: CleaningComplaintEntity,
-    attachedAfterPhoto: String?,
-    nowMillis: Long,
-    onAccept: () -> Unit,
-    onStartCleaning: () -> Unit,
-    onCaptureAfterPhoto: () -> Unit,
-    onPickAfterPhoto: () -> Unit,
-    onSubmitVerification: (String?) -> Unit
-) {
-    val overdue = ticket.isOverdue(nowMillis)
-    Surface(
-        shape = RoundedCornerShape(16.dp),
-        color = ObsidianSurface,
-        border = BorderStroke(1.dp, if (overdue || ticket.status == ComplaintStatus.REJECTED) CrimsonAlert.copy(alpha = 0.7f) else ObsidianBorder),
-        modifier = Modifier.fillMaxWidth()
-    ) {
-        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = "${ticket.ticketCode} • ${ticket.category}",
-                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
-                    color = IceText,
-                    modifier = Modifier.weight(1f)
-                )
-                PriorityBadge(priority = ticket.priority)
-            }
-
-            Text(
-                text = "${ticket.floorName} • ${ticket.wing} • ${ticket.areaName} (${ticket.qrCode})",
-                style = MaterialTheme.typography.labelMedium,
-                color = CobaltBright
-            )
-            Text(
-                text = ticket.description,
-                style = MaterialTheme.typography.bodyMedium,
-                color = IceText
-            )
-
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                ComplaintStatusBadge(status = ticket.status)
-                if (overdue) {
-                    StatusPill("OVERDUE", Color(0xFF7F1D1D), Color(0xFFFCA5A5))
-                }
-            }
-
-            Text(
-                text = "Reported by ${ticket.reportedByName} at ${TelemetryFormatters.formatShortTime(ticket.reportedAt)} • Due by ${TelemetryFormatters.formatShortTime(ticket.dueAt)}",
-                style = MaterialTheme.typography.labelSmall,
-                color = IceMuted
-            )
-
-            if (ticket.status == ComplaintStatus.REJECTED && ticket.rejectionRemarks.isNotBlank()) {
-                Surface(
-                    shape = RoundedCornerShape(10.dp),
-                    color = Color(0xFF7F1D1D),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Text(
-                        text = "Supervisor Rejected — Re-clean Required: ${ticket.rejectionRemarks}",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = Color(0xFFFEE2E2),
-                        modifier = Modifier.padding(10.dp)
-                    )
-                }
-            }
-
-            if (!ticket.beforePhotoPath.isNullOrBlank() || !attachedAfterPhoto.isNullOrBlank()) {
-                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    PhotoEvidenceThumbnail(photoPath = ticket.beforePhotoPath, label = "Complaint Photo")
-                    PhotoEvidenceThumbnail(photoPath = attachedAfterPhoto, label = "After Photo")
-                }
-            }
-
-            when (ticket.status) {
-                ComplaintStatus.PENDING, ComplaintStatus.REJECTED -> {
-                    Button(
-                        onClick = onAccept,
-                        shape = RoundedCornerShape(10.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = CobaltBright),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(48.dp)
-                            .testTag("staff_accept_${ticket.ticketCode}")
-                    ) {
-                        Icon(Icons.Outlined.CheckCircle, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(if (ticket.status == ComplaintStatus.REJECTED) "Accept Re-clean" else "Accept Cleaning Task")
-                    }
-                }
-
-                ComplaintStatus.ACCEPTED -> {
-                    Button(
-                        onClick = onStartCleaning,
-                        shape = RoundedCornerShape(10.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = AmberShift),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(48.dp)
-                            .testTag("staff_start_${ticket.ticketCode}")
-                    ) {
-                        Icon(Icons.Outlined.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("Start Cleaning In Progress")
-                    }
-                }
-
-                ComplaintStatus.IN_PROGRESS -> {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        OutlinedButton(
-                            onClick = onCaptureAfterPhoto,
-                            colors = ButtonDefaults.outlinedButtonColors(contentColor = IceText),
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(46.dp)
-                        ) {
-                            Icon(Icons.Outlined.AddAPhoto, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text("After Photo")
-                        }
-                        OutlinedButton(
-                            onClick = onPickAfterPhoto,
-                            colors = ButtonDefaults.outlinedButtonColors(contentColor = IceText),
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(46.dp)
-                        ) {
-                            Icon(Icons.Outlined.PhotoLibrary, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text("Gallery")
-                        }
-                    }
-                    Button(
-                        onClick = { onSubmitVerification(attachedAfterPhoto) },
-                        enabled = !attachedAfterPhoto.isNullOrBlank(),
-                        shape = RoundedCornerShape(10.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = EmeraldLive),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(48.dp)
-                            .testTag("staff_submit_verify_${ticket.ticketCode}")
-                    ) {
-                        Icon(Icons.Outlined.CheckCircle, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(
-                            if (attachedAfterPhoto.isNullOrBlank()) "Upload After Photo to Complete"
-                            else "Submit Completed for Verification"
-                        )
-                    }
-                }
-            }
-        }
     }
 }

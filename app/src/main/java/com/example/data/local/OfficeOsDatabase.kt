@@ -4,6 +4,8 @@ import android.content.Context
 import androidx.room.Database
 import androidx.room.Room
 import androidx.room.RoomDatabase
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 
 @Database(
     entities = [
@@ -21,19 +23,224 @@ import androidx.room.RoomDatabase
         QrScanLogEntity::class,
         CleaningComplaintEntity::class,
         FamilyEmergencyContactEntity::class,
-        ProfileChangeHistoryEntity::class
+        ProfileChangeHistoryEntity::class,
+        // Existing Master Operations & Portal Entities
+        OtpChallengeEntity::class,
+        DynamicFloorEntity::class,
+        DynamicAreaEntity::class,
+        DynamicLocationEntity::class,
+        ComplaintCategoryEntity::class,
+        EmergencyShiftUnlockEntity::class,
+        ComplaintHistoryEntity::class,
+        MovementSettingsEntity::class,
+        MovementAlertEntity::class,
+        AppNotificationEntity::class,
+        AppUpdateReleaseEntity::class,
+        StaffImportHistoryEntity::class,
+        DailyShiftRosterEntity::class,
+        FeedbackRequestEntity::class,
+        // Duty Mode, Festival Mode & Duty Hours Restriction Policy Entities
+        WorkplaceModeConfigEntity::class,
+        DutyPhotoEntity::class,
+        DutyRestrictionPolicyEntity::class,
+        // Enterprise Portals: Dynamic Org, Shift Configs, Password Lifecycle, Weekly Roster, AI Chat & Reset History
+        CompanyEntity::class,
+        BuildingEntity::class,
+        OrgFloorEntity::class,
+        MasterOptionEntity::class,
+        ShiftConfigEntity::class,
+        PasswordResetRequestEntity::class,
+        PasswordAuditEntity::class,
+        WeeklyRosterEntity::class,
+        WeeklyRosterEntryEntity::class,
+        RosterImportHistoryEntity::class,
+        EmployeeTransferHistoryEntity::class,
+        AdminChatMessageEntity::class,
+        DataResetHistoryEntity::class,
+        CompanyDeviceAssociationEntity::class,
+        // Application-Wise Battery Consumption Monitoring & Supervisor Alerts
+        BatteryUsageRecordEntity::class,
+        BatteryAlertEntity::class,
+        BatteryMonitorPolicyEntity::class
     ],
-    version = 4,
+    version = 9,
     exportSchema = false
 )
 abstract class OfficeOsDatabase : RoomDatabase() {
     abstract fun officeOsDao(): OfficeOsDao
     abstract fun housekeepingDao(): HousekeepingDao
     abstract fun profileDao(): ProfileDao
+    abstract fun masterOpsDao(): MasterOpsDao
+    abstract fun workplaceModeDao(): WorkplaceModeDao
+    abstract fun enterprisePortalDao(): EnterprisePortalDao
+    abstract fun batteryMonitoringDao(): BatteryMonitoringDao
 
     companion object {
         @Volatile
         private var INSTANCE: OfficeOsDatabase? = null
+
+        private fun addColumnIfMissing(
+            db: SupportSQLiteDatabase,
+            table: String,
+            column: String,
+            definition: String
+        ) {
+            var exists = false
+            db.query("PRAGMA table_info(`$table`)").use { cursor ->
+                val nameIndex = cursor.getColumnIndex("name")
+                while (cursor.moveToNext()) {
+                    if (nameIndex >= 0 && cursor.getString(nameIndex).equals(column, ignoreCase = true)) {
+                        exists = true
+                        break
+                    }
+                }
+            }
+            if (!exists) {
+                db.execSQL("ALTER TABLE `$table` ADD COLUMN `$column` $definition")
+            }
+        }
+
+        /**
+         * Strictly non-destructive schema upgrade from version 8 -> 9.
+         * Preserves ALL existing Admin / Super Admin credentials, company records,
+         * staff records, rosters, complaints, and audit logs.
+         */
+        val MIGRATION_8_9 = object : Migration(8, 9) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                // 1. Additive columns on employees (never modifies existing rows/passwords)
+                addColumnIfMissing(db, "employees", "lastLoginAt", "INTEGER NOT NULL DEFAULT 0")
+                addColumnIfMissing(db, "employees", "adminPermissionsCsv", "TEXT NOT NULL DEFAULT 'ALL'")
+
+                // 2. Additive columns on companies (default 5 Admin accounts per company)
+                addColumnIfMissing(db, "companies", "maxAdminAccounts", "INTEGER NOT NULL DEFAULT 5")
+                addColumnIfMissing(db, "companies", "subscriptionPlan", "TEXT NOT NULL DEFAULT 'ENTERPRISE'")
+                addColumnIfMissing(db, "companies", "subscriptionStatus", "TEXT NOT NULL DEFAULT 'ACTIVE'")
+
+                // 3. Additive monotonic shift-lock columns on attendance_sessions
+                addColumnIfMissing(db, "attendance_sessions", "clockInElapsedRealtimeMs", "INTEGER NOT NULL DEFAULT 0")
+                addColumnIfMissing(db, "attendance_sessions", "accumulatedDutyMsBeforeReboot", "INTEGER NOT NULL DEFAULT 0")
+                addColumnIfMissing(db, "attendance_sessions", "configuredShiftDurationMinutes", "INTEGER NOT NULL DEFAULT 540")
+                addColumnIfMissing(db, "attendance_sessions", "remoteUnlockIssuedBy", "TEXT")
+                addColumnIfMissing(db, "attendance_sessions", "remoteUnlockAt", "INTEGER")
+
+                // 4. Duty Restriction Policy table
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `duty_restriction_policy` (
+                        `id` TEXT NOT NULL PRIMARY KEY,
+                        `restrictionsEnabled` INTEGER NOT NULL DEFAULT 1,
+                        `shiftDurationMinutes` INTEGER NOT NULL DEFAULT 540,
+                        `releaseOnFestivalMode` INTEGER NOT NULL DEFAULT 1,
+                        `allowMobileDataToggle` INTEGER NOT NULL DEFAULT 1,
+                        `allowBluetoothToggle` INTEGER NOT NULL DEFAULT 1,
+                        `allowAirplaneModeControl` INTEGER NOT NULL DEFAULT 1,
+                        `allowSoundModeControl` INTEGER NOT NULL DEFAULT 1,
+                        `allowVolumeControl` INTEGER NOT NULL DEFAULT 1,
+                        `blockNotificationShade` INTEGER NOT NULL DEFAULT 1,
+                        `blockSettingsApp` INTEGER NOT NULL DEFAULT 1,
+                        `blockRecentApps` INTEGER NOT NULL DEFAULT 1,
+                        `blockSplitScreen` INTEGER NOT NULL DEFAULT 1,
+                        `blockUninstall` INTEGER NOT NULL DEFAULT 1,
+                        `enforceNetworkTimeSync` INTEGER NOT NULL DEFAULT 1,
+                        `updatedByAdminCode` TEXT NOT NULL DEFAULT 'SYSTEM',
+                        `updatedByAdminName` TEXT NOT NULL DEFAULT 'KV Workplace Default Policy',
+                        `updatedAt` INTEGER NOT NULL DEFAULT 0
+                    )
+                    """.trimIndent()
+                )
+
+                // 5. Battery usage records table
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `battery_usage_records` (
+                        `id` TEXT NOT NULL PRIMARY KEY,
+                        `companyId` TEXT NOT NULL,
+                        `companyName` TEXT NOT NULL,
+                        `employeeId` TEXT NOT NULL,
+                        `employeeCode` TEXT NOT NULL,
+                        `employeeName` TEXT NOT NULL,
+                        `siteName` TEXT NOT NULL DEFAULT '',
+                        `buildingName` TEXT NOT NULL DEFAULT '',
+                        `floorName` TEXT NOT NULL DEFAULT '',
+                        `dateKey` TEXT NOT NULL,
+                        `packageName` TEXT NOT NULL,
+                        `appName` TEXT NOT NULL,
+                        `appCategory` TEXT NOT NULL DEFAULT 'Other Installed App',
+                        `isUnauthorizedApp` INTEGER NOT NULL DEFAULT 0,
+                        `batteryPercent` REAL,
+                        `estimatedMah` REAL,
+                        `attributionStatus` TEXT NOT NULL DEFAULT 'DATA_UNAVAILABLE',
+                        `foregroundMinutes` INTEGER NOT NULL DEFAULT 0,
+                        `backgroundMinutes` INTEGER NOT NULL DEFAULT 0,
+                        `deviceBatteryStartPct` INTEGER NOT NULL DEFAULT -1,
+                        `deviceBatteryEndPct` INTEGER NOT NULL DEFAULT -1,
+                        `monitoringStartAt` INTEGER NOT NULL,
+                        `monitoringEndAt` INTEGER NOT NULL,
+                        `deviceModel` TEXT NOT NULL DEFAULT '',
+                        `androidVersion` TEXT NOT NULL DEFAULT '',
+                        `enforcementCapability` TEXT NOT NULL DEFAULT 'PERSONAL_BYOD',
+                        `recordedAt` INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_battery_usage_records_companyId` ON `battery_usage_records` (`companyId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_battery_usage_records_employeeId` ON `battery_usage_records` (`employeeId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_battery_usage_records_dateKey` ON `battery_usage_records` (`dateKey`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_battery_usage_records_packageName` ON `battery_usage_records` (`packageName`)")
+
+                // 6. Battery alerts table
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `battery_alerts` (
+                        `id` TEXT NOT NULL PRIMARY KEY,
+                        `companyId` TEXT NOT NULL,
+                        `companyName` TEXT NOT NULL,
+                        `employeeId` TEXT NOT NULL,
+                        `employeeCode` TEXT NOT NULL,
+                        `employeeName` TEXT NOT NULL,
+                        `supervisorCode` TEXT NOT NULL DEFAULT '',
+                        `supervisorName` TEXT NOT NULL DEFAULT '',
+                        `buildingName` TEXT NOT NULL DEFAULT '',
+                        `floorName` TEXT NOT NULL DEFAULT '',
+                        `packageName` TEXT NOT NULL,
+                        `appName` TEXT NOT NULL,
+                        `batteryPercent` REAL,
+                        `estimatedMah` REAL,
+                        `attributionStatus` TEXT NOT NULL DEFAULT 'DATA_UNAVAILABLE',
+                        `foregroundMinutes` INTEGER NOT NULL DEFAULT 0,
+                        `monitoringDurationMinutes` INTEGER NOT NULL DEFAULT 0,
+                        `thresholdPercent` REAL NOT NULL DEFAULT 10.0,
+                        `status` TEXT NOT NULL DEFAULT 'ACTIVE',
+                        `message` TEXT NOT NULL,
+                        `createdAt` INTEGER NOT NULL,
+                        `acknowledgedBy` TEXT,
+                        `acknowledgedAt` INTEGER
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_battery_alerts_companyId` ON `battery_alerts` (`companyId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_battery_alerts_employeeId` ON `battery_alerts` (`employeeId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_battery_alerts_supervisorCode` ON `battery_alerts` (`supervisorCode`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_battery_alerts_status` ON `battery_alerts` (`status`)")
+
+                // 7. Battery monitor policy table
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `battery_monitor_policy` (
+                        `companyId` TEXT NOT NULL PRIMARY KEY,
+                        `enabled` INTEGER NOT NULL DEFAULT 1,
+                        `unauthorizedBatteryPercentThreshold` REAL NOT NULL DEFAULT 10.0,
+                        `unauthorizedForegroundMinutesThreshold` INTEGER NOT NULL DEFAULT 20,
+                        `notifySupervisorOnExcessiveUsage` INTEGER NOT NULL DEFAULT 1,
+                        `dutyHoursOnly` INTEGER NOT NULL DEFAULT 1,
+                        `monitoredPackagesCsv` TEXT NOT NULL DEFAULT '',
+                        `updatedByCode` TEXT NOT NULL DEFAULT 'SYSTEM',
+                        `updatedAt` INTEGER NOT NULL DEFAULT 0
+                    )
+                    """.trimIndent()
+                )
+            }
+        }
 
         fun getInstance(context: Context): OfficeOsDatabase {
             return INSTANCE ?: synchronized(this) {
@@ -42,7 +249,7 @@ abstract class OfficeOsDatabase : RoomDatabase() {
                     OfficeOsDatabase::class.java,
                     "kv_workplace_enterprise.db"
                 )
-                    .fallbackToDestructiveMigration(dropAllTables = true)
+                    .addMigrations(MIGRATION_8_9)
                     .build()
                     .also { INSTANCE = it }
             }

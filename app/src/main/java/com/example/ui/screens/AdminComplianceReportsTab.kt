@@ -26,17 +26,24 @@ import androidx.compose.material.icons.outlined.Security
 import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material.icons.outlined.TableChart
 import androidx.compose.material.icons.outlined.UploadFile
+import androidx.compose.material.icons.outlined.DeveloperMode
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
+import com.example.BuildConfig
 import com.example.ui.components.EmptyLedgerCard
 import com.example.ui.components.OfficeCard
 import com.example.ui.components.SectionHeader
@@ -437,6 +444,60 @@ fun AdminComplianceReportsTab(
                         Spacer(modifier = Modifier.width(8.dp))
                         StatusPill(label = event.severity, containerColor = bg, contentColor = fg)
                     }
+                }
+            }
+        }
+
+        // Restricted Admin / Developer Technical Information (hidden unless explicitly enabled)
+        item {
+            var showRestrictedDevInfo by rememberSaveable { mutableStateOf(false) }
+            OfficeCard {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Outlined.DeveloperMode, contentDescription = null, tint = CobaltPrimary)
+                        Column {
+                            Text(
+                                text = "Restricted Admin / Developer Settings",
+                                style = MaterialTheme.typography.titleSmall
+                            )
+                            Text(
+                                text = "API endpoints & sync diagnostics (hidden from Staff & Supervisors)",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                    Switch(
+                        checked = showRestrictedDevInfo,
+                        onCheckedChange = { showRestrictedDevInfo = it },
+                        modifier = Modifier.testTag("toggle_restricted_dev_settings")
+                    )
+                }
+                if (showRestrictedDevInfo) {
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Text(
+                        text = "App Version: v${BuildConfig.VERSION_NAME} • Schema: Room v7",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = CobaltPrimary
+                    )
+                    Text(
+                        text = "API Base URL: ${uiState.preferences.serverBaseUrl}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Text(
+                        text = "Pending Sync Queue: ${uiState.pendingSyncCount} • Last Sync: ${uiState.preferences.lastSyncMessage}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                 }
             }
         }

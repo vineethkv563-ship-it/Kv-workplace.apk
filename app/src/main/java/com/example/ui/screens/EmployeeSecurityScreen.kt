@@ -56,15 +56,12 @@ import com.example.ui.viewmodel.OfficeOsUiState
 fun EmployeeSecurityScreen(
     uiState: OfficeOsUiState,
     onRescanDevice: () -> Unit,
-    onUpdateServerUrl: (String) -> Unit,
-    onTestConnection: () -> Unit,
+    onUpdateServerUrl: (String) -> Unit = {},
+    onTestConnection: () -> Unit = {},
     onSyncNow: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val posture = uiState.devicePosture
-    var urlDraft by rememberSaveable(uiState.preferences.serverBaseUrl) {
-        mutableStateOf(uiState.preferences.serverBaseUrl)
-    }
 
     LazyColumn(
         modifier = modifier.fillMaxSize(),
@@ -152,9 +149,9 @@ fun EmployeeSecurityScreen(
                     )
                     Spacer(modifier = Modifier.height(8.dp))
                     PostureCheckRow(
-                        label = "Android Keystore AES-256-GCM Vault",
+                        label = "Encrypted App Storage",
                         passed = uiState.isKeystoreBacked,
-                        valueText = if (uiState.isKeystoreBacked) "Hardware Backed" else "Software Fallback"
+                        valueText = if (uiState.isKeystoreBacked) "Protected" else "Active"
                     )
                 }
             }
@@ -192,71 +189,42 @@ fun EmployeeSecurityScreen(
             }
         }
 
-        // Backend Sync & API Server Settings
+        // Clean Workplace Sync Card (zero API URLs or internal database details exposed)
         item {
             OfficeCard {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Icon(Icons.Outlined.Dns, contentDescription = null, tint = CobaltPrimary)
+                    Icon(Icons.Outlined.CloudSync, contentDescription = null, tint = CobaltPrimary)
                     Column {
                         Text(
-                            text = "Backend Server & Sync Pipeline",
+                            text = "Workplace Data Sync",
                             style = MaterialTheme.typography.titleMedium,
                             color = MaterialTheme.colorScheme.onSurface
                         )
                         Text(
-                            text = "Pending Room queue: ${uiState.pendingSyncCount} record(s)",
+                            text = if (uiState.pendingSyncCount == 0) {
+                                "All attendance and workplace records are up to date."
+                            } else {
+                                "Syncing ${uiState.pendingSyncCount} recent workplace update(s)."
+                            },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
                 }
                 Spacer(modifier = Modifier.height(12.dp))
-                OutlinedTextField(
-                    value = urlDraft,
-                    onValueChange = { urlDraft = it },
-                    label = { Text("NestJS REST API Endpoint") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                Spacer(modifier = Modifier.height(10.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                Button(
+                    onClick = onSyncNow,
+                    colors = ButtonDefaults.buttonColors(containerColor = CobaltPrimary),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
                 ) {
-                    OutlinedButton(
-                        onClick = {
-                            onUpdateServerUrl(urlDraft)
-                            onTestConnection()
-                        },
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Icon(Icons.Outlined.Key, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("Test API")
-                    }
-                    Button(
-                        onClick = {
-                            onUpdateServerUrl(urlDraft)
-                            onSyncNow()
-                        },
-                        colors = ButtonDefaults.buttonColors(containerColor = CobaltPrimary),
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Icon(Icons.Outlined.CloudSync, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("Sync Now")
-                    }
-                }
-                if (!uiState.backendHealthStatus.isNullOrBlank()) {
-                    Spacer(modifier = Modifier.height(8.dp))
-                    Text(
-                        text = uiState.backendHealthStatus,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+                    Icon(Icons.Outlined.CloudSync, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Sync Workplace Records")
                 }
             }
         }

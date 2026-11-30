@@ -40,22 +40,46 @@ object ComplaintPriority {
 }
 
 object ComplaintStatus {
+    const val SUBMITTED = "SUBMITTED"
     const val PENDING = "PENDING"
+    const val ASSIGNED = "ASSIGNED"
     const val ACCEPTED = "ACCEPTED"
     const val IN_PROGRESS = "IN_PROGRESS"
+    const val START_TIME_OVERDUE = "START_TIME_OVERDUE"
+    const val COMPLETION_TIME_OVERDUE = "COMPLETION_TIME_OVERDUE"
+    const val ON_HOLD = "ON_HOLD"
     const val COMPLETED = "COMPLETED"
     const val VERIFICATION_PENDING = "VERIFICATION_PENDING"
+    const val RESOLVED = "RESOLVED"
     const val VERIFIED = "VERIFIED"
     const val REJECTED = "REJECTED"
 
+    val allMasterStatuses = listOf(
+        SUBMITTED,
+        PENDING,
+        ASSIGNED,
+        IN_PROGRESS,
+        START_TIME_OVERDUE,
+        COMPLETION_TIME_OVERDUE,
+        ON_HOLD,
+        RESOLVED,
+        REJECTED
+    )
+
     fun displayLabel(status: String): String = when (status) {
+        SUBMITTED -> "Submitted"
         PENDING -> "Pending"
+        ASSIGNED -> "Assigned"
         ACCEPTED -> "Accepted"
-        IN_PROGRESS -> "Cleaning In Progress"
+        IN_PROGRESS -> "In Progress"
+        START_TIME_OVERDUE -> "Start Time Overdue"
+        COMPLETION_TIME_OVERDUE -> "Completion Time Overdue"
+        ON_HOLD -> "On Hold"
         COMPLETED -> "Cleaning Completed"
         VERIFICATION_PENDING -> "Verification Pending"
+        RESOLVED -> "Resolved"
         VERIFIED -> "Verified / Closed"
-        REJECTED -> "Rejected (Re-clean)"
+        REJECTED -> "Rejected"
         else -> status
     }
 }
@@ -203,10 +227,23 @@ data class CleaningComplaintEntity(
     val verifiedByName: String? = null,
     val rejectionRemarks: String = "",
     val reassignmentRequested: Boolean = false,
-    val syncStatus: String = SyncState.PENDING
+    val syncStatus: String = SyncState.PENDING,
+    val startDeadlineAt: Long = reportedAt + 5L * 60_000L,
+    val completionDeadlineAt: Long? = null,
+    val completionRemarks: String = ""
 ) {
+    fun isClosed(): Boolean =
+        status == ComplaintStatus.RESOLVED || status == ComplaintStatus.VERIFIED || status == ComplaintStatus.REJECTED
+
+    fun isStartOverdue(nowMillis: Long): Boolean =
+        startedAt == null && !isClosed() && nowMillis > startDeadlineAt
+
+    fun isCompletionOverdue(nowMillis: Long): Boolean =
+        startedAt != null && completedAt == null && !isClosed() &&
+            completionDeadlineAt != null && nowMillis > completionDeadlineAt
+
     fun isOverdue(nowMillis: Long): Boolean {
-        return status != ComplaintStatus.VERIFIED && nowMillis > dueAt
+        return !isClosed() && (isStartOverdue(nowMillis) || isCompletionOverdue(nowMillis) || nowMillis > dueAt)
     }
 
     fun resolutionMinutes(): Long? {

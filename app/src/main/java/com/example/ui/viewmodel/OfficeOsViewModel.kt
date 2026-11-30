@@ -266,15 +266,20 @@ class OfficeOsViewModel(
         transientState.value = transientState.value.copy(pendingShareIntent = null)
     }
 
-    fun signIn(identifier: String, password: String, portalRole: String) {
+    fun signIn(identifier: String, password: String, portalRole: String? = null, rememberMe: Boolean = true) {
         viewModelScope.launch {
             transientState.value = transientState.value.copy(isBusy = true, authError = null)
-            when (val result = repository.authenticate(identifier, password, portalRole)) {
+            when (val result = repository.authenticate(identifier, password, portalRole, rememberMe)) {
                 is AuthResult.Success -> {
-                    val banner = when (portalRole) {
-                        UserRole.ADMIN -> "Signed in to KV Workplace Admin Console"
-                        UserRole.SUPERVISOR -> "Signed in to Supervisor Walkthrough Dashboard"
-                        else -> "App login saved for ${result.employee.fullName}. Tap Shift Login inside the app to launch Work Mode."
+                    val emp = result.employee
+                    val isSuper = emp.role == UserRole.ADMIN &&
+                        (emp.isSuperAdmin || emp.employeeCode.equals("admin", ignoreCase = true))
+                    val banner = when {
+                        emp.mustChangePassword -> "First-time login verified. Create a personal password to continue."
+                        isSuper -> "Signed in as Super Admin (Platform Control)"
+                        emp.role == UserRole.ADMIN -> "Signed in to ${emp.companyName} Admin Portal"
+                        emp.role == UserRole.SUPERVISOR -> "Signed in to Supervisor Portal"
+                        else -> "Signed in as ${emp.fullName} (${emp.companyName})"
                     }
                     transientState.value = transientState.value.copy(
                         isBusy = false,
@@ -289,6 +294,19 @@ class OfficeOsViewModel(
                         authError = result.message
                     )
                 }
+            }
+        }
+    }
+
+    fun validateCurrentSession(userId: String) {
+        viewModelScope.launch {
+            val revocationNotice = repository.validateActiveSessionOrRevoke(userId)
+            if (revocationNotice != null) {
+                callDurationMonitor.stopMonitoring()
+                transientState.value = TransientUiState(
+                    authError = revocationNotice,
+                    statusBanner = revocationNotice
+                )
             }
         }
     }
@@ -515,7 +533,10 @@ class OfficeOsViewModel(
         department: String,
         phoneNumber: String,
         shiftType: String,
-        shiftWindow: String
+        shiftWindow: String,
+        contactType: String = com.example.data.local.ShiftContactType.SUPERVISOR,
+        supervisorGender: String = com.example.data.local.StaffGender.MALE,
+        shiftName: String = "Morning Shift"
     ) {
         val adminCode = uiState.value.currentUser?.employeeCode ?: "admin"
         viewModelScope.launch {
@@ -527,12 +548,15 @@ class OfficeOsViewModel(
                 department = department,
                 phoneNumber = phoneNumber,
                 shiftType = shiftType,
-                shiftWindow = shiftWindow
+                shiftWindow = shiftWindow,
+                contactType = contactType,
+                supervisorGender = supervisorGender,
+                shiftName = shiftName
             )
             transientState.value = transientState.value.copy(
                 statusBanner = res.fold(
-                    onSuccess = { "Updated supervisor deployment for ${it.fullName}." },
-                    onFailure = { it.message ?: "Failed to save supervisor." }
+                    onSuccess = { "Updated shift contact deployment for ${it.fullName}." },
+                    onFailure = { it.message ?: "Failed to save contact." }
                 )
             )
         }
@@ -674,7 +698,8 @@ class OfficeOsViewModel(
         shiftName: String,
         shiftStartHour: Int,
         shiftEndHour: Int,
-        initialPassword: String
+        initialPassword: String,
+        gender: String = com.example.data.local.StaffGender.MALE
     ) {
         val adminCode = uiState.value.currentUser?.employeeCode ?: "admin"
         viewModelScope.launch {
@@ -687,7 +712,8 @@ class OfficeOsViewModel(
                 shiftName = shiftName,
                 shiftStartHour = shiftStartHour,
                 shiftEndHour = shiftEndHour,
-                initialPassword = initialPassword
+                initialPassword = initialPassword,
+                gender = gender
             )
             transientState.value = transientState.value.copy(
                 statusBanner = res.fold(

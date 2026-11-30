@@ -26,6 +26,7 @@ import androidx.compose.material.icons.outlined.Groups
 import androidx.compose.material.icons.outlined.QrCode2
 import androidx.compose.material.icons.outlined.ReportProblem
 import androidx.compose.material.icons.outlined.SwapHoriz
+import androidx.compose.material.icons.outlined.SwapVert
 import androidx.compose.material.icons.outlined.Verified
 import androidx.compose.material.icons.outlined.WarningAmber
 import androidx.compose.material3.AlertDialog
@@ -37,11 +38,12 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.ScrollableTabRow
 import androidx.compose.material3.Tab
-import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -60,6 +62,8 @@ import com.example.data.local.EmployeeEntity
 import com.example.data.local.FloorAssignmentEntity
 import com.example.data.local.HousekeepingCatalog
 import com.example.data.local.HousekeepingZoneEntity
+import com.example.data.local.MovementAlertStatus
+import com.example.data.local.ShiftStatus
 import com.example.data.local.UserRole
 import com.example.ui.components.EmptyLedgerCard
 import com.example.ui.components.MetricTile
@@ -79,6 +83,8 @@ import com.example.ui.theme.EmeraldLive
 import com.example.ui.theme.EmeraldSoft
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.viewmodel.HousekeepingUiState
+import com.example.ui.viewmodel.MasterOpsUiState
+import com.example.ui.viewmodel.MasterOpsViewModel
 import com.example.ui.viewmodel.OfficeOsUiState
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -88,36 +94,82 @@ import java.util.Locale
 fun AdminHousekeepingTab(
     officeState: OfficeOsUiState,
     hkState: HousekeepingUiState,
+    masterState: MasterOpsUiState,
+    masterOpsViewModel: MasterOpsViewModel,
     onCreateZone: (qrCode: String, building: String, floor: String, wing: String, areaType: String, areaName: String) -> Unit,
     onAssignEmployee: (zoneId: String, employeeId: String, scheduleType: String, shiftName: String) -> Unit,
+    onAssignFloorArea: (
+        building: String,
+        floorName: String,
+        areaName: String,
+        employeeId: String,
+        scheduleType: String,
+        shiftName: String,
+        replaceExisting: Boolean,
+        reason: String
+    ) -> Unit = { _, _, _, _, _, _, _, _ -> },
+    onTransferAssignment: (
+        assignment: FloorAssignmentEntity,
+        targetFloorName: String,
+        targetAreaName: String,
+        reason: String
+    ) -> Unit = { _, _, _, _ -> },
     onReassignEmployee: (assignment: FloorAssignmentEntity, newEmployeeId: String, reason: String) -> Unit,
     onUnassignEmployee: (assignment: FloorAssignmentEntity) -> Unit,
+    initialSubTab: Int = 0,
     modifier: Modifier = Modifier
 ) {
-    var subTab by rememberSaveable { mutableIntStateOf(0) }
+    val admin = officeState.currentUser ?: return
+    var subTab by rememberSaveable { mutableIntStateOf(initialSubTab) }
+    LaunchedEffect(initialSubTab) {
+        if (initialSubTab in 0..4) {
+            subTab = initialSubTab
+        }
+    }
     val housekeepingStaff = remember(officeState.allEmployees) {
         officeState.allEmployees.filter { it.role == UserRole.EMPLOYEE && it.isActive }
     }
+    val openMovementAlertsCount = remember(masterState.movementAlerts) {
+        masterState.movementAlerts.count {
+            it.status == MovementAlertStatus.MOVEMENT_ALERT || it.status == MovementAlertStatus.ESCALATED
+        }
+    }
 
     Column(modifier = modifier.fillMaxSize()) {
-        TabRow(selectedTabIndex = subTab) {
+        ScrollableTabRow(selectedTabIndex = subTab, edgePadding = 8.dp) {
             Tab(
                 selected = subTab == 0,
                 onClick = { subTab = 0 },
-                text = { Text("Live Monitor") },
+                text = { Text("Monitor") },
                 modifier = Modifier.testTag("admin_hk_monitor_tab")
             )
             Tab(
                 selected = subTab == 1,
                 onClick = { subTab = 1 },
-                text = { Text("Assignments") },
+                text = { Text("Floor Staff Assign") },
                 modifier = Modifier.testTag("admin_hk_assignments_tab")
             )
             Tab(
                 selected = subTab == 2,
                 onClick = { subTab = 2 },
-                text = { Text("QR & Scans") },
+                text = {
+                    Text(
+                        if (openMovementAlertsCount > 0) "Movement ($openMovementAlertsCount)" else "Movement"
+                    )
+                },
+                modifier = Modifier.testTag("admin_hk_movement_tab")
+            )
+            Tab(
+                selected = subTab == 3,
+                onClick = { subTab = 3 },
+                text = { Text("QR") },
                 modifier = Modifier.testTag("admin_hk_qr_tab")
+            )
+            Tab(
+                selected = subTab == 4,
+                onClick = { subTab = 4 },
+                text = { Text("Master Ops") },
+                modifier = Modifier.testTag("admin_hk_master_ops_tab")
             )
         }
 
@@ -128,16 +180,50 @@ fun AdminHousekeepingTab(
             )
 
             1 -> AdminHkAssignmentsSubTab(
+                officeState = officeState,
                 hkState = hkState,
+                masterState = masterState,
                 staffPool = housekeepingStaff,
-                onAssignEmployee = onAssignEmployee,
+                onAssignFloorArea = onAssignFloorArea,
+                onTransferAssignment = onTransferAssignment,
                 onReassignEmployee = onReassignEmployee,
                 onUnassignEmployee = onUnassignEmployee
             )
 
-            else -> AdminHkQrManagerSubTab(
+            2 -> AdminMovementMonitoringSubTab(
+                admin = admin,
+                officeState = officeState,
+                masterState = masterState,
+                masterOpsViewModel = masterOpsViewModel
+            )
+
+            3 -> AdminHkQrManagerSubTab(
                 hkState = hkState,
                 onCreateZone = onCreateZone
+            )
+
+            else -> AdminMasterConfigSubTab(
+                admin = admin,
+                officeState = officeState,
+                masterState = masterState,
+                onAddFloor = { name -> masterOpsViewModel.addDynamicFloor(admin, name) },
+                onToggleFloor = { floor, active -> masterOpsViewModel.toggleDynamicFloor(admin, floor, active) },
+                onAddArea = { floorId, areaName -> masterOpsViewModel.addDynamicArea(admin, floorId, areaName) },
+                onAddLocation = { floorId, areaId, locName -> masterOpsViewModel.addDynamicLocation(admin, floorId, areaId, locName) },
+                onAddCategory = { name -> masterOpsViewModel.addComplaintCategory(admin, name) },
+                onEmergencyUnlockShift = { empId, reason -> masterOpsViewModel.adminEmergencyUnlockShift(admin, empId, reason) },
+                onUpdateMovementSettings = { enabled, threshold, tolerance, startH, endH, disFloors, disStaff ->
+                    masterOpsViewModel.updateMovementSettings(
+                        admin = admin,
+                        isEnabled = enabled,
+                        thresholdMinutes = threshold,
+                        toleranceMeters = tolerance,
+                        startHour = startH,
+                        endHour = endH,
+                        disabledFloorsCsv = disFloors,
+                        disabledStaffCodesCsv = disStaff
+                    )
+                }
             )
         }
     }
@@ -361,20 +447,64 @@ private fun AdminHkLiveMonitorSubTab(
 
 @Composable
 private fun AdminHkAssignmentsSubTab(
+    officeState: OfficeOsUiState,
     hkState: HousekeepingUiState,
+    masterState: MasterOpsUiState,
     staffPool: List<EmployeeEntity>,
-    onAssignEmployee: (String, String, String, String) -> Unit,
+    onAssignFloorArea: (
+        building: String,
+        floorName: String,
+        areaName: String,
+        employeeId: String,
+        scheduleType: String,
+        shiftName: String,
+        replaceExisting: Boolean,
+        reason: String
+    ) -> Unit,
+    onTransferAssignment: (
+        assignment: FloorAssignmentEntity,
+        targetFloorName: String,
+        targetAreaName: String,
+        reason: String
+    ) -> Unit,
     onReassignEmployee: (FloorAssignmentEntity, String, String) -> Unit,
     onUnassignEmployee: (FloorAssignmentEntity) -> Unit
 ) {
-    var selectedZoneId by rememberSaveable(hkState.zones) { mutableStateOf(hkState.zones.firstOrNull()?.id.orEmpty()) }
+    val activeFloors = remember(masterState.floors) {
+        masterState.floors.filter { it.isActive }.sortedBy { it.sortOrder }
+    }
+    var selectedBuilding by rememberSaveable { mutableStateOf(HousekeepingCatalog.buildings.first()) }
+    var selectedFloorId by rememberSaveable(activeFloors) {
+        mutableStateOf(activeFloors.firstOrNull()?.id.orEmpty())
+    }
+    val selectedFloor = remember(activeFloors, selectedFloorId) {
+        activeFloors.firstOrNull { it.id == selectedFloorId } ?: activeFloors.firstOrNull()
+    }
+    val areasOnSelectedFloor = remember(masterState.areas, selectedFloor?.id) {
+        val dynamic = if (selectedFloor != null) {
+            masterState.areas
+                .filter { it.floorId == selectedFloor.id && it.isActive }
+                .sortedBy { it.sortOrder }
+                .map { it.name }
+        } else emptyList()
+        if (dynamic.isNotEmpty()) dynamic else listOf("Restroom", "Pantry", "Workstation")
+    }
+    var selectedAreaName by rememberSaveable(selectedFloor?.id, areasOnSelectedFloor) {
+        mutableStateOf(areasOnSelectedFloor.firstOrNull() ?: "Restroom")
+    }
     var selectedEmployeeId by rememberSaveable(staffPool) { mutableStateOf(staffPool.firstOrNull()?.id.orEmpty()) }
     var staffSearch by rememberSaveable { mutableStateOf("") }
     var scheduleType by rememberSaveable { mutableStateOf(AssignmentSchedule.DAILY) }
     var shiftName by rememberSaveable { mutableStateOf("Day Shift 09:00–18:00") }
+    var allowMultipleAreas by rememberSaveable { mutableStateOf(false) }
+    var assignmentReason by rememberSaveable { mutableStateOf("") }
 
     var reassignTarget by remember { mutableStateOf<FloorAssignmentEntity?>(null) }
     var reassignReason by remember { mutableStateOf("Shift coverage balance") }
+    var transferTarget by remember { mutableStateOf<FloorAssignmentEntity?>(null) }
+    var transferFloorName by remember { mutableStateOf("") }
+    var transferAreaName by remember { mutableStateOf("Restroom") }
+    var transferReason by remember { mutableStateOf("") }
 
     val matchingStaff = remember(staffPool, staffSearch) {
         if (staffSearch.isBlank()) staffPool
@@ -383,46 +513,112 @@ private fun AdminHkAssignmentsSubTab(
         }
     }
 
+    val todayKey = remember { SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date()) }
+    val employeesById = remember(officeState.allEmployees) { officeState.allEmployees.associateBy { it.id } }
+
+    fun workingStatusFor(employeeId: String): Pair<String, Boolean> {
+        val emp = employeesById[employeeId]
+        if (emp != null && !emp.isActive) return "Inactive" to false
+        val activeShift = officeState.allAttendance.firstOrNull {
+            it.employeeId == employeeId && (it.status == ShiftStatus.ACTIVE || it.status == ShiftStatus.ON_BREAK)
+        }
+        if (activeShift != null) return "Working" to true
+        val completed = officeState.allAttendance.any {
+            it.employeeId == employeeId && it.dateKey == todayKey && it.status == ShiftStatus.COMPLETED
+        }
+        return (if (completed) "Shift Completed" else "Shift Not Started") to false
+    }
+
     val activeAssignments = remember(hkState.assignments) { hkState.assignments.filter { it.isActive } }
     val historyAssignments = remember(hkState.assignments) { hkState.assignments.filter { !it.isActive } }
-    val assignedZoneIds = remember(activeAssignments) { activeAssignments.map { it.zoneId }.toSet() }
-    val unassignedZones = remember(hkState.zones, assignedZoneIds) { hkState.zones.filter { it.id !in assignedZoneIds } }
+    val selectedFloorAreaStaff = remember(activeAssignments, selectedFloor?.name, selectedAreaName) {
+        val flName = selectedFloor?.name.orEmpty()
+        activeAssignments.filter {
+            it.floorName.equals(flName, ignoreCase = true) &&
+                it.areaName.equals(selectedAreaName, ignoreCase = true)
+        }
+    }
 
     LazyColumn(
-        modifier = Modifier.fillMaxSize(),
+        modifier = Modifier
+            .fillMaxSize()
+            .testTag("admin_floor_staff_assignment_screen"),
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        // Assign Employee Form
+        // FLOOR STAFF ASSIGNMENT (Floor -> Area -> Staff Members)
         item {
             OfficeCard {
-                Text("Assign Housekeeping Staff to Floor / Area", style = MaterialTheme.typography.titleMedium)
+                Text("FLOOR STAFF ASSIGNMENT", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                 Text(
-                    text = "Supports multiple employees per area & one employee managing multiple floors.",
+                    text = "Dynamic Floor → Area → Staff assignment. Syncs instantly with Supervisor Floor Staff Details, Complaint Visibility & Movement Monitoring.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 Spacer(modifier = Modifier.height(10.dp))
 
-                Text("Select Floor & Area", style = MaterialTheme.typography.labelSmall)
+                Text("1. Select Building", style = MaterialTheme.typography.labelSmall)
                 Row(
                     modifier = Modifier.horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    hkState.zones.forEach { z ->
+                    HousekeepingCatalog.buildings.forEach { b ->
                         FilterChip(
-                            selected = selectedZoneId == z.id,
-                            onClick = { selectedZoneId = z.id },
-                            label = { Text("${z.floorName} • ${z.areaName} (${z.qrCode})") }
+                            selected = selectedBuilding == b,
+                            onClick = { selectedBuilding = b },
+                            label = { Text(b) }
                         )
                     }
                 }
 
                 Spacer(modifier = Modifier.height(8.dp))
+                Text("2. Select Floor (Dynamic Admin Config)", style = MaterialTheme.typography.labelSmall)
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    activeFloors.forEach { fl ->
+                        FilterChip(
+                            selected = selectedFloor?.id == fl.id,
+                            onClick = { selectedFloorId = fl.id },
+                            label = { Text(fl.name) }
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(8.dp))
+                Text("3. Select Area under ${selectedFloor?.name ?: "Floor"}", style = MaterialTheme.typography.labelSmall)
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    areasOnSelectedFloor.forEach { area ->
+                        FilterChip(
+                            selected = selectedAreaName.equals(area, ignoreCase = true),
+                            onClick = { selectedAreaName = area },
+                            label = { Text(area) }
+                        )
+                    }
+                }
+
+                // Preview currently assigned staff on selected Floor -> Area
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = if (selectedFloorAreaStaff.isEmpty()) {
+                        "Current on ${selectedFloor?.name ?: "Floor"} • $selectedAreaName: No Staff Assigned"
+                    } else {
+                        "Current on ${selectedFloor?.name ?: "Floor"} • $selectedAreaName: " +
+                            selectedFloorAreaStaff.joinToString(", ") { "${it.employeeName} (${it.employeeCode})" }
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (selectedFloorAreaStaff.isEmpty()) AmberShift else CobaltPrimary
+                )
+
+                Spacer(modifier = Modifier.height(8.dp))
                 OutlinedTextField(
                     value = staffSearch,
                     onValueChange = { staffSearch = it },
-                    label = { Text("Search Staff by Employee ID or Name (e.g. EMP007)") },
+                    label = { Text("4. Search Staff by Employee ID or Name (e.g. EMP007)") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -441,7 +637,23 @@ private fun AdminHkAssignmentsSubTab(
                 }
 
                 Spacer(modifier = Modifier.height(8.dp))
-                Text("Schedule Type", style = MaterialTheme.typography.labelSmall)
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    FilterChip(
+                        selected = !allowMultipleAreas,
+                        onClick = { allowMultipleAreas = false },
+                        label = { Text("Transfer / Replace Existing Area") }
+                    )
+                    FilterChip(
+                        selected = allowMultipleAreas,
+                        onClick = { allowMultipleAreas = true },
+                        label = { Text("Keep Existing Areas (Multi-Area)") }
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(8.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     AssignmentSchedule.all.forEach { s ->
                         FilterChip(
@@ -460,15 +672,34 @@ private fun AdminHkAssignmentsSubTab(
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
+                Spacer(modifier = Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = assignmentReason,
+                    onValueChange = { assignmentReason = it },
+                    label = { Text("Reason for Assignment / Transfer (Optional)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
 
                 Spacer(modifier = Modifier.height(12.dp))
                 Button(
                     onClick = {
-                        if (selectedZoneId.isNotBlank() && selectedEmployeeId.isNotBlank()) {
-                            onAssignEmployee(selectedZoneId, selectedEmployeeId, scheduleType, shiftName)
+                        val floorName = selectedFloor?.name.orEmpty()
+                        if (floorName.isNotBlank() && selectedAreaName.isNotBlank() && selectedEmployeeId.isNotBlank()) {
+                            onAssignFloorArea(
+                                selectedBuilding,
+                                floorName,
+                                selectedAreaName,
+                                selectedEmployeeId,
+                                scheduleType,
+                                shiftName,
+                                !allowMultipleAreas,
+                                assignmentReason
+                            )
+                            assignmentReason = ""
                         }
                     },
-                    enabled = selectedZoneId.isNotBlank() && selectedEmployeeId.isNotBlank(),
+                    enabled = selectedFloor != null && selectedAreaName.isNotBlank() && selectedEmployeeId.isNotBlank(),
                     shape = RoundedCornerShape(12.dp),
                     colors = ButtonDefaults.buttonColors(containerColor = CobaltPrimary),
                     modifier = Modifier
@@ -478,45 +709,21 @@ private fun AdminHkAssignmentsSubTab(
                 ) {
                     Icon(Icons.Outlined.AssignmentInd, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(modifier = Modifier.width(6.dp))
-                    Text("Save Floor Assignment")
+                    Text("Assign Staff to ${selectedFloor?.name ?: "Floor"} • $selectedAreaName")
                 }
             }
         }
 
-        // Unassigned Zones Alert
-        if (unassignedZones.isNotEmpty()) {
-            item {
-                SectionHeader(
-                    title = "Unassigned Areas (${unassignedZones.size})",
-                    subtitle = "No housekeeping staff currently assigned"
-                )
-            }
-            items(unassignedZones, key = { it.id }) { z ->
-                OfficeCard(borderColor = AmberShift.copy(alpha = 0.6f)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("${z.floorName} • ${z.wing} • ${z.areaName}", style = MaterialTheme.typography.titleSmall)
-                            Text("${z.building} • ${z.qrCode}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
-                        StatusPill("NOT ASSIGNED", AmberSoft, AmberShift)
-                    }
-                }
-            }
-        }
-
-        // Active Floor Assignments
+        // Active Floor Assignments with Working Status & Transfer / Reassign / Remove
         item {
             SectionHeader(
-                title = "Active Floor Assignments (${activeAssignments.size})",
-                subtitle = "Reassign or remove staff at any time — history is preserved automatically"
+                title = "Active Floor & Area Staff Assignments (${activeAssignments.size})",
+                subtitle = "Shows live working status • Transfer floors, swap staff, or remove cleanly"
             )
         }
 
         items(activeAssignments, key = { it.id }) { a ->
+            val (workStatus, isWorking) = workingStatusFor(a.employeeId)
             OfficeCard {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -524,59 +731,189 @@ private fun AdminHkAssignmentsSubTab(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
-                        Text("${a.floorName} • ${a.wing} • ${a.areaName}", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-                        Text("${a.employeeCode} • ${a.employeeName}", style = MaterialTheme.typography.bodySmall, color = CobaltPrimary)
-                        Text("${a.qrCode} • ${a.scheduleType} • ${a.shiftName}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        if (!a.previousEmployeeCode.isNullOrBlank()) {
+                        Text(
+                            text = "${a.floorName} → ${a.areaName}",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = "${a.employeeName} (${a.employeeCode})",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = CobaltPrimary
+                        )
+                        Text(
+                            text = "${a.building} • ${a.scheduleType} • ${a.shiftName}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        if (a.reassignmentNote.isNotBlank()) {
                             Text(
-                                text = "Reassigned from ${a.previousEmployeeCode} (${a.reassignmentNote})",
+                                text = a.reassignmentNote,
                                 style = MaterialTheme.typography.labelSmall,
                                 color = AmberShift
                             )
                         }
                     }
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        StatusPill(
-                            label = a.assignmentStatus,
-                            containerColor = if (a.assignmentStatus == AssignmentStatus.REASSIGNED) CobaltContainer else EmeraldSoft,
-                            contentColor = if (a.assignmentStatus == AssignmentStatus.REASSIGNED) CobaltPrimary else EmeraldLive
-                        )
-                        IconButton(onClick = { reassignTarget = a }) {
-                            Icon(Icons.Outlined.SwapHoriz, contentDescription = "Reassign ${a.areaName}")
-                        }
-                        IconButton(onClick = { onUnassignEmployee(a) }) {
-                            Icon(Icons.Outlined.DeleteOutline, contentDescription = "Unassign ${a.employeeCode}", tint = CrimsonAlert)
-                        }
+                    StatusPill(
+                        label = workStatus,
+                        containerColor = when {
+                            isWorking -> EmeraldSoft
+                            workStatus == "Inactive" -> CrimsonSoft
+                            else -> AmberSoft
+                        },
+                        contentColor = when {
+                            isWorking -> EmeraldLive
+                            workStatus == "Inactive" -> CrimsonAlert
+                            else -> AmberShift
+                        },
+                        leadingDot = isWorking
+                    )
+                }
+                Spacer(modifier = Modifier.height(8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = {
+                            transferTarget = a
+                            transferFloorName = activeFloors.firstOrNull()?.name ?: a.floorName
+                            transferAreaName = "Restroom"
+                            transferReason = ""
+                        },
+                        modifier = Modifier.weight(1f).height(48.dp)
+                    ) {
+                        Icon(Icons.Outlined.SwapVert, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Transfer")
+                    }
+                    OutlinedButton(
+                        onClick = { reassignTarget = a },
+                        modifier = Modifier.weight(1f).height(48.dp)
+                    ) {
+                        Icon(Icons.Outlined.SwapHoriz, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Swap")
+                    }
+                    IconButton(
+                        onClick = { onUnassignEmployee(a) },
+                        modifier = Modifier.size(48.dp)
+                    ) {
+                        Icon(Icons.Outlined.DeleteOutline, contentDescription = "Remove ${a.employeeCode}", tint = CrimsonAlert)
                     }
                 }
             }
         }
 
-        // Previous Assignment History
+        // Historical Assignments & Transfer Audit Trail
         if (historyAssignments.isNotEmpty()) {
             item {
                 SectionHeader(
-                    title = "Previous Assignment & Reassignment History",
-                    subtitle = "Audit trail of replaced or unassigned floor duties"
+                    title = "Historical Assignments & Reassignment Audit (${historyAssignments.size})",
+                    subtitle = "Previous floor/area -> new floor/area, admin ID, date/time & reason"
                 )
             }
-            items(historyAssignments.take(15), key = { it.id }) { h ->
+            items(historyAssignments.take(25), key = { it.id }) { h ->
                 OfficeCard {
-                    Text("${h.floorName} • ${h.areaName} — ${h.employeeCode} (${h.employeeName})", style = MaterialTheme.typography.titleSmall)
                     Text(
-                        text = "${h.assignmentStatus} • ${TelemetryFormatters.formatDateTime(h.assignedAt)} • ${h.reassignmentNote.ifBlank { "Archived" }}",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        text = "${h.employeeName} (${h.employeeCode}) • ${h.floorName} → ${h.areaName}",
+                        style = MaterialTheme.typography.titleSmall
                     )
+                    Text(
+                        text = "${h.assignmentStatus} • By ${h.assignedByCode} • ${TelemetryFormatters.formatDateTime(h.assignedAt)}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = CobaltPrimary
+                    )
+                    if (h.reassignmentNote.isNotBlank()) {
+                        Text(
+                            text = h.reassignmentNote,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                 }
             }
         }
     }
 
+    // Transfer Floor / Area Dialog
+    transferTarget?.let { target ->
+        val transferFloorObj = activeFloors.firstOrNull { it.name.equals(transferFloorName, ignoreCase = true) }
+        val transferAreas = remember(masterState.areas, transferFloorObj?.id) {
+            val dynamic = transferFloorObj?.let { fl ->
+                masterState.areas.filter { it.floorId == fl.id && it.isActive }.map { it.name }
+            }.orEmpty()
+            if (dynamic.isNotEmpty()) dynamic else listOf("Restroom", "Pantry", "Workstation")
+        }
+        LaunchedEffect(transferAreas) {
+            if (transferAreas.none { it.equals(transferAreaName, ignoreCase = true) }) {
+                transferAreaName = transferAreas.firstOrNull().orEmpty()
+            }
+        }
+        AlertDialog(
+            onDismissRequest = { transferTarget = null },
+            title = { Text("Transfer ${target.employeeName} (${target.employeeCode})") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "Current: ${target.floorName} → ${target.areaName}",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Text("Target Floor", style = MaterialTheme.typography.labelSmall)
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        activeFloors.forEach { fl ->
+                            FilterChip(
+                                selected = transferFloorName.equals(fl.name, ignoreCase = true),
+                                onClick = { transferFloorName = fl.name },
+                                label = { Text(fl.name) }
+                            )
+                        }
+                    }
+                    Text("Target Area", style = MaterialTheme.typography.labelSmall)
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        transferAreas.forEach { ar ->
+                            FilterChip(
+                                selected = transferAreaName.equals(ar, ignoreCase = true),
+                                onClick = { transferAreaName = ar },
+                                label = { Text(ar) }
+                            )
+                        }
+                    }
+                    OutlinedTextField(
+                        value = transferReason,
+                        onValueChange = { transferReason = it },
+                        label = { Text("Reason for Transfer (Optional)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onTransferAssignment(target, transferFloorName, transferAreaName, transferReason)
+                        transferTarget = null
+                    },
+                    enabled = transferFloorName.isNotBlank() && transferAreaName.isNotBlank()
+                ) {
+                    Text("Confirm Transfer")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { transferTarget = null }) { Text("Cancel") }
+            }
+        )
+    }
+
+    // Swap / Reassign Staff Member Dialog
     reassignTarget?.let { target ->
         AlertDialog(
             onDismissRequest = { reassignTarget = null },
-            title = { Text("Reassign ${target.floorName} • ${target.areaName}") },
+            title = { Text("Swap Staff • ${target.floorName} → ${target.areaName}") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedTextField(

@@ -14,7 +14,9 @@ data class HealthResponseDto(
 data class LoginRequestDto(
     val identifier: String,
     val password: String,
-    val portal: String // EMPLOYEE or ADMIN
+    val portal: String, // EMPLOYEE, SUPERVISOR, or ADMIN
+    val companyId: String? = null,
+    val companyCode: String? = null
 )
 
 @JsonClass(generateAdapter = true)
@@ -23,7 +25,122 @@ data class LoginResponseDto(
     val userId: String,
     val employeeCode: String,
     val fullName: String,
-    val role: String
+    val role: String,
+    val companyId: String? = null,
+    val companyCode: String? = null,
+    val companyName: String? = null,
+    val isSuperAdmin: Boolean? = null
+)
+
+@JsonClass(generateAdapter = true)
+data class CompanyVerifyRequestDto(
+    val companyCode: String,
+    val companyName: String? = null,
+    val deviceFingerprint: String? = null
+)
+
+@JsonClass(generateAdapter = true)
+data class CompanyVerifyResponseDto(
+    val verified: Boolean = false,
+    val companyId: String = "",
+    val companyCode: String = "",
+    val companyName: String = "",
+    val companyLogo: String = "",
+    val companyStatus: String = "ACTIVE",
+    val verifiedAt: String? = null
+)
+
+@JsonClass(generateAdapter = true)
+data class CompanyStatusResponseDto(
+    val companyId: String = "",
+    val companyCode: String = "",
+    val companyName: String = "",
+    val companyLogo: String = "",
+    val companyStatus: String = "ACTIVE",
+    val isActive: Boolean = true,
+    val checkedAt: String? = null
+)
+
+@JsonClass(generateAdapter = true)
+data class CompanyDeviceRegisterRequestDto(
+    val companyCode: String,
+    val deviceFingerprint: String,
+    val deviceModel: String,
+    val manufacturer: String,
+    val androidVersion: String
+)
+
+@JsonClass(generateAdapter = true)
+data class CompanyDeviceRegisterResponseDto(
+    val registered: Boolean = false
+)
+
+@JsonClass(generateAdapter = true)
+data class OrgDefaultShiftDto(
+    val code: String,
+    val displayName: String,
+    val startTime: String,
+    val endTime: String
+)
+
+@JsonClass(generateAdapter = true)
+data class OrgDepartmentSpecDto(
+    val name: String,
+    val parentGroup: String = "",
+    val description: String = "",
+    val defaultShiftCode: String = ""
+)
+
+@JsonClass(generateAdapter = true)
+data class AdminOrganizationDto(
+    val id: String = "",
+    val companyId: String = "",
+    val companyCode: String = "",
+    val companyName: String = "",
+    val companyLogo: String = "",
+    val companyStatus: String = "ACTIVE",
+    val isActive: Boolean = true,
+    val address: String = "",
+    val contactPhone: String = "",
+    val employeeCount: Int = 0,
+    val activeDeviceCount: Int = 0,
+    val geofenceRequired: Boolean = true,
+    val allowCompanySwitchWhenIdle: Boolean = true,
+    val maxRegisteredDevices: Int = 500,
+    val defaultShifts: List<OrgDefaultShiftDto> = emptyList(),
+    val departments: List<OrgDepartmentSpecDto> = emptyList(),
+    val shiftCount: Int = 0,
+    val departmentCount: Int = 0
+)
+
+@JsonClass(generateAdapter = true)
+data class AdminOrganizationsListResponseDto(
+    val organizations: List<AdminOrganizationDto> = emptyList()
+)
+
+@JsonClass(generateAdapter = true)
+data class CreateAdminOrganizationRequestDto(
+    val name: String,
+    val code: String? = null,
+    val logoBase64: String? = null,
+    val logoUrl: String? = null,
+    val address: String? = null,
+    val contactPhone: String? = null,
+    val geofenceRequired: Boolean = true,
+    val maxRegisteredDevices: Int = 500,
+    val defaultShifts: List<OrgDefaultShiftDto> = emptyList(),
+    val departments: List<OrgDepartmentSpecDto> = emptyList()
+)
+
+@JsonClass(generateAdapter = true)
+data class ToggleOrganizationStatusRequestDto(
+    val isActive: Boolean,
+    val reason: String? = null
+)
+
+@JsonClass(generateAdapter = true)
+data class AdminOrganizationMutationResponseDto(
+    val organization: AdminOrganizationDto? = null
 )
 
 @JsonClass(generateAdapter = true)
@@ -101,4 +218,34 @@ data class SyncBatchResponseDto(
     val acceptedCallIds: List<String>,
     val acceptedDeviceIds: List<String>,
     val serverTimestamp: Long
+)
+
+@JsonClass(generateAdapter = true)
+data class AppVersionPayloadDto(
+    val id: String = "",
+    val versionName: String,
+    val versionCode: Int = 1,
+    val releaseDate: String = "",
+    val releaseTitle: String = "",
+    val newFeatures: List<String> = emptyList(),
+    val bugFixes: List<String> = emptyList(),
+    val performanceImprovements: List<String> = emptyList(),
+    val securityUpdates: List<String> = emptyList(),
+    val updateInstructions: String = "",
+    val updateType: String = "OPTIONAL",
+    val minSupportedVersion: String = "1.0.0",
+    val distributionChannel: String = "GOOGLE_PLAY",
+    val updateUrl: String = "",
+    val publicationStatus: String = "PUBLISHED"
+)
+
+@JsonClass(generateAdapter = true)
+data class AppVersionCheckResponseDto(
+    val installedVersion: String = "1.0.0",
+    val updateAvailable: Boolean = false,
+    val isSupported: Boolean = true,
+    val isMandatory: Boolean = false,
+    val latestVersion: String = "1.0.0",
+    val minSupportedVersion: String = "1.0.0",
+    val update: AppVersionPayloadDto? = null
 )

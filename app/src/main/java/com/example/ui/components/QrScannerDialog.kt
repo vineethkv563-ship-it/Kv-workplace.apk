@@ -123,6 +123,9 @@ fun QrScannerDialog(
         }
     }
 
+    val latestScanType = androidx.compose.runtime.rememberUpdatedState(scanType)
+    val latestOnQrScanned = androidx.compose.runtime.rememberUpdatedState(onQrScanned)
+
     Dialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false)
@@ -155,18 +158,21 @@ fun QrScannerDialog(
                         )
                         Column {
                             Text(
-                                text = "Scan Location QR Code",
+                                text = "Scan Floor Deployment QR",
                                 style = MaterialTheme.typography.titleMedium,
                                 color = IceText
                             )
                             Text(
-                                text = "Verify floor presence at wall-mounted QR",
+                                text = "Scan the wall-mounted floor QR code to record presence",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = IceMuted
                             )
                         }
                     }
-                    IconButton(onClick = onDismiss) {
+                    IconButton(
+                        onClick = onDismiss,
+                        modifier = Modifier.testTag("qr_scanner_close_button")
+                    ) {
                         Icon(Icons.Outlined.Close, contentDescription = "Close scanner", tint = IceMuted)
                     }
                 }
@@ -175,12 +181,14 @@ fun QrScannerDialog(
                     FilterChip(
                         selected = scanType == QrScanType.CHECK_IN,
                         onClick = { scanType = QrScanType.CHECK_IN },
-                        label = { Text("Check-In") }
+                        label = { Text("Check-In") },
+                        modifier = Modifier.testTag("qr_mode_check_in")
                     )
                     FilterChip(
                         selected = scanType == QrScanType.CHECK_OUT,
                         onClick = { scanType = QrScanType.CHECK_OUT },
-                        label = { Text("Check-Out") }
+                        label = { Text("Check-Out") },
+                        modifier = Modifier.testTag("qr_mode_check_out")
                     )
                 }
 
@@ -188,7 +196,7 @@ fun QrScannerDialog(
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(220.dp)
+                        .height(230.dp)
                         .clip(RoundedCornerShape(16.dp))
                         .background(ObsidianDeep),
                     contentAlignment = Alignment.Center
@@ -197,12 +205,12 @@ fun QrScannerDialog(
                         CameraQrPreviewBox(
                             lifecycleOwner = lifecycleOwner,
                             onDetected = { decoded ->
-                                onQrScanned(decoded, scanType)
+                                latestOnQrScanned.value(decoded, latestScanType.value)
                             }
                         )
                         // Subtle scanning target frame overlay
                         Surface(
-                            modifier = Modifier.size(150.dp),
+                            modifier = Modifier.size(156.dp),
                             color = Color.Transparent,
                             shape = RoundedCornerShape(16.dp),
                             border = BorderStroke(2.dp, EmeraldLive)
@@ -220,12 +228,13 @@ fun QrScannerDialog(
                                 modifier = Modifier.size(34.dp)
                             )
                             Text(
-                                text = "Camera permission required to scan wall QR codes.",
+                                text = "Camera permission required to scan floor wall QR codes.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = IceMuted
                             )
                             OutlinedButton(
-                                onClick = { cameraPermissionLauncher.launch(Manifest.permission.CAMERA) }
+                                onClick = { cameraPermissionLauncher.launch(Manifest.permission.CAMERA) },
+                                modifier = Modifier.testTag("qr_grant_camera_button")
                             ) {
                                 Text("Grant Camera")
                             }
@@ -235,7 +244,7 @@ fun QrScannerDialog(
 
                 // Printed QR Code ID Fallback (ideal for emulator testing or damaged printed tags)
                 Text(
-                    text = "Or enter printed wall QR ID (e.g., QR001, QR007):",
+                    text = "Or enter printed floor QR ID (e.g., QR001, QR007):",
                     style = MaterialTheme.typography.labelSmall,
                     color = IceMuted
                 )
@@ -279,12 +288,15 @@ private fun CameraQrPreviewBox(
     lifecycleOwner: androidx.lifecycle.LifecycleOwner,
     onDetected: (String) -> Unit
 ) {
-    val context = LocalContext.current
     val detectedOnce = remember { AtomicBoolean(false) }
     val executor = remember { Executors.newSingleThreadExecutor() }
+    val latestOnDetected = androidx.compose.runtime.rememberUpdatedState(onDetected)
+    var boundProvider by remember { mutableStateOf<ProcessCameraProvider?>(null) }
 
     DisposableEffect(Unit) {
         onDispose {
+            runCatching { boundProvider?.unbindAll() }
+            boundProvider = null
             executor.shutdownNow()
         }
     }
@@ -304,6 +316,7 @@ private fun CameraQrPreviewBox(
                 {
                     runCatching {
                         val cameraProvider = cameraProviderFuture.get()
+                        boundProvider = cameraProvider
                         val preview = Preview.Builder().build().also {
                             it.surfaceProvider = previewView.surfaceProvider
                         }
@@ -312,14 +325,17 @@ private fun CameraQrPreviewBox(
                             .build()
                             .also { imageAnalysis ->
                                 imageAnalysis.setAnalyzer(executor) { imageProxy ->
-                                    decodeQrFromImageProxy(imageProxy)?.let { payload ->
-                                        if (detectedOnce.compareAndSet(false, true)) {
-                                            ContextCompat.getMainExecutor(ctx).execute {
-                                                onDetected(payload)
+                                    try {
+                                        decodeQrFromImageProxy(imageProxy)?.let { payload ->
+                                            if (detectedOnce.compareAndSet(false, true)) {
+                                                ContextCompat.getMainExecutor(ctx).execute {
+                                                    latestOnDetected.value(payload)
+                                                }
                                             }
                                         }
+                                    } finally {
+                                        imageProxy.close()
                                     }
-                                    imageProxy.close()
                                 }
                             }
 
@@ -343,17 +359,34 @@ private fun decodeQrFromImageProxy(imageProxy: ImageProxy): String? {
     if (imageProxy.format != ImageFormat.YUV_420_888) return null
     val plane = imageProxy.planes.firstOrNull() ?: return null
     val buffer = plane.buffer
-    val data = ByteArray(buffer.remaining())
-    buffer.get(data)
+    val width = imageProxy.width
+    val height = imageProxy.height
+    val rowStride = plane.rowStride
+
+    val yData = if (rowStride == width) {
+        ByteArray(buffer.remaining()).also { buffer.get(it) }
+    } else {
+        val packed = ByteArray(width * height)
+        val rowBuffer = ByteArray(rowStride)
+        for (row in 0 until height) {
+            val remaining = buffer.remaining()
+            if (remaining <= 0) break
+            val bytesToRead = minOf(rowStride, remaining)
+            buffer.get(rowBuffer, 0, bytesToRead)
+            val copyLen = minOf(width, bytesToRead)
+            System.arraycopy(rowBuffer, 0, packed, row * width, copyLen)
+        }
+        packed
+    }
 
     val source = PlanarYUVLuminanceSource(
-        data,
-        imageProxy.width,
-        imageProxy.height,
+        yData,
+        width,
+        height,
         0,
         0,
-        imageProxy.width,
-        imageProxy.height,
+        width,
+        height,
         false
     )
     val bitmap = BinaryBitmap(HybridBinarizer(source))

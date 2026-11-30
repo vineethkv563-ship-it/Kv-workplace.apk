@@ -11,39 +11,23 @@ import {
   Put,
   Res,
 } from '@nestjs/common';
+import crypto from 'crypto';
 import { Pool } from 'pg';
-import * as crypto from 'crypto';
-import * as jwt from 'jsonwebtoken';
 import ExcelJS from 'exceljs';
 import type { Response } from 'express';
+import {
+  assertTenantScope,
+  signSessionJwt,
+  verifyBearerToken,
+  verifyPasswordHash,
+} from './security.util';
 
 const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
 });
 
-const JWT_SECRET = process.env.JWT_SECRET || 'change-me-in-production';
-const PASSWORD_SALT = 'OfficeOS::BYOD::2026::EnterpriseSalt';
-
-function hashPassword(raw: string): string {
-  return crypto
-    .createHash('sha256')
-    .update(`${PASSWORD_SALT}::${raw}`)
-    .digest('hex');
-}
-
-function verifyBearer(authHeader?: string): { sub: string; role: string; code: string } {
-  if (!authHeader?.startsWith('Bearer ')) {
-    throw new HttpException('Missing bearer token', HttpStatus.UNAUTHORIZED);
-  }
-  try {
-    return jwt.verify(authHeader.slice(7), JWT_SECRET) as {
-      sub: string;
-      role: string;
-      code: string;
-    };
-  } catch {
-    throw new HttpException('Invalid or expired session token', HttpStatus.UNAUTHORIZED);
-  }
+function verifyBearer(authHeader?: string) {
+  return verifyBearerToken(authHeader);
 }
 
 @Controller('api/v1')
@@ -60,7 +44,38 @@ export class OfficeOsController {
   }
 
   @Post('auth/login')
-  async login(@Body() body: { identifier: string; password: string; portal: string }) {
+  async login(
+    @Body()
+    body: {
+      identifier: string;
+      password: string;
+      portal: string;
+      companyCode?: string;
+      companyId?: string;
+    },
+  ) {
+    // 1. Verify active company before authenticating any user
+    const code = (body.companyCode || '').trim().toUpperCase();
+    const companyRes = body.companyId
+      ? await pool.query(
+          `SELECT id, company_code, name, is_active, company_status FROM companies WHERE id = $1 LIMIT 1`,
+          [body.companyId],
+        )
+      : code
+        ? await pool.query(
+            `SELECT id, company_code, name, is_active, company_status FROM companies WHERE UPPER(company_code) = $1 LIMIT 1`,
+            [code],
+          )
+        : { rows: [] };
+
+    const company = companyRes.rows[0];
+    if (!company) {
+      throw new HttpException('Valid verified company is required before login.', HttpStatus.BAD_REQUEST);
+    }
+    if (!company.is_active || company.company_status !== 'ACTIVE') {
+      throw new HttpException('Company Account Inactive', HttpStatus.FORBIDDEN);
+    }
+
     const { rows } = await pool.query(
       'SELECT * FROM employees WHERE UPPER(employee_code) = UPPER($1) LIMIT 1',
       [body.identifier?.trim() || ''],
@@ -72,15 +87,35 @@ export class OfficeOsController {
     if (user.role !== body.portal) {
       throw new HttpException('Portal role mismatch', HttpStatus.FORBIDDEN);
     }
-    if (user.password_hash !== hashPassword(body.password || '')) {
+
+    // 2. Enforce strict multi-tenant company membership (Super Admin can manage any active company)
+    const isSuperAdmin =
+      user.role === 'ADMIN' &&
+      (user.is_super_admin === true || String(user.employee_code || '').toLowerCase() === 'admin');
+    const belongsToCompany =
+      (user.company_id && user.company_id === company.id) ||
+      String(user.company_name || '').trim().toLowerCase() ===
+        String(company.name || '').trim().toLowerCase();
+
+    if (!isSuperAdmin && !belongsToCompany) {
+      throw new HttpException(
+        'Forbidden: account does not belong to the verified company.',
+        HttpStatus.FORBIDDEN,
+      );
+    }
+
+    if (!verifyPasswordHash(body.password || '', user.password_hash || '')) {
       throw new HttpException('Invalid credentials', HttpStatus.UNAUTHORIZED);
     }
 
-    const accessToken = jwt.sign(
-      { sub: user.id, role: user.role, code: user.employee_code },
-      JWT_SECRET,
-      { expiresIn: '12h' },
-    );
+    const accessToken = signSessionJwt({
+      sub: user.id,
+      role: user.role,
+      code: user.employee_code,
+      companyId: company.id,
+      companyCode: company.company_code,
+      isSuperAdmin,
+    });
 
     return {
       accessToken,
@@ -88,6 +123,10 @@ export class OfficeOsController {
       employeeCode: user.employee_code,
       fullName: user.full_name,
       role: user.role,
+      companyId: company.id,
+      companyCode: company.company_code,
+      companyName: company.name,
+      isSuperAdmin,
     };
   }
 
@@ -102,7 +141,8 @@ export class OfficeOsController {
       devices: Array<Record<string, unknown>>;
     },
   ) {
-    verifyBearer(authHeader);
+    const claims = verifyBearer(authHeader);
+    const tenantCompanyId = assertTenantScope(claims);
     const acceptedAttendanceIds: string[] = [];
     const acceptedLocationIds: string[] = [];
     const acceptedCallIds: string[] = [];
@@ -111,9 +151,9 @@ export class OfficeOsController {
     for (const s of payload.attendance ?? []) {
       await pool.query(
         `INSERT INTO attendance_sessions
-          (id, employee_id, employee_code, date_key, clock_in_at, clock_out_at, break_minutes,
+          (id, company_id, employee_id, employee_code, date_key, clock_in_at, clock_out_at, break_minutes,
            status, clock_in_lat, clock_in_lng, within_geofence, site_name, is_late)
-         VALUES ($1,$2,$3,$4,to_timestamp($5/1000.0),CASE WHEN $6 IS NULL THEN NULL ELSE to_timestamp($6/1000.0) END,$7,$8,$9,$10,$11,$12,$13)
+         VALUES ($1,$2,$3,$4,$5,to_timestamp($6/1000.0),CASE WHEN $7 IS NULL THEN NULL ELSE to_timestamp($7/1000.0) END,$8,$9,$10,$11,$12,$13,$14)
          ON CONFLICT (id) DO UPDATE SET
            clock_out_at = EXCLUDED.clock_out_at,
            break_minutes = EXCLUDED.break_minutes,
@@ -121,6 +161,7 @@ export class OfficeOsController {
            synced_at = NOW()`,
         [
           s.id,
+          tenantCompanyId,
           s.employeeId,
           s.employeeCode,
           s.dateKey,
@@ -141,12 +182,13 @@ export class OfficeOsController {
     for (const p of payload.locationPings ?? []) {
       await pool.query(
         `INSERT INTO location_pings
-          (id, employee_id, session_id, latitude, longitude, accuracy_meters,
+          (id, company_id, employee_id, session_id, latitude, longitude, accuracy_meters,
            distance_to_site_meters, within_geofence, provider, recorded_at)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,to_timestamp($10/1000.0))
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,to_timestamp($11/1000.0))
          ON CONFLICT (id) DO NOTHING`,
         [
           p.id,
+          tenantCompanyId,
           p.employeeId,
           p.sessionId ?? null,
           p.latitude,
@@ -164,12 +206,13 @@ export class OfficeOsController {
     for (const c of payload.callDurations ?? []) {
       await pool.query(
         `INSERT INTO call_duration_logs
-          (id, employee_id, session_id, direction, category, duration_seconds,
+          (id, company_id, employee_id, session_id, direction, category, duration_seconds,
            source, started_at, ended_at, privacy_masked)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,to_timestamp($8/1000.0),to_timestamp($9/1000.0),$10)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,to_timestamp($9/1000.0),to_timestamp($10/1000.0),$11)
          ON CONFLICT (id) DO NOTHING`,
         [
           c.id,
+          tenantCompanyId,
           c.employeeId,
           c.sessionId ?? null,
           c.direction,
@@ -187,9 +230,9 @@ export class OfficeOsController {
     for (const d of payload.devices ?? []) {
       await pool.query(
         `INSERT INTO managed_devices
-          (id, employee_id, device_model, manufacturer, android_version, security_patch,
+          (id, company_id, employee_id, device_model, manufacturer, android_version, security_patch,
            is_work_profile, is_screen_lock_secured, is_encrypted, compliance_status, last_seen_at)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,to_timestamp($11/1000.0))
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,to_timestamp($12/1000.0))
          ON CONFLICT (id) DO UPDATE SET
            security_patch = EXCLUDED.security_patch,
            is_work_profile = EXCLUDED.is_work_profile,
@@ -197,6 +240,7 @@ export class OfficeOsController {
            last_seen_at = EXCLUDED.last_seen_at`,
         [
           d.id,
+          tenantCompanyId,
           d.employeeId,
           d.deviceModel,
           d.manufacturer,
@@ -217,6 +261,7 @@ export class OfficeOsController {
       acceptedLocationIds,
       acceptedCallIds,
       acceptedDeviceIds,
+      companyId: tenantCompanyId,
       serverTimestamp: Date.now(),
     };
   }
@@ -227,16 +272,18 @@ export class OfficeOsController {
     if (claims.role !== 'ADMIN') {
       throw new HttpException('Admin role required', HttpStatus.FORBIDDEN);
     }
+    const tenantCompanyId = assertTenantScope(claims);
     const [employees, attendance, devices, calls] = await Promise.all([
       pool.query(
-        'SELECT id, employee_code, full_name, department, shift_name, shift_start_hour, shift_start_minute, shift_end_hour, shift_end_minute, is_active FROM employees WHERE role = $1 ORDER BY employee_code',
-        ['EMPLOYEE'],
+        'SELECT id, company_id, employee_code, full_name, department, shift_name, shift_start_hour, shift_start_minute, shift_end_hour, shift_end_minute, is_active FROM employees WHERE role = $1 AND company_id = $2 ORDER BY employee_code',
+        ['EMPLOYEE', tenantCompanyId],
       ),
-      pool.query('SELECT * FROM attendance_sessions ORDER BY clock_in_at DESC LIMIT 100'),
-      pool.query('SELECT * FROM managed_devices ORDER BY last_seen_at DESC'),
-      pool.query('SELECT * FROM call_duration_logs ORDER BY started_at DESC LIMIT 100'),
+      pool.query('SELECT * FROM attendance_sessions WHERE company_id = $1 ORDER BY clock_in_at DESC LIMIT 100', [tenantCompanyId]),
+      pool.query('SELECT * FROM managed_devices WHERE company_id = $1 ORDER BY last_seen_at DESC', [tenantCompanyId]),
+      pool.query('SELECT * FROM call_duration_logs WHERE company_id = $1 ORDER BY started_at DESC LIMIT 100', [tenantCompanyId]),
     ]);
     return {
+      companyId: tenantCompanyId,
       employees: employees.rows,
       attendance: attendance.rows,
       devices: devices.rows,
@@ -540,6 +587,7 @@ export class OfficeOsController {
     @Param('employeeId') employeeId: string,
   ) {
     const claims = verifyBearer(authHeader);
+    const tenantCompanyId = assertTenantScope(claims);
     if (claims.role !== 'ADMIN' && claims.sub !== employeeId) {
       throw new HttpException(
         'Access denied: Employees may only view their own profile.',
@@ -548,11 +596,11 @@ export class OfficeOsController {
     }
     const [empRes, contactsRes, historyRes] = await Promise.all([
       pool.query(
-        `SELECT id, employee_code, full_name, department, designation, shift_name,
+        `SELECT id, company_id, employee_code, full_name, department, designation, shift_name,
                 photo_path, company_name, work_location, contact_number,
                 official_email, date_of_joining, reporting_supervisor, is_active
-           FROM employees WHERE id = $1 LIMIT 1`,
-        [employeeId],
+           FROM employees WHERE id = $1 AND ($2::boolean = TRUE OR company_id = $3) LIMIT 1`,
+        [employeeId, Boolean(claims.isSuperAdmin), tenantCompanyId],
       ),
       pool.query(
         'SELECT * FROM family_emergency_contacts WHERE employee_id = $1 ORDER BY updated_at DESC',
@@ -564,7 +612,7 @@ export class OfficeOsController {
       ),
     ]);
     if (!empRes.rows[0]) {
-      throw new HttpException('Employee not found', HttpStatus.NOT_FOUND);
+      throw new HttpException('Employee not found in verified company', HttpStatus.NOT_FOUND);
     }
     return {
       officialProfile: empRes.rows[0],

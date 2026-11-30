@@ -17,17 +17,20 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.automirrored.outlined.Logout
 import androidx.compose.material.icons.filled.AdminPanelSettings
 import androidx.compose.material.icons.filled.Assessment
 import androidx.compose.material.icons.filled.CleaningServices
 import androidx.compose.material.icons.filled.Groups
-import androidx.compose.material.icons.filled.LocationOn
+import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material.icons.outlined.AdminPanelSettings
 import androidx.compose.material.icons.outlined.Assessment
 import androidx.compose.material.icons.outlined.CleaningServices
 import androidx.compose.material.icons.outlined.Groups
-import androidx.compose.material.icons.outlined.LocationOn
+import androidx.compose.material.icons.outlined.LockReset
+import androidx.compose.material.icons.outlined.PhotoCamera
+import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -60,16 +63,32 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
+import com.example.data.local.MovementAlertStatus
 import com.example.data.local.UserRole
 import com.example.device.KioskLauncherController
 import com.example.ui.components.StatusPill
+import com.example.ui.theme.AmberShift
+import com.example.ui.theme.AmberSoft
 import com.example.ui.theme.CobaltContainer
 import com.example.ui.theme.CobaltPrimary
 import com.example.ui.theme.EmeraldLive
 import com.example.ui.theme.EmeraldSoft
+import com.example.data.local.BatteryAlertStatus
+import com.example.data.local.PasswordResetStatus
+import com.example.ui.viewmodel.BatteryMonitoringViewModel
+import com.example.ui.viewmodel.CompanyVerificationViewModel
+import com.example.ui.viewmodel.EnterprisePortalViewModel
 import com.example.ui.viewmodel.HousekeepingViewModel
+import com.example.ui.viewmodel.MasterOpsViewModel
 import com.example.ui.viewmodel.OfficeOsViewModel
 import com.example.ui.viewmodel.ProfileViewModel
+import com.example.ui.viewmodel.WorkplaceModeViewModel
+
+private enum class PreAuthStage {
+    SPLASH,
+    COMPANY_VERIFY,
+    LOGIN
+}
 
 private data class NavDestination(
     val route: String,
@@ -79,30 +98,42 @@ private data class NavDestination(
 )
 
 private val adminDestinations = listOf(
-    NavDestination("admin_overview", "Overview", Icons.Filled.AdminPanelSettings, Icons.Outlined.AdminPanelSettings),
+    NavDestination("admin_overview", "Dashboard", Icons.Filled.AdminPanelSettings, Icons.Outlined.AdminPanelSettings),
+    NavDestination("admin_duty_photos", "Duty Photos", Icons.Filled.PhotoCamera, Icons.Outlined.PhotoCamera),
+    NavDestination("admin_workforce", "Staff & Excel", Icons.Filled.Groups, Icons.Outlined.Groups),
     NavDestination("admin_housekeeping", "Floors", Icons.Filled.CleaningServices, Icons.Outlined.CleaningServices),
-    NavDestination("admin_workforce", "Control", Icons.Filled.Groups, Icons.Outlined.Groups),
-    NavDestination("admin_location", "Location", Icons.Filled.LocationOn, Icons.Outlined.LocationOn),
     NavDestination("admin_reports", "Reports", Icons.Filled.Assessment, Icons.Outlined.Assessment)
 )
 
 /**
  * MainActivity App Shell:
- * - Signed Out -> AuthScreen (Staff / Supervisor / Admin + Supervisor Shift Deployment direct call)
- * - Signed In as EMPLOYEE -> Launches dedicated singleTask WorkLauncherActivity once (zero flicker loop)
- * - Signed In as SUPERVISOR -> Dedicated Supervisor Walkthrough, Complaint Verification & Floor Presence Dashboard
- * - Signed In as ADMIN -> Full KV Workplace Admin Command Center with Housekeeping, App Control & Employee Profiles
+ * - Signed Out -> Clean AuthScreen (API endpoints hidden; active Duty/Festival Mode shown)
+ * - Signed In as EMPLOYEE -> Dedicated singleTask WorkLauncherActivity (Staff Portal)
+ * - Signed In as SUPERVISOR -> Supervisor Shift Roster, Floor Staff Directory + Call Staff,
+ *   Duty Photos (Admin-gated), Walkthrough & Verification Dashboard
+ * - Signed In as ADMIN -> Clean, Simple Admin Portal with Duty/Festival Mode Switch,
+ *   Duty Photos Folder, Master Staff Sheet Excel, Floors, Reports & Restricted Developer Settings
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun OfficeOsAppShell(
     viewModel: OfficeOsViewModel,
     housekeepingViewModel: HousekeepingViewModel,
-    profileViewModel: ProfileViewModel
+    profileViewModel: ProfileViewModel,
+    masterOpsViewModel: MasterOpsViewModel,
+    workplaceModeViewModel: WorkplaceModeViewModel,
+    enterpriseViewModel: EnterprisePortalViewModel,
+    companyViewModel: CompanyVerificationViewModel,
+    batteryViewModel: BatteryMonitoringViewModel
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val hkState by housekeepingViewModel.uiState.collectAsStateWithLifecycle()
     val profileState by profileViewModel.uiState.collectAsStateWithLifecycle()
+    val masterState by masterOpsViewModel.uiState.collectAsStateWithLifecycle()
+    val modeState by workplaceModeViewModel.uiState.collectAsStateWithLifecycle()
+    val enterpriseState by enterpriseViewModel.uiState.collectAsStateWithLifecycle()
+    val companyState by companyViewModel.uiState.collectAsStateWithLifecycle()
+    val batteryState by batteryViewModel.uiState.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
     val context = LocalContext.current
     val activity = context as? Activity
@@ -125,6 +156,18 @@ fun OfficeOsAppShell(
         profileViewModel.clearBanners()
     }
 
+    LaunchedEffect(modeState.statusBanner, modeState.errorBanner) {
+        val message = modeState.errorBanner ?: modeState.statusBanner ?: return@LaunchedEffect
+        snackbarHostState.showSnackbar(message)
+        workplaceModeViewModel.dismissBanners()
+    }
+
+    LaunchedEffect(masterState.bannerMessage) {
+        val message = masterState.bannerMessage ?: return@LaunchedEffect
+        snackbarHostState.showSnackbar(message)
+        masterOpsViewModel.clearBanner()
+    }
+
     LaunchedEffect(uiState.pendingShareIntent) {
         val shareIntent = uiState.pendingShareIntent ?: return@LaunchedEffect
         runCatching {
@@ -141,14 +184,98 @@ fun OfficeOsAppShell(
         housekeepingViewModel.consumeShareIntent()
     }
 
+    LaunchedEffect(modeState.pendingShareIntent) {
+        val shareIntent = modeState.pendingShareIntent ?: return@LaunchedEffect
+        runCatching {
+            context.startActivity(Intent.createChooser(shareIntent, "Share KV Workplace File"))
+        }
+        workplaceModeViewModel.consumeShareIntent()
+    }
+
+    LaunchedEffect(masterState.pendingShareIntent) {
+        val shareIntent = masterState.pendingShareIntent ?: return@LaunchedEffect
+        runCatching {
+            context.startActivity(Intent.createChooser(shareIntent, "Share KV Workplace Master Sheet"))
+        }
+        masterOpsViewModel.consumeShareIntent()
+    }
+
+    LaunchedEffect(enterpriseState.statusMessage, enterpriseState.errorMessage) {
+        val message = enterpriseState.errorMessage ?: enterpriseState.statusMessage ?: return@LaunchedEffect
+        snackbarHostState.showSnackbar(message)
+        enterpriseViewModel.clearBanners()
+    }
+
+    LaunchedEffect(enterpriseState.pendingShareIntent) {
+        val shareIntent = enterpriseState.pendingShareIntent ?: return@LaunchedEffect
+        runCatching {
+            context.startActivity(Intent.createChooser(shareIntent, "Share KV Workplace Weekly Roster"))
+        }
+        enterpriseViewModel.consumeShareIntent()
+    }
+
+    LaunchedEffect(companyState.statusMessage, companyState.errorMessage) {
+        val message = companyState.errorMessage ?: companyState.statusMessage ?: return@LaunchedEffect
+        snackbarHostState.showSnackbar(message)
+        companyViewModel.clearMessages()
+    }
+
+    LaunchedEffect(batteryState.statusMessage, batteryState.errorMessage) {
+        val message = batteryState.errorMessage ?: batteryState.statusMessage ?: return@LaunchedEffect
+        snackbarHostState.showSnackbar(message)
+        batteryViewModel.clearMessages()
+    }
+
+    LaunchedEffect(batteryState.pendingShareIntent) {
+        val shareIntent = batteryState.pendingShareIntent ?: return@LaunchedEffect
+        runCatching {
+            context.startActivity(shareIntent)
+        }
+        batteryViewModel.consumeShareIntent()
+    }
+
     val currentUser = uiState.currentUser
     var launchedWorkLauncher by remember { mutableStateOf(false) }
+    var showForgotPasswordDialog by rememberSaveable { mutableStateOf(false) }
+    var forgotPasswordEmpDraft by rememberSaveable { mutableStateOf("") }
+    var showChangePasswordDialog by rememberSaveable { mutableStateOf(false) }
+    var preAuthStage by rememberSaveable { mutableStateOf(PreAuthStage.SPLASH) }
 
-    // One-shot transition to dedicated singleTask WorkLauncherActivity on Staff login.
-    // We NEVER disable WorkLauncherActivity's CATEGORY_HOME component so Android never revokes ROLE_HOME.
-    LaunchedEffect(uiState.isLoading, currentUser?.id, currentUser?.role) {
+    LaunchedEffect(Unit) {
+        companyViewModel.revalidateOnLaunch()
+    }
+
+    // Immediate revocation when active account or assigned company is deactivated/suspended
+    LaunchedEffect(currentUser?.id, currentUser?.isActive, companyState.companies) {
+        val u = currentUser ?: return@LaunchedEffect
+        viewModel.validateCurrentSession(u.id)
+    }
+
+    LaunchedEffect(companyState.revalidationRevoked) {
+        if (companyState.revalidationRevoked && currentUser == null) {
+            preAuthStage = PreAuthStage.COMPANY_VERIFY
+        }
+    }
+
+    // Fast Remember Me startup: If a saved session is active, skip splash immediately and open user's portal!
+    if (currentUser == null && preAuthStage == PreAuthStage.SPLASH) {
+        OfficeOsSplashScreen(
+            isRevalidating = companyState.isRevalidating || uiState.isLoading,
+            verifiedCompanyName = companyState.preferences.verifiedCompanyName,
+            onSplashFinished = {
+                preAuthStage = if (companyState.hasVerifiedActiveCompany && !companyState.revalidationRevoked) {
+                    PreAuthStage.LOGIN
+                } else {
+                    PreAuthStage.COMPANY_VERIFY
+                }
+            }
+        )
+        return
+    }
+
+    LaunchedEffect(uiState.isLoading, currentUser?.id, currentUser?.role, currentUser?.mustChangePassword) {
         if (!uiState.isLoading && activity != null) {
-            if (currentUser != null && currentUser.role == UserRole.EMPLOYEE) {
+            if (currentUser != null && currentUser.role == UserRole.EMPLOYEE && !currentUser.mustChangePassword) {
                 if (!launchedWorkLauncher) {
                     launchedWorkLauncher = true
                     KioskLauncherController.openWorkLauncher(activity)
@@ -157,6 +284,20 @@ fun OfficeOsAppShell(
                 launchedWorkLauncher = false
             }
         }
+    }
+
+    // Mandatory First-Time / Forced Password Change Gate (Blocks ALL dashboards & Work Launcher until completed)
+    if (!uiState.isLoading && currentUser != null && currentUser.mustChangePassword) {
+        MandatoryChangePasswordScreen(
+            employee = currentUser,
+            isBusy = enterpriseState.isBusy,
+            errorMessage = enterpriseState.errorMessage,
+            onSubmitChange = { currentPwd, newPwd, confirmPwd ->
+                enterpriseViewModel.changeOwnPassword(currentUser, currentPwd, newPwd, confirmPwd)
+            },
+            onSignOut = viewModel::signOut
+        )
+        return
     }
 
     if (uiState.isLoading || (currentUser != null && currentUser.role == UserRole.EMPLOYEE)) {
@@ -177,35 +318,105 @@ fun OfficeOsAppShell(
         return
     }
 
+    val isFestivalMode = modeState.modeConfig.isFestivalMode
+    val activeModeLabel = if (isFestivalMode) "FESTIVAL MODE" else "DUTY MODE"
+
     if (currentUser == null) {
         val isCurrentlyDefaultHome = remember(uiState.preferences.activeUserId) {
             KioskLauncherController.isDefaultHomeLauncher(context)
         }
+        val hasActiveWorkSession = uiState.activeSession != null || uiState.preferences.isShiftSessionActive
+        val effectiveStage = if (!companyState.hasVerifiedActiveCompany && preAuthStage == PreAuthStage.COMPANY_VERIFY) {
+            PreAuthStage.COMPANY_VERIFY
+        } else if (!companyState.hasVerifiedActiveCompany && preAuthStage != PreAuthStage.LOGIN) {
+            PreAuthStage.COMPANY_VERIFY
+        } else {
+            PreAuthStage.LOGIN
+        }
+
         Scaffold(
             snackbarHost = { SnackbarHost(hostState = snackbarHostState) }
         ) { _ ->
-            AuthScreen(
-                uiState = uiState,
-                isDefaultHomeLauncher = isCurrentlyDefaultHome,
-                onSwitchToPersonalHome = {
-                    if (!KioskLauncherController.openSystemHomeChooserSettings(context)) {
-                        viewModel.showStatus("Open Android Settings -> Default Apps -> Home App to switch back.")
+            when (effectiveStage) {
+                PreAuthStage.SPLASH,
+                PreAuthStage.COMPANY_VERIFY -> {
+                    CompanyVerificationScreen(
+                        state = companyState,
+                        onCodeChanged = companyViewModel::updateCodeInput,
+                        onVerifyClick = companyViewModel::verifyCompanyCode,
+                        onContinueClick = {
+                            companyViewModel.confirmVerifiedCompany {
+                                preAuthStage = PreAuthStage.LOGIN
+                            }
+                        }
+                    )
+                }
+
+                PreAuthStage.LOGIN -> {
+                    // Single Common Login Screen for Staff, Supervisor, Company Admin, and Super Admin
+                    AuthScreen(
+                        uiState = uiState,
+                        modeConfig = modeState.modeConfig,
+                        verifiedCompanyName = companyState.preferences.verifiedCompanyName.orEmpty(),
+                        verifiedCompanyCode = companyState.preferences.verifiedCompanyCode.orEmpty(),
+                        isDefaultHomeLauncher = isCurrentlyDefaultHome,
+                        onSwitchToPersonalHome = {
+                            if (!KioskLauncherController.openSystemHomeChooserSettings(context)) {
+                                viewModel.showStatus("Open Android Settings -> Default Apps -> Home App to switch back.")
+                            }
+                        },
+                        onChangeCompany = {
+                            companyViewModel.requestChangeCompany(hasActiveWorkSession) {
+                                preAuthStage = PreAuthStage.COMPANY_VERIFY
+                            }
+                        },
+                        onSignIn = { id, pwd, rememberMe ->
+                            viewModel.signIn(identifier = id, password = pwd, portalRole = null, rememberMe = rememberMe)
+                        },
+                        onSavedShiftLogin = viewModel::shiftLoginSavedStaff,
+                        onForgetSavedStaff = viewModel::forgetSavedStaffAccount,
+                        onSupervisorDirectCallLogged = viewModel::logSupervisorCall,
+                        onShowMessage = viewModel::showStatus,
+                        onClearError = viewModel::clearAuthError,
+                        onForgotPasswordClick = { empId ->
+                            forgotPasswordEmpDraft = empId
+                            enterpriseViewModel.clearForgotPasswordOtp()
+                            showForgotPasswordDialog = true
+                        }
+                    )
+                    if (showForgotPasswordDialog) {
+                        ForgotPasswordRequestDialog(
+                            initialEmployeeCode = forgotPasswordEmpDraft,
+                            isBusy = enterpriseState.isBusy,
+                            errorMessage = enterpriseState.errorMessage,
+                            otpDispatch = enterpriseState.forgotPasswordOtp,
+                            onRequestOtp = { empId, mobile ->
+                                enterpriseViewModel.requestForgotPasswordOtp(empId, mobile)
+                            },
+                            onVerifyOtpAndReset = { empId, mobile, otp, newPwd, confPwd ->
+                                enterpriseViewModel.verifyForgotPasswordOtpAndReset(empId, mobile, otp, newPwd, confPwd) {
+                                    showForgotPasswordDialog = false
+                                }
+                            },
+                            onSubmitAdminRequest = { empId, mobile, reason ->
+                                enterpriseViewModel.submitForgotPassword(empId, mobile, reason) {
+                                    showForgotPasswordDialog = false
+                                }
+                            },
+                            onClearOtp = enterpriseViewModel::clearForgotPasswordOtp,
+                            onDismiss = {
+                                enterpriseViewModel.clearForgotPasswordOtp()
+                                showForgotPasswordDialog = false
+                            }
+                        )
                     }
-                },
-                onSignIn = { id, pwd, role -> viewModel.signIn(id, pwd, role) },
-                onSavedShiftLogin = viewModel::shiftLoginSavedStaff,
-                onForgetSavedStaff = viewModel::forgetSavedStaffAccount,
-                onSupervisorDirectCallLogged = viewModel::logSupervisorCall,
-                onShowMessage = viewModel::showStatus,
-                onUpdateServerUrl = viewModel::updateServerUrl,
-                onTestConnection = viewModel::testBackendConnection,
-                onClearError = viewModel::clearAuthError
-            )
+                }
+            }
         }
         return
     }
 
-    // Dedicated Supervisor Walkthrough & Complaint Dashboard
+    // Dedicated Supervisor Portal (Shift Roster, Floor Staff + Call, Duty Photos, Walkthrough, Verify)
     if (currentUser.role == UserRole.SUPERVISOR) {
         Scaffold(
             snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
@@ -228,11 +439,12 @@ fun OfficeOsAppShell(
                             )
                             Column {
                                 Text(
-                                    text = "Supervisor Dashboard",
+                                    text = companyState.preferences.verifiedCompanyName?.ifBlank { "Supervisor Portal" }
+                                        ?: "Supervisor Portal",
                                     style = MaterialTheme.typography.titleMedium
                                 )
                                 Text(
-                                    text = "${currentUser.employeeCode} • ${currentUser.fullName}",
+                                    text = "Supervisor • ${currentUser.employeeCode} • ${currentUser.fullName}",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -241,13 +453,26 @@ fun OfficeOsAppShell(
                     },
                     actions = {
                         StatusPill(
-                            label = "SUPERVISOR",
-                            containerColor = EmeraldSoft,
-                            contentColor = EmeraldLive
+                            label = if (isFestivalMode) "FESTIVAL" else "DUTY",
+                            containerColor = if (isFestivalMode) AmberSoft else EmeraldSoft,
+                            contentColor = if (isFestivalMode) AmberShift else EmeraldLive,
+                            leadingDot = true
                         )
                         Spacer(modifier = Modifier.width(4.dp))
                         IconButton(
-                            onClick = viewModel::signOut,
+                            onClick = { showChangePasswordDialog = true },
+                            modifier = Modifier.testTag("supervisor_change_password_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.LockReset,
+                                contentDescription = "Change password"
+                            )
+                        }
+                        IconButton(
+                            onClick = {
+                                preAuthStage = PreAuthStage.LOGIN
+                                viewModel.signOut()
+                            },
                             modifier = Modifier.testTag("sign_out_button")
                         ) {
                             Icon(
@@ -262,6 +487,15 @@ fun OfficeOsAppShell(
             SupervisorDashboardScreen(
                 officeState = uiState,
                 hkState = hkState,
+                masterState = masterState,
+                masterOpsViewModel = masterOpsViewModel,
+                modeState = modeState,
+                enterpriseState = enterpriseState,
+                enterpriseViewModel = enterpriseViewModel,
+                batteryState = batteryState,
+                batteryViewModel = batteryViewModel,
+                onDownloadDutyPhoto = workplaceModeViewModel::downloadDutyPhotoToUri,
+                onShareDutyPhoto = workplaceModeViewModel::shareDutyPhoto,
                 onSubmitComplaint = { zoneId, category, desc, priority, photo, overrideEmp ->
                     housekeepingViewModel.submitComplaint(
                         reporter = currentUser,
@@ -286,16 +520,74 @@ fun OfficeOsAppShell(
                 modifier = Modifier.padding(innerPadding)
             )
         }
+        if (showChangePasswordDialog) {
+            ChangePasswordDialog(
+                employee = currentUser,
+                isBusy = enterpriseState.isBusy,
+                errorMessage = enterpriseState.errorMessage,
+                onConfirm = { curr, newP, confP ->
+                    enterpriseViewModel.changeOwnPassword(currentUser, curr, newP, confP) {
+                        showChangePasswordDialog = false
+                    }
+                },
+                onDismiss = { showChangePasswordDialog = false }
+            )
+        }
         return
     }
 
-    // Admin Command Center
+    // Admin Portal (Simple Dashboard + Duty Photos + Master Staff Excel + Floors + Reports + Location sub-view + Super Admin Company Management + Restricted Developer Settings)
+    val isSuperAdmin = currentUser.role == UserRole.ADMIN &&
+        (currentUser.isSuperAdmin || currentUser.employeeCode.equals("admin", ignoreCase = true))
+    val verifiedCompanyName = if (isSuperAdmin) {
+        companyState.preferences.verifiedCompanyName ?: currentUser.companyName
+    } else {
+        currentUser.companyName.ifBlank { companyState.preferences.verifiedCompanyName.orEmpty() }
+    }
+    val verifiedCompanyCode = companyState.preferences.verifiedCompanyCode.orEmpty()
+
     var selectedRoute by rememberSaveable(currentUser.id) {
         mutableStateOf(adminDestinations.first().route)
     }
+    var selectedCompanyFilter by rememberSaveable(currentUser.id, verifiedCompanyName, isSuperAdmin) {
+        mutableStateOf(if (isSuperAdmin) "ALL" else verifiedCompanyName)
+    }
+    var adminHousekeepingSubTab by rememberSaveable { mutableStateOf(0) }
+    var showDeveloperSettings by rememberSaveable { mutableStateOf(false) }
+    var showLocationAuditSubView by rememberSaveable { mutableStateOf(false) }
+    var showMasterStaffExcelSubView by rememberSaveable { mutableStateOf(false) }
+    var showAiChatbotSubView by rememberSaveable { mutableStateOf(false) }
+    var showOrgAndShiftsSubView by rememberSaveable { mutableStateOf(false) }
+    var showPasswordsAndResetSubView by rememberSaveable { mutableStateOf(false) }
+    var showWeeklyRosterSubView by rememberSaveable { mutableStateOf(false) }
+    var showCompanyManagementSubView by rememberSaveable { mutableStateOf(false) }
+    var showAdminAccountsSubView by rememberSaveable { mutableStateOf(false) }
+    var adminAccountsTargetCompanyId by rememberSaveable { mutableStateOf<String?>(null) }
+    var showBatteryDashboardSubView by rememberSaveable { mutableStateOf(false) }
+    var showDutyDeviceManagementSubView by rememberSaveable { mutableStateOf(false) }
 
-    BackHandler(enabled = selectedRoute != adminDestinations.first().route) {
-        selectedRoute = adminDestinations.first().route
+    val hasAnySubView = showMasterStaffExcelSubView || showLocationAuditSubView ||
+        showAiChatbotSubView || showOrgAndShiftsSubView ||
+        showPasswordsAndResetSubView || showWeeklyRosterSubView ||
+        showCompanyManagementSubView || showAdminAccountsSubView ||
+        showBatteryDashboardSubView || showDutyDeviceManagementSubView
+
+    fun closeAllSubViews() {
+        showMasterStaffExcelSubView = false
+        showLocationAuditSubView = false
+        showAiChatbotSubView = false
+        showOrgAndShiftsSubView = false
+        showPasswordsAndResetSubView = false
+        showWeeklyRosterSubView = false
+        showCompanyManagementSubView = false
+        showAdminAccountsSubView = false
+        showBatteryDashboardSubView = false
+        showDutyDeviceManagementSubView = false
+    }
+
+    BackHandler(enabled = hasAnySubView || selectedRoute != adminDestinations.first().route) {
+        if (hasAnySubView) closeAllSubViews()
+        else selectedRoute = adminDestinations.first().route
     }
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
@@ -308,6 +600,16 @@ fun OfficeOsAppShell(
                     colors = TopAppBarDefaults.topAppBarColors(
                         containerColor = MaterialTheme.colorScheme.surface
                     ),
+                    navigationIcon = {
+                        if (hasAnySubView) {
+                            IconButton(onClick = { closeAllSubViews() }) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Outlined.ArrowBack,
+                                    contentDescription = "Back to Dashboard"
+                                )
+                            }
+                        }
+                    },
                     title = {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
@@ -322,11 +624,23 @@ fun OfficeOsAppShell(
                             )
                             Column {
                                 Text(
-                                    text = "KV Workplace",
+                                    text = verifiedCompanyName.ifBlank { "OFFICE OS" },
                                     style = MaterialTheme.typography.titleMedium
                                 )
                                 Text(
-                                    text = "Admin Command Center",
+                                    text = when {
+                                        showCompanyManagementSubView -> "Super Admin • Company Management"
+                                        showAdminAccountsSubView -> "Super Admin • Company Admin Accounts"
+                                        showBatteryDashboardSubView -> "Duty-Hours Battery Consumption"
+                                        showDutyDeviceManagementSubView -> "Duty Hours Phone Restrictions"
+                                        showAiChatbotSubView -> "Admin AI Database Assistant"
+                                        showOrgAndShiftsSubView -> "Org Hierarchy, Shifts & Master"
+                                        showPasswordsAndResetSubView -> "Passwords & Complete Data Reset"
+                                        showWeeklyRosterSubView -> "Weekly Office Duty Roster"
+                                        showMasterStaffExcelSubView -> "Master Staff Sheet (Excel)"
+                                        showLocationAuditSubView -> "Site Geofence & Location"
+                                        else -> if (isSuperAdmin) "Super Admin • Platform Control" else "Admin Portal • ${currentUser.companyName}"
+                                    },
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -335,13 +649,34 @@ fun OfficeOsAppShell(
                     },
                     actions = {
                         StatusPill(
-                            label = "ADMIN",
-                            containerColor = CobaltContainer,
-                            contentColor = CobaltPrimary
+                            label = if (isFestivalMode) "FESTIVAL" else "DUTY",
+                            containerColor = if (isFestivalMode) AmberSoft else EmeraldSoft,
+                            contentColor = if (isFestivalMode) AmberShift else EmeraldLive,
+                            leadingDot = true
                         )
-                        Spacer(modifier = Modifier.width(4.dp))
                         IconButton(
-                            onClick = viewModel::signOut,
+                            onClick = { showChangePasswordDialog = true },
+                            modifier = Modifier.testTag("admin_change_password_icon")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.LockReset,
+                                contentDescription = "Change password"
+                            )
+                        }
+                        IconButton(
+                            onClick = { showDeveloperSettings = true },
+                            modifier = Modifier.testTag("admin_developer_settings_icon")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.Settings,
+                                contentDescription = "Developer Settings"
+                            )
+                        }
+                        IconButton(
+                            onClick = {
+                                preAuthStage = PreAuthStage.LOGIN
+                                viewModel.signOut()
+                            },
                             modifier = Modifier.testTag("sign_out_button")
                         ) {
                             Icon(
@@ -353,7 +688,7 @@ fun OfficeOsAppShell(
                 )
             },
             bottomBar = {
-                if (!useRail) {
+                if (!useRail && !hasAnySubView) {
                     NavigationBar {
                         adminDestinations.forEach { dest ->
                             val selected = selectedRoute == dest.route
@@ -366,7 +701,7 @@ fun OfficeOsAppShell(
                                         contentDescription = dest.label
                                     )
                                 },
-                                label = { Text(dest.label) },
+                                label = { Text(dest.label, maxLines = 1) },
                                 modifier = Modifier.testTag("nav_${dest.route}")
                             )
                         }
@@ -379,7 +714,7 @@ fun OfficeOsAppShell(
                     .fillMaxSize()
                     .padding(innerPadding)
             ) {
-                if (useRail) {
+                if (useRail && !hasAnySubView) {
                     NavigationRail {
                         Spacer(modifier = Modifier.height(12.dp))
                         adminDestinations.forEach { dest ->
@@ -401,84 +736,356 @@ fun OfficeOsAppShell(
                 }
 
                 Box(modifier = Modifier.weight(1f)) {
-                    when (selectedRoute) {
-                        "admin_overview" -> AdminOverviewTab(
-                            uiState = uiState,
-                            onSyncNow = viewModel::syncNow
-                        )
-
-                        "admin_housekeeping" -> AdminHousekeepingTab(
-                            officeState = uiState,
-                            hkState = hkState,
-                            onCreateZone = { qr, building, floor, wing, areaType, areaName ->
-                                housekeepingViewModel.createZone(currentUser.employeeCode, qr, building, floor, wing, areaType, areaName)
+                    when {
+                        showCompanyManagementSubView -> SuperAdminCompanyManagementScreen(
+                            actor = currentUser,
+                            allEmployees = uiState.allEmployees,
+                            companyState = companyState,
+                            companyViewModel = companyViewModel,
+                            onManageCompanyAdmins = { company ->
+                                adminAccountsTargetCompanyId = company.id
+                                showCompanyManagementSubView = false
+                                showAdminAccountsSubView = true
                             },
-                            onAssignEmployee = { zoneId, empId, sched, shift ->
-                                housekeepingViewModel.assignEmployeeToZone(currentUser.employeeCode, currentUser.role, zoneId, empId, sched, shift)
+                            onOpenCompanyPortal = { company ->
+                                selectedCompanyFilter = company.name
+                                closeAllSubViews()
+                                selectedRoute = "admin_overview"
+                                viewModel.showStatus("Switched Super Admin view to ${company.name} Portal")
                             },
-                            onReassignEmployee = { assignment, newEmpId, reason ->
-                                housekeepingViewModel.reassignEmployee(currentUser.employeeCode, currentUser.role, assignment, newEmpId, reason)
-                            },
-                            onUnassignEmployee = { assignment ->
-                                housekeepingViewModel.unassign(currentUser.employeeCode, currentUser.role, assignment)
+                            onUpdateCompanySubscription = { company, status, plan, subStatus ->
+                                enterpriseViewModel.updateCompanyStatusAndSubscription(
+                                    superAdmin = currentUser,
+                                    companyId = company.id,
+                                    companyStatus = status,
+                                    subscriptionPlan = plan,
+                                    subscriptionStatus = subStatus
+                                )
                             }
                         )
 
-                        "admin_workforce" -> AdminWorkforceTab(
-                            uiState = uiState,
-                            profileState = profileState,
-                            onToggleAllowedApp = viewModel::toggleAllowedApp,
-                            onAddAllowedApp = viewModel::addAllowedApp,
-                            onRemoveAllowedApp = viewModel::removeAllowedApp,
-                            onSaveSupervisor = viewModel::saveSupervisor,
-                            onDeleteSupervisor = viewModel::deleteSupervisor,
-                            onEnrollEmployee = viewModel::enrollEmployee,
-                            onToggleEmployeeStatus = viewModel::toggleEmployeeStatus,
-                            onUpdateOfficialProfile = { empId, fullName, designation, dept, company, location, phone, email, doj, supervisor, photoPath, onSaved ->
-                                profileViewModel.updateOfficialProfileByAdmin(
-                                    admin = currentUser,
-                                    targetEmployeeId = empId,
-                                    fullName = fullName,
-                                    designation = designation,
-                                    department = dept,
-                                    companyName = company,
-                                    workLocation = location,
-                                    contactNumber = phone,
-                                    officialEmail = email,
-                                    dateOfJoining = doj,
-                                    reportingSupervisor = supervisor,
-                                    photoPath = photoPath,
-                                    onSaved = onSaved
-                                )
-                            },
-                            onSaveShiftRosterToUri = viewModel::saveShiftRosterToSafUri,
-                            onShareShiftRoster = viewModel::exportAndShareShiftRoster,
-                            onImportShiftRosterFromUri = viewModel::importShiftRosterFromUri,
-                            onUpdateEmployeeShift = viewModel::updateEmployeeShift
+                        showAdminAccountsSubView -> SuperAdminAdminAccountsScreen(
+                            actor = currentUser,
+                            companies = companyState.companies,
+                            allEmployees = uiState.allEmployees,
+                            passwordAuditLogs = enterpriseState.passwordAuditLogs,
+                            enterpriseViewModel = enterpriseViewModel,
+                            initialCompanyId = adminAccountsTargetCompanyId
                         )
 
-                        "admin_location" -> AdminLocationTab(
+                        showBatteryDashboardSubView -> AdminBatteryDashboardScreen(
+                            actor = currentUser,
+                            companies = companyState.companies,
+                            batteryState = batteryState,
+                            batteryViewModel = batteryViewModel
+                        )
+
+                        showDutyDeviceManagementSubView -> AdminDutyDeviceManagementScreen(
+                            actor = currentUser,
+                            policy = modeState.dutyPolicy,
+                            modeConfig = modeState.modeConfig,
+                            employees = if (isSuperAdmin) {
+                                uiState.allEmployees
+                            } else {
+                                uiState.allEmployees.filter {
+                                    it.companyId == currentUser.companyId ||
+                                        it.companyName.equals(currentUser.companyName, ignoreCase = true)
+                                }
+                            },
+                            activeSessions = if (isSuperAdmin) {
+                                uiState.allAttendance
+                            } else {
+                                val companyEmpIds = uiState.allEmployees
+                                    .filter {
+                                        it.companyId == currentUser.companyId ||
+                                            it.companyName.equals(currentUser.companyName, ignoreCase = true)
+                                    }
+                                    .map { it.id }
+                                    .toSet()
+                                uiState.allAttendance.filter { it.employeeId in companyEmpIds }
+                            },
+                            allowedApps = uiState.allowedApps,
+                            auditLogs = uiState.auditLogs,
+                            workplaceModeViewModel = workplaceModeViewModel,
+                            onToggleAllowedApp = viewModel::toggleAllowedApp
+                        )
+
+                        showAiChatbotSubView -> AdminAiChatbotScreen(
+                            admin = currentUser,
+                            enterpriseState = enterpriseState,
+                            onAskQuestion = { q, cat -> enterpriseViewModel.askAdminChatbot(currentUser, q, cat) },
+                            onClearHistory = { enterpriseViewModel.clearAdminChat(currentUser) }
+                        )
+
+                        showOrgAndShiftsSubView -> AdminMasterOrgAndShiftScreen(
+                            admin = currentUser,
+                            officeState = uiState,
+                            enterpriseState = enterpriseState,
+                            enterpriseViewModel = enterpriseViewModel
+                        )
+
+                        showPasswordsAndResetSubView -> AdminPasswordAndResetScreen(
+                            admin = currentUser,
+                            officeState = uiState,
+                            enterpriseState = enterpriseState,
+                            enterpriseViewModel = enterpriseViewModel
+                        )
+
+                        showWeeklyRosterSubView -> SupervisorWeeklyRosterScreen(
+                            actor = currentUser,
+                            officeState = uiState,
+                            enterpriseState = enterpriseState,
+                            enterpriseViewModel = enterpriseViewModel
+                        )
+
+                        showMasterStaffExcelSubView -> AdminMasterStaffExcelScreen(
+                            admin = currentUser,
+                            officeState = uiState,
+                            masterState = masterState,
+                            masterOpsViewModel = masterOpsViewModel,
+                            onBack = { showMasterStaffExcelSubView = false }
+                        )
+
+                        showLocationAuditSubView -> AdminLocationTab(
                             uiState = uiState,
                             onCaptureAdminAudit = viewModel::captureAdminLocationAudit,
                             onUpdateGeofence = viewModel::updateGeofenceSite
                         )
 
-                        else -> AdminComplianceReportsTab(
-                            uiState = uiState,
-                            hkState = hkState,
-                            onShareExcel = viewModel::exportAndShareExcel,
-                            onShareCsv = viewModel::exportAndShareCsv,
-                            onSaveExcelToUri = viewModel::saveExcelToSafUri,
-                            onSaveCsvToUri = viewModel::saveCsvToSafUri,
-                            onShareHousekeepingPdf = housekeepingViewModel::shareHousekeepingPdf,
-                            onSaveHousekeepingPdfToUri = housekeepingViewModel::saveHousekeepingPdfToUri,
-                            onShareShiftRoster = viewModel::exportAndShareShiftRoster,
-                            onSaveShiftRosterToUri = viewModel::saveShiftRosterToSafUri,
-                            onImportShiftRosterFromUri = viewModel::importShiftRosterFromUri
-                        )
+                        else -> when (selectedRoute) {
+                            "admin_overview" -> AdminOverviewTab(
+                                uiState = uiState,
+                                modeState = modeState,
+                                dailyRosters = masterState.dailyShiftRosters,
+                                selectedCompany = if (isSuperAdmin) selectedCompanyFilter else verifiedCompanyName,
+                                onSelectCompany = { if (isSuperAdmin) selectedCompanyFilter = it },
+                                onSwitchMode = { targetMode, eventTitle ->
+                                    workplaceModeViewModel.switchWorkplaceMode(
+                                        admin = currentUser,
+                                        targetMode = targetMode,
+                                        festivalEventTitle = eventTitle
+                                    )
+                                },
+                                onToggleGlobalSupervisorPhotoAccess = { enabled ->
+                                    workplaceModeViewModel.setGlobalSupervisorDutyPhotoAccess(currentUser, enabled)
+                                },
+                                onOpenDutyPhotos = { selectedRoute = "admin_duty_photos" },
+                                onOpenMasterExcel = { showMasterStaffExcelSubView = true },
+                                onOpenLocationAudit = { showLocationAuditSubView = true },
+                                activeMovementAlertCount = masterState.movementAlerts.count {
+                                    it.status == MovementAlertStatus.MOVEMENT_ALERT ||
+                                        it.status == MovementAlertStatus.ESCALATED
+                                },
+                                onOpenMovementMonitoring = {
+                                    adminHousekeepingSubTab = 2
+                                    selectedRoute = "admin_housekeeping"
+                                },
+                                pendingPasswordResetCount = enterpriseState.passwordResetRequests.count {
+                                    it.status == PasswordResetStatus.PENDING
+                                },
+                                onOpenAiChatbot = { showAiChatbotSubView = true },
+                                onOpenOrgAndShifts = { showOrgAndShiftsSubView = true },
+                                onOpenPasswordsAndReset = { showPasswordsAndResetSubView = true },
+                                onOpenWeeklyRoster = { showWeeklyRosterSubView = true },
+                                isSuperAdmin = isSuperAdmin,
+                                currentAdmin = currentUser,
+                                registeredCompanies = companyState.companies,
+                                companyDevices = companyState.companyDevices,
+                                isCompanyOpsBusy = companyState.isBusy,
+                                onGenerateCompanyCode = companyViewModel::generateSuggestedCode,
+                                onSyncOrganizations = { companyViewModel.syncOrganizationsSuperAdmin(currentUser) },
+                                onAddOrganization = { name, code, logoUri, logoUrl, address, phone, geofence, shifts, depts, onCreated ->
+                                    companyViewModel.createOrganizationWithWizardSuperAdmin(
+                                        actor = currentUser,
+                                        companyName = name,
+                                        companyCodeInput = code,
+                                        logoUri = logoUri,
+                                        logoUrl = logoUrl,
+                                        address = address,
+                                        contactPhone = phone,
+                                        geofenceRequired = geofence,
+                                        defaultShifts = shifts,
+                                        departments = depts,
+                                        onCreated = onCreated
+                                    )
+                                },
+                                onToggleOrganizationActive = { company, activate ->
+                                    companyViewModel.toggleCompanyActiveSuperAdmin(currentUser, company, activate)
+                                },
+                                onUploadOrganizationLogo = { company, uri ->
+                                    companyViewModel.uploadCompanyLogoSuperAdmin(currentUser, company, uri)
+                                },
+                                onUpdateOrganizationLogoUrl = { company, url ->
+                                    companyViewModel.updateCompanyLogoUrlSuperAdmin(currentUser, company, url)
+                                },
+                                verifiedCompanyName = verifiedCompanyName,
+                                verifiedCompanyCode = verifiedCompanyCode,
+                                registeredCompanyCount = companyState.companies.size,
+                                activeBatteryAlertCount = batteryState.alerts.count { alert ->
+                                    alert.status == BatteryAlertStatus.ACTIVE &&
+                                        (isSuperAdmin || alert.companyId == currentUser.companyId ||
+                                            alert.companyName.equals(currentUser.companyName, ignoreCase = true))
+                                },
+                                onOpenCompanyManagement = { showCompanyManagementSubView = true },
+                                onOpenAdminAccountsManagement = {
+                                    adminAccountsTargetCompanyId = null
+                                    showAdminAccountsSubView = true
+                                },
+                                onOpenBatteryMonitoring = { showBatteryDashboardSubView = true },
+                                onOpenDutyDeviceManagement = { showDutyDeviceManagementSubView = true },
+                                onNavigateTab = { route ->
+                                    if (route == "admin_housekeeping") adminHousekeepingSubTab = 0
+                                    selectedRoute = route
+                                },
+                                onOpenDeveloperSettings = { showDeveloperSettings = true }
+                            )
+
+                            "admin_duty_photos" -> DutyPhotosPanel(
+                                currentUser = currentUser,
+                                modeConfig = modeState.modeConfig,
+                                dutyPhotos = modeState.dutyPhotos,
+                                allEmployees = uiState.allEmployees,
+                                companyScopeFilter = selectedCompanyFilter,
+                                onDownloadPhotoToUri = workplaceModeViewModel::downloadDutyPhotoToUri,
+                                onSharePhoto = workplaceModeViewModel::shareDutyPhoto,
+                                onDeletePhoto = { photo ->
+                                    workplaceModeViewModel.deleteDutyPhoto(currentUser, photo)
+                                },
+                                onToggleGlobalSupervisorAccess = { enabled ->
+                                    workplaceModeViewModel.setGlobalSupervisorDutyPhotoAccess(currentUser, enabled)
+                                },
+                                onToggleSupervisorPhotoPermission = { sup, granted ->
+                                    workplaceModeViewModel.setSupervisorDutyPhotoPermission(currentUser, sup, granted)
+                                }
+                            )
+
+                            "admin_housekeeping" -> AdminHousekeepingTab(
+                                officeState = uiState,
+                                hkState = hkState,
+                                masterState = masterState,
+                                masterOpsViewModel = masterOpsViewModel,
+                                initialSubTab = adminHousekeepingSubTab,
+                                onCreateZone = { qr, building, floor, wing, areaType, areaName ->
+                                    housekeepingViewModel.createZone(currentUser.employeeCode, qr, building, floor, wing, areaType, areaName)
+                                },
+                                onAssignEmployee = { zoneId, empId, sched, shift ->
+                                    housekeepingViewModel.assignEmployeeToZone(currentUser.employeeCode, currentUser.role, zoneId, empId, sched, shift)
+                                },
+                                onAssignFloorArea = { building, floorName, areaName, empId, sched, shift, replaceExisting, reason ->
+                                    housekeepingViewModel.assignStaffToFloorArea(
+                                        actorCode = currentUser.employeeCode,
+                                        actorRole = currentUser.role,
+                                        building = building,
+                                        floorName = floorName,
+                                        areaName = areaName,
+                                        employeeId = empId,
+                                        scheduleType = sched,
+                                        shiftName = shift,
+                                        replaceExisting = replaceExisting,
+                                        reason = reason
+                                    )
+                                },
+                                onTransferAssignment = { assignment, targetFloor, targetArea, reason ->
+                                    housekeepingViewModel.transferFloorAssignment(
+                                        actorCode = currentUser.employeeCode,
+                                        actorRole = currentUser.role,
+                                        assignment = assignment,
+                                        targetFloorName = targetFloor,
+                                        targetAreaName = targetArea,
+                                        reason = reason
+                                    )
+                                },
+                                onReassignEmployee = { assignment, newEmpId, reason ->
+                                    housekeepingViewModel.reassignEmployee(currentUser.employeeCode, currentUser.role, assignment, newEmpId, reason)
+                                },
+                                onUnassignEmployee = { assignment ->
+                                    housekeepingViewModel.unassign(currentUser.employeeCode, currentUser.role, assignment)
+                                }
+                            )
+
+                            "admin_workforce" -> AdminWorkforceTab(
+                                uiState = uiState,
+                                profileState = profileState,
+                                selectedCompanyFilter = selectedCompanyFilter,
+                                globalSupervisorDutyPhotoAccess = modeState.modeConfig.supervisorDutyPhotoAccess,
+                                onOpenMasterExcel = { showMasterStaffExcelSubView = true },
+                                onUpdateSupervisorBuildings = { sup, buildings ->
+                                    workplaceModeViewModel.updateSupervisorAuthorizedBuildings(currentUser, sup, buildings)
+                                },
+                                onToggleSupervisorPhotoPermission = { sup, granted ->
+                                    workplaceModeViewModel.setSupervisorDutyPhotoPermission(currentUser, sup, granted)
+                                },
+                                onToggleAllowedApp = viewModel::toggleAllowedApp,
+                                onAddAllowedApp = viewModel::addAllowedApp,
+                                onRemoveAllowedApp = viewModel::removeAllowedApp,
+                                onSaveSupervisor = viewModel::saveSupervisor,
+                                onDeleteSupervisor = viewModel::deleteSupervisor,
+                                onEnrollEmployee = viewModel::enrollEmployee,
+                                onToggleEmployeeStatus = viewModel::toggleEmployeeStatus,
+                                onUpdateOfficialProfile = { empId, fullName, designation, dept, company, location, phone, email, doj, supervisor, photoPath, onSaved ->
+                                    profileViewModel.updateOfficialProfileByAdmin(
+                                        admin = currentUser,
+                                        targetEmployeeId = empId,
+                                        fullName = fullName,
+                                        designation = designation,
+                                        department = dept,
+                                        companyName = company,
+                                        workLocation = location,
+                                        contactNumber = phone,
+                                        officialEmail = email,
+                                        dateOfJoining = doj,
+                                        reportingSupervisor = supervisor,
+                                        photoPath = photoPath,
+                                        onSaved = onSaved
+                                    )
+                                },
+                                onSaveShiftRosterToUri = viewModel::saveShiftRosterToSafUri,
+                                onShareShiftRoster = viewModel::exportAndShareShiftRoster,
+                                onImportShiftRosterFromUri = viewModel::importShiftRosterFromUri,
+                                onUpdateEmployeeShift = viewModel::updateEmployeeShift
+                            )
+
+                            else -> AdminComplianceReportsTab(
+                                uiState = uiState,
+                                hkState = hkState,
+                                onShareExcel = viewModel::exportAndShareExcel,
+                                onShareCsv = viewModel::exportAndShareCsv,
+                                onSaveExcelToUri = viewModel::saveExcelToSafUri,
+                                onSaveCsvToUri = viewModel::saveCsvToSafUri,
+                                onShareHousekeepingPdf = housekeepingViewModel::shareHousekeepingPdf,
+                                onSaveHousekeepingPdfToUri = housekeepingViewModel::saveHousekeepingPdfToUri,
+                                onShareShiftRoster = viewModel::exportAndShareShiftRoster,
+                                onSaveShiftRosterToUri = viewModel::saveShiftRosterToSafUri,
+                                onImportShiftRosterFromUri = viewModel::importShiftRosterFromUri
+                            )
+                        }
                     }
                 }
             }
         }
+    }
+
+    if (showDeveloperSettings) {
+        AdminDeveloperSettingsDialog(
+            uiState = uiState,
+            onUpdateServerUrl = viewModel::updateServerUrl,
+            onTestConnection = viewModel::testBackendConnection,
+            onSyncNow = viewModel::syncNow,
+            onDismiss = { showDeveloperSettings = false }
+        )
+    }
+
+    if (showChangePasswordDialog) {
+        ChangePasswordDialog(
+            employee = currentUser,
+            isBusy = enterpriseState.isBusy,
+            errorMessage = enterpriseState.errorMessage,
+            onConfirm = { curr, newP, confP ->
+                enterpriseViewModel.changeOwnPassword(currentUser, curr, newP, confP) {
+                    showChangePasswordDialog = false
+                }
+            },
+            onDismiss = { showChangePasswordDialog = false }
+        )
     }
 }

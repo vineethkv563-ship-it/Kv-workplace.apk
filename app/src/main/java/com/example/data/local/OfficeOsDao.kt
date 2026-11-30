@@ -29,9 +29,21 @@ interface OfficeOsDao {
     @Query("UPDATE employees SET isActive = :isActive, syncStatus = 'PENDING' WHERE id = :employeeId")
     suspend fun updateEmployeeActiveStatus(employeeId: String, isActive: Boolean)
 
+    @Query("UPDATE employees SET canAccessDutyPhotos = :granted, syncStatus = 'PENDING' WHERE id = :supervisorId")
+    suspend fun updateSupervisorDutyPhotoPermission(supervisorId: String, granted: Boolean)
+
+    @Query("UPDATE employees SET authorizedLocationsCsv = :buildings, syncStatus = 'PENDING' WHERE id = :supervisorId")
+    suspend fun updateSupervisorAuthorizedBuildings(supervisorId: String, buildings: String)
+
+    @Query("SELECT * FROM employees")
+    suspend fun getAllEmployeesSnapshot(): List<EmployeeEntity>
+
     // Supervisor Shift Deployments
     @Query("SELECT * FROM supervisor_deployments ORDER BY isActive DESC, shiftType ASC, fullName ASC")
     fun observeAllSupervisors(): Flow<List<SupervisorDeploymentEntity>>
+
+    @Query("SELECT * FROM supervisor_deployments")
+    suspend fun getAllSupervisorsSnapshot(): List<SupervisorDeploymentEntity>
 
     @Query("SELECT COUNT(*) FROM supervisor_deployments")
     suspend fun countSupervisors(): Int
@@ -45,6 +57,9 @@ interface OfficeOsDao {
     // Admin-Controlled Allowed Launcher Apps
     @Query("SELECT * FROM allowed_work_apps ORDER BY sortOrder ASC")
     fun observeAllowedWorkApps(): Flow<List<AllowedAppEntity>>
+
+    @Query("SELECT * FROM allowed_work_apps ORDER BY sortOrder ASC")
+    suspend fun getAllowedAppsSnapshot(): List<AllowedAppEntity>
 
     @Query("SELECT COUNT(*) FROM allowed_work_apps")
     suspend fun countAllowedWorkApps(): Int

@@ -1,403 +1,662 @@
 'use client';
 
 import React, { useEffect, useMemo, useState } from 'react';
+import {
+  AdminAppUpdatesPanel,
+  AdminSystemInfoPanel,
+  AppVersionRecord,
+  DeviceVersionReport,
+  ProtectedSystemInfo,
+} from './AdminVersionAndSystemPanels';
+import {
+  AdminFeedbackHubPanel,
+  AdminMasterStaffPanel,
+  AdminShiftRosterMonitorPanel,
+  DailyRosterRecord,
+  FeedbackRecord,
+  ImportHistoryRecord,
+} from './AdminMasterStaffAndFeedbackPanels';
+import {
+  AdminAiChatbotPanel,
+  AdminOrgShiftsAndWeeklyRosterPanel,
+  AdminPasswordAndDataResetPanel,
+} from './AdminEnterprisePortalPanels';
+import { AdminOrgManagementPanel } from './AdminOrgManagementPanel';
 
-interface EmployeeRecord {
+type AdminSection =
+  | 'OVERVIEW'
+  | 'ORGANIZATIONS'
+  | 'AI_ASSISTANT'
+  | 'ORG_SHIFTS_ROSTER'
+  | 'PASSWORDS_RESET'
+  | 'MASTER_STAFF'
+  | 'ROSTERS'
+  | 'STAFF'
+  | 'LOCATIONS'
+  | 'FLOOR_ASSIGNMENTS'
+  | 'SHIFTS'
+  | 'COMPLAINTS'
+  | 'MOVEMENT'
+  | 'FEEDBACK'
+  | 'APP_UPDATES'
+  | 'SYSTEM_INFO';
+
+interface DashboardSummary {
+  total_employees: number;
+  total_supervisors: number;
+  active_staff: number;
+  active_shifts: number;
+  completed_shifts: number;
+  total_complaints: number;
+  new_complaints: number;
+  pending_complaints: number;
+  in_progress_complaints: number;
+  resolved_complaints: number;
+  start_overdue_complaints: number;
+  completion_overdue_complaints: number;
+  emergency_unlocks: number;
+  total_movement_alerts: number;
+  acknowledged_alerts: number;
+  unresolved_alerts: number;
+  movement_resumed_alerts: number;
+  escalated_alerts: number;
+}
+
+interface StaffItem {
   id: string;
   employee_code: string;
   full_name: string;
+  contact_number: string;
+  role: string;
   department: string;
-  shift_name: string;
-  shift_start_hour?: number;
-  shift_start_minute?: number;
-  shift_end_hour?: number;
-  shift_end_minute?: number;
+  designation: string;
+  assigned_floor_name: string;
+  assigned_area_name: string;
+  is_active: boolean;
+  movement_monitoring_enabled: boolean;
+  current_shift_status?: string | null;
+  server_login_at?: string | null;
+  last_login_at?: string | null;
+}
+
+interface FloorItem {
+  id: string;
+  name: string;
+  sort_order: number;
   is_active: boolean;
 }
 
-interface AttendanceRecord {
+interface AreaItem {
   id: string;
-  employee_id?: string;
+  floor_id: string;
+  name: string;
+  sort_order: number;
+  is_active: boolean;
+}
+
+interface LocationItem {
+  id: string;
+  floor_id: string;
+  area_id: string;
+  name: string;
+  sort_order: number;
+  is_active: boolean;
+}
+
+interface CategoryItem {
+  id: string;
+  name: string;
+  is_active: boolean;
+}
+
+interface FloorAssignmentItem {
+  id: string;
+  employee_id: string;
   employee_code: string;
-  date_key: string;
-  clock_in_at?: string;
-  clock_out_at?: string | null;
+  employee_name: string;
+  floor_id: string;
+  floor_name: string;
+  area_id: string;
+  area_name: string;
+  assigned_by_code: string;
+  assigned_at: string;
+  working_status?: string;
+}
+
+interface AssignmentHistoryItem {
+  id: string;
+  employee_code: string;
+  employee_name: string;
+  previous_floor_name?: string | null;
+  previous_area_name?: string | null;
+  new_floor_name?: string | null;
+  new_area_name?: string | null;
+  changed_by_code: string;
+  reason: string;
+  changed_at: string;
+}
+
+interface ShiftItem {
+  id: string;
+  employee_id: string;
+  employee_code: string;
+  employee_name: string;
+  floor_name: string;
+  area_name: string;
+  server_login_at: string;
+  nine_hour_unlock_at: string;
+  server_logout_at?: string | null;
   status: string;
-  site_name: string;
-  within_geofence: boolean;
-  break_minutes: number;
+  emergency_unlocked: boolean;
+  emergency_unlock_reason: string;
+  remaining_unlock_seconds?: number;
 }
 
-interface ZoneRecord {
+interface EmergencyUnlockItem {
   id: string;
-  qr_code: string;
-  building: string;
-  floor_name: string;
-  wing: string;
-  area_type: string;
-  area_name: string;
-}
-
-interface AssignmentRecord {
-  id: string;
-  zone_id: string;
-  qr_code: string;
-  building: string;
-  floor_name: string;
-  wing: string;
-  area_name: string;
-  employee_id: string;
   employee_code: string;
   employee_name: string;
-  schedule_type: string;
-  shift_name: string;
-  assignment_status: string;
-  previous_employee_code?: string | null;
-  is_active: boolean;
+  admin_code: string;
+  reason: string;
+  unlocked_at: string;
 }
 
-interface QrScanRecord {
+interface ComplaintItem {
   id: string;
-  employee_id: string;
-  employee_code: string;
-  employee_name: string;
-  zone_id: string;
-  qr_code: string;
-  building: string;
+  complaint_code: string;
   floor_name: string;
-  wing: string;
   area_name: string;
-  scan_type: string;
-  is_authorized: boolean;
-  warning_message?: string;
-  date_key: string;
-  scanned_at: string;
-  check_out_at?: string | null;
-  verified_by_supervisor_code?: string | null;
-}
-
-interface ComplaintRecord {
-  id: string;
-  ticket_code: string;
-  qr_code: string;
-  building: string;
-  floor_name: string;
-  wing: string;
-  area_name: string;
+  location_name: string;
   category: string;
   description: string;
   priority: string;
   status: string;
+  reported_by_code: string;
   reported_by_name: string;
-  assigned_employee_code?: string | null;
-  assigned_employee_name?: string | null;
-  reported_at: string;
-  due_at: string;
-  verified_at?: string | null;
-  rejection_remarks?: string;
+  assigned_staff_code?: string | null;
+  assigned_staff_name?: string | null;
+  submitted_at: string;
+  start_deadline_at: string;
+  work_started_at?: string | null;
+  completion_deadline_at?: string | null;
+  completed_at?: string | null;
+  completion_photo_url?: string | null;
+  completion_remarks?: string;
+  admin_remarks?: string;
 }
 
-interface OverviewPayload {
-  employees: EmployeeRecord[];
-  attendance: AttendanceRecord[];
-  devices: Array<{
-    id: string;
-    device_model: string;
-    android_version: string;
-    is_work_profile: boolean;
-    compliance_status: string;
-  }>;
-  calls: Array<{
-    id: string;
-    direction: string;
-    category: string;
-    duration_seconds: number;
-  }>;
+interface MovementSettings {
+  is_enabled: boolean;
+  inactivity_threshold_minutes: number;
+  location_tolerance_meters: number;
+  monitoring_start_hour: number;
+  monitoring_end_hour: number;
+  check_frequency_seconds: number;
+  disabled_floors: string[];
+  disabled_staff_codes: string[];
 }
 
-interface HousekeepingPayload {
-  zones: ZoneRecord[];
-  assignments: AssignmentRecord[];
-  scans: QrScanRecord[];
-  complaints: ComplaintRecord[];
+interface MovementAlertItem {
+  id: string;
+  alert_code: string;
+  employee_code: string;
+  employee_name: string;
+  floor_name: string;
+  area_name: string;
+  last_movement_at: string;
+  alert_created_at: string;
+  inactivity_minutes: number;
+  data_availability?: string;
+  status: string;
+  acknowledged_by_code?: string | null;
+  acknowledged_at?: string | null;
+  resolved_at?: string | null;
+  escalated_at?: string | null;
+  remarks: string;
+}
+
+interface MovementSummaryMetrics {
+  activeMonitoringStaff: number;
+  totalAlerts: number;
+  acknowledgedAlerts: number;
+  unresolvedAlerts: number;
+  movementResumedAlerts: number;
+  monitoringUnavailableCount: number;
+  escalatedAlerts: number;
 }
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:4000';
 
-function formatShiftTime(hour: number, minute: number): string {
-  return `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`;
+const COMPLAINT_STATUSES = [
+  'SUBMITTED',
+  'PENDING',
+  'ASSIGNED',
+  'IN_PROGRESS',
+  'START_TIME_OVERDUE',
+  'COMPLETION_TIME_OVERDUE',
+  'ON_HOLD',
+  'RESOLVED',
+  'REJECTED',
+];
+
+function formatDurationSeconds(sec: number): string {
+  const s = Math.max(0, Math.floor(sec));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  return `${h}h ${String(m).padStart(2, '0')}m`;
 }
 
-function resolveShiftWindow(employee?: EmployeeRecord): {
-  startMin: number;
-  endMin: number;
-  label: string;
-} | null {
-  if (!employee) return null;
-  if (
-    typeof employee.shift_start_hour === 'number' &&
-    typeof employee.shift_end_hour === 'number'
-  ) {
-    const startMin = employee.shift_start_hour * 60 + (employee.shift_start_minute ?? 0);
-    const endMin = employee.shift_end_hour * 60 + (employee.shift_end_minute ?? 0);
-    const label = `${formatShiftTime(employee.shift_start_hour, employee.shift_start_minute ?? 0)}–${formatShiftTime(employee.shift_end_hour, employee.shift_end_minute ?? 0)}`;
-    return { startMin, endMin, label };
-  }
-  const match = employee.shift_name?.match(/(\d{1,2}):(\d{2})\s*[–-]\s*(\d{1,2}):(\d{2})/);
-  if (match) {
-    const sh = Number(match[1]);
-    const sm = Number(match[2]);
-    const eh = Number(match[3]);
-    const em = Number(match[4]);
-    return {
-      startMin: sh * 60 + sm,
-      endMin: eh * 60 + em,
-      label: `${formatShiftTime(sh, sm)}–${formatShiftTime(eh, em)}`,
-    };
-  }
-  return null;
+function downloadCsv(filename: string, headers: string[], rows: Array<Array<string | number>>) {
+  const escape = (v: string | number) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+  const lines = [headers.join(','), ...rows.map((r) => r.map(escape).join(','))];
+  const blob = new Blob([lines.join('\n')], { type: 'text/csv;charset=utf-8;' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  a.click();
+  URL.revokeObjectURL(url);
 }
 
-function evaluateAssignedShiftStatus(
-  row: AttendanceRecord,
-  employee: EmployeeRecord | undefined,
-  now: Date,
-): { label: string; windowLabel: string; badgeClass: string; showPulse: boolean } {
-  const windowInfo = resolveShiftWindow(employee);
-  const windowLabel = windowInfo?.label ?? employee?.shift_name ?? 'Unassigned';
-  const nowMinutes = now.getHours() * 60 + now.getMinutes();
-
-  const isWithinAssignedWindow = windowInfo
-    ? windowInfo.startMin <= windowInfo.endMin
-      ? nowMinutes >= windowInfo.startMin && nowMinutes < windowInfo.endMin
-      : nowMinutes >= windowInfo.startMin || nowMinutes < windowInfo.endMin
-    : false;
-
-  const isActiveNow =
-    (row.status === 'ACTIVE' || row.status === 'ON_BREAK') && !row.clock_out_at;
-
-  if (isActiveNow && row.status === 'ACTIVE' && isWithinAssignedWindow) {
-    return {
-      label: 'Working Assigned Shift',
-      windowLabel,
-      badgeClass: 'bg-emerald-50 text-emerald-700 border-emerald-200',
-      showPulse: true,
-    };
-  }
-  if (isActiveNow && row.status === 'ON_BREAK' && isWithinAssignedWindow) {
-    return {
-      label: 'On Break (In Shift)',
-      windowLabel,
-      badgeClass: 'bg-amber-50 text-amber-700 border-amber-200',
-      showPulse: false,
-    };
-  }
-  if (isActiveNow && !isWithinAssignedWindow) {
-    return {
-      label: 'Working Off-Shift',
-      windowLabel,
-      badgeClass: 'bg-indigo-50 text-indigo-700 border-indigo-200',
-      showPulse: true,
-    };
-  }
-  if (isWithinAssignedWindow) {
-    return {
-      label: 'Clocked Out (In Shift)',
-      windowLabel,
-      badgeClass: 'bg-rose-50 text-rose-700 border-rose-200',
-      showPulse: false,
-    };
-  }
-  return {
-    label: 'Off Shift',
-    windowLabel,
-    badgeClass: 'bg-slate-100 text-slate-600 border-slate-200',
-    showPulse: false,
-  };
-}
-
-export default function OfficeOsAdminDashboardPage() {
-  const [username, setUsername] = useState('admin');
+export default function MasterAdminPortalPage() {
+  // Auth state held strictly in memory (never localStorage)
+  const [adminId, setAdminId] = useState('admin');
   const [password, setPassword] = useState('');
   const [token, setToken] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [activeTab, setActiveTab] = useState<'WORKFORCE' | 'HOUSEKEEPING'>('HOUSEKEEPING');
-  const [overview, setOverview] = useState<OverviewPayload | null>(null);
-  const [hkData, setHkData] = useState<HousekeepingPayload | null>(null);
-  const [now, setNow] = useState<Date>(() => new Date());
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [banner, setBanner] = useState<string | null>(null);
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [section, setSection] = useState<AdminSection>('OVERVIEW');
 
-  // Housekeeping filters
-  const [buildingFilter, setBuildingFilter] = useState('ALL');
-  const [floorFilter, setFloorFilter] = useState('ALL');
-  const [wingFilter, setWingFilter] = useState('ALL');
-  const [employeeQuery, setEmployeeQuery] = useState('');
+  // Core synchronized datasets
+  const [summary, setSummary] = useState<DashboardSummary | null>(null);
+  const [staff, setStaff] = useState<StaffItem[]>([]);
+  const [floors, setFloors] = useState<FloorItem[]>([]);
+  const [areas, setAreas] = useState<AreaItem[]>([]);
+  const [locations, setLocations] = useState<LocationItem[]>([]);
+  const [categories, setCategories] = useState<CategoryItem[]>([]);
+  const [assignments, setAssignments] = useState<FloorAssignmentItem[]>([]);
+  const [assignmentHistory, setAssignmentHistory] = useState<AssignmentHistoryItem[]>([]);
+  const [shifts, setShifts] = useState<ShiftItem[]>([]);
+  const [emergencyUnlocks, setEmergencyUnlocks] = useState<EmergencyUnlockItem[]>([]);
+  const [complaints, setComplaints] = useState<ComplaintItem[]>([]);
+  const [movementSettings, setMovementSettings] = useState<MovementSettings | null>(null);
+  const [movementAlerts, setMovementAlerts] = useState<MovementAlertItem[]>([]);
+  const [appVersions, setAppVersions] = useState<AppVersionRecord[]>([]);
+  const [installedDevices, setInstalledDevices] = useState<DeviceVersionReport[]>([]);
+  const [systemInfo, setSystemInfo] = useState<ProtectedSystemInfo | null>(null);
+  const [importHistory, setImportHistory] = useState<ImportHistoryRecord[]>([]);
+  const [dailyRosters, setDailyRosters] = useState<DailyRosterRecord[]>([]);
+  const [feedbackList, setFeedbackList] = useState<FeedbackRecord[]>([]);
+  const [showDeveloperNav, setShowDeveloperNav] = useState(false);
 
-  // Quick Assign Form state
-  const [assignZoneId, setAssignZoneId] = useState('');
-  const [assignEmployeeId, setAssignEmployeeId] = useState('');
-  const [assignSchedule, setAssignSchedule] = useState('DAILY');
+  // Form states
+  const [newStaffCode, setNewStaffCode] = useState('');
+  const [newStaffName, setNewStaffName] = useState('');
+  const [newStaffPhone, setNewStaffPhone] = useState('');
+  const [newStaffRole, setNewStaffRole] = useState<'EMPLOYEE' | 'SUPERVISOR'>('EMPLOYEE');
+  const [newStaffFloor, setNewStaffFloor] = useState('7th Floor');
 
-  useEffect(() => {
-    const timer = setInterval(() => setNow(new Date()), 30_000);
-    return () => clearInterval(timer);
-  }, []);
+  const [newFloorName, setNewFloorName] = useState('');
+  const [selectedConfigFloorId, setSelectedConfigFloorId] = useState('');
+  const [newAreaName, setNewAreaName] = useState('');
+  const [selectedConfigAreaId, setSelectedConfigAreaId] = useState('');
+  const [newLocationName, setNewLocationName] = useState('');
+  const [newCategoryName, setNewCategoryName] = useState('');
 
-  async function refreshAll(authToken: string) {
-    const [overviewRes, hkRes] = await Promise.all([
-      fetch(`${API_URL}/api/v1/admin/overview`, {
-        headers: { Authorization: `Bearer ${authToken}` },
-      }),
-      fetch(`${API_URL}/api/v1/housekeeping/overview`, {
-        headers: { Authorization: `Bearer ${authToken}` },
-      }),
-    ]);
-    if (overviewRes.ok) {
-      const ov = (await overviewRes.json()) as OverviewPayload;
-      setOverview(ov);
-      if (!assignEmployeeId && ov.employees.length > 0) setAssignEmployeeId(ov.employees[0].id);
-    }
-    if (hkRes.ok) {
-      const hk = (await hkRes.json()) as HousekeepingPayload;
-      setHkData(hk);
-      if (!assignZoneId && hk.zones.length > 0) setAssignZoneId(hk.zones[0].id);
-    }
-  }
+  const [assignEmpId, setAssignEmpId] = useState('');
+  const [assignFloorId, setAssignFloorId] = useState('');
+  const [assignAreaId, setAssignAreaId] = useState('');
+  const [assignReason, setAssignReason] = useState('');
+  const [allowMultipleAreas, setAllowMultipleAreas] = useState(false);
 
-  async function handleLogin(e: React.FormEvent) {
-    e.preventDefault();
-    setError(null);
-    const res = await fetch(`${API_URL}/api/v1/auth/login`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ identifier: username, password, portal: 'ADMIN' }),
-    });
-    if (!res.ok) {
-      setError('Invalid administrator credentials or API offline.');
-      return;
-    }
-    const data = await res.json();
-    setToken(data.accessToken);
-    await refreshAll(data.accessToken);
-  }
+  const [unlockShiftId, setUnlockShiftId] = useState<string | null>(null);
+  const [unlockReason, setUnlockReason] = useState('');
 
-  async function handleAssignSubmit(e: React.FormEvent) {
-    e.preventDefault();
-    if (!token || !assignZoneId || !assignEmployeeId) return;
-    const res = await fetch(`${API_URL}/api/v1/housekeeping/assignments`, {
-      method: 'POST',
+  const [complaintSearch, setComplaintSearch] = useState('');
+  const [complaintFloorFilter, setComplaintFloorFilter] = useState('ALL');
+  const [complaintStatusFilter, setComplaintStatusFilter] = useState('ALL');
+  const [reassignComplaintId, setReassignComplaintId] = useState<string | null>(null);
+  const [reassignTargetStaffId, setReassignTargetStaffId] = useState('');
+  const [reassignReason, setReassignReason] = useState('');
+
+  const [movementFloorFilter, setMovementFloorFilter] = useState('ALL');
+  const [movementAreaFilter, setMovementAreaFilter] = useState('ALL');
+  const [movementStatusFilter, setMovementStatusFilter] = useState('ALL');
+  const [movementStaffSearch, setMovementStaffSearch] = useState('');
+  const [movementDateFilter, setMovementDateFilter] = useState('');
+  const [movementSummary, setMovementSummary] = useState<MovementSummaryMetrics | null>(null);
+
+  async function apiFetch(path: string, authToken: string, init?: RequestInit) {
+    const res = await fetch(`${API_URL}${path}`, {
+      ...init,
       headers: {
         'Content-Type': 'application/json',
-        Authorization: `Bearer ${token}`,
+        Authorization: `Bearer ${authToken}`,
+        ...(init?.headers || {}),
       },
-      body: JSON.stringify({
-        zoneId: assignZoneId,
-        employeeId: assignEmployeeId,
-        scheduleType: assignSchedule,
-      }),
     });
-    if (res.ok) {
-      await refreshAll(token);
+    if (!res.ok) {
+      const errData = await res.json().catch(() => ({ message: res.statusText }));
+      throw new Error(errData.message || `Request failed (${res.status})`);
+    }
+    return res.json();
+  }
+
+  async function refreshAll(authToken: string) {
+    const [sum, stf, loc, asgn, shf, cmp, mvSet, mvAl] = await Promise.all([
+      apiFetch('/api/v1/admin/dashboard/summary', authToken),
+      apiFetch('/api/v1/admin/staff', authToken),
+      apiFetch('/api/v1/admin/locations/all', authToken),
+      apiFetch('/api/v1/admin/floor-assignments', authToken),
+      apiFetch('/api/v1/admin/shifts', authToken),
+      apiFetch('/api/v1/complaints', authToken),
+      apiFetch('/api/v1/admin/movement/settings', authToken),
+      apiFetch('/api/v1/movement/alerts', authToken),
+    ]);
+    setSummary(sum);
+    setStaff(stf.staff || []);
+    setFloors(loc.floors || []);
+    setAreas(loc.areas || []);
+    setLocations(loc.locations || []);
+    setCategories(loc.categories || []);
+    setAssignments(asgn.assignments || []);
+    setAssignmentHistory(asgn.history || []);
+    setShifts(shf.shifts || []);
+    setEmergencyUnlocks(shf.emergencyUnlocks || []);
+    setComplaints(cmp.complaints || []);
+    setMovementSettings(mvSet.settings || null);
+    setMovementAlerts(mvAl.alerts || []);
+    setMovementSummary(mvAl.summary || null);
+
+    const [verRes, sysRes, histRes, rosterRes, fbRes] = await Promise.all([
+      apiFetch('/api/v1/admin/app-versions', authToken).catch(() => ({ versions: [], installedDevices: [] })),
+      apiFetch('/api/v1/admin/system-info', authToken).catch(() => null),
+      apiFetch('/api/v1/admin/master-staff/import-history', authToken).catch(() => ({ history: [] })),
+      apiFetch('/api/v1/roster', authToken).catch(() => ({ rosters: [] })),
+      apiFetch('/api/v1/feedback', authToken).catch(() => ({ feedback: [] })),
+    ]);
+    setAppVersions(verRes.versions || []);
+    setInstalledDevices(verRes.installedDevices || []);
+    if (sysRes) setSystemInfo(sysRes);
+    setImportHistory(histRes.history || []);
+    setDailyRosters(rosterRes.rosters || []);
+    setFeedbackList(fbRes.feedback || []);
+
+    if (!selectedConfigFloorId && loc.floors?.length) setSelectedConfigFloorId(loc.floors[0].id);
+    if (!assignFloorId && loc.floors?.length) setAssignFloorId(loc.floors[0].id);
+    if (!assignEmpId && stf.staff?.length) setAssignEmpId(stf.staff[0].id);
+  }
+
+  useEffect(() => {
+    if (!token) return;
+    const id = setInterval(() => {
+      void refreshAll(token);
+    }, 20_000);
+    return () => clearInterval(id);
+  }, [token]);
+
+  async function handleAdminLogin(e: React.FormEvent) {
+    e.preventDefault();
+    setAuthError(null);
+    try {
+      const res = await fetch(`${API_URL}/api/v1/auth/admin/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ adminId, password }),
+      });
+      if (!res.ok) {
+        const d = await res.json().catch(() => ({ message: 'Login failed' }));
+        setAuthError(d.message || 'Invalid admin ID or password.');
+        return;
+      }
+      const data = await res.json();
+      setToken(data.accessToken);
+      await refreshAll(data.accessToken);
+    } catch {
+      setAuthError('Unable to reach central backend API.');
     }
   }
 
-  async function downloadExcel() {
+  async function handleAddStaff(e: React.FormEvent) {
+    e.preventDefault();
     if (!token) return;
-    const res = await fetch(`${API_URL}/api/v1/reports/excel`, {
-      headers: { Authorization: `Bearer ${token}` },
-    });
-    const blob = await res.blob();
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = 'KVWorkplace_Housekeeping_Report.xlsx';
-    a.click();
-    URL.revokeObjectURL(url);
+    try {
+      await apiFetch('/api/v1/admin/staff', token, {
+        method: 'POST',
+        body: JSON.stringify({
+          employeeCode: newStaffCode,
+          fullName: newStaffName,
+          phoneNumber: newStaffPhone,
+          role: newStaffRole,
+          assignedFloorName: newStaffFloor,
+        }),
+      });
+      setNewStaffCode('');
+      setNewStaffName('');
+      setNewStaffPhone('');
+      setBanner('Staff account registered with Employee ID & mobile number.');
+      await refreshAll(token);
+    } catch (err) {
+      setBanner((err as Error).message);
+    }
   }
 
-  const todayKey = now.toISOString().slice(0, 10);
-
-  const buildings = useMemo(
-    () => ['ALL', ...Array.from(new Set((hkData?.zones ?? []).map((z) => z.building)))],
-    [hkData?.zones],
-  );
-  const floors = useMemo(
-    () => ['ALL', ...Array.from(new Set((hkData?.zones ?? []).map((z) => z.floor_name)))],
-    [hkData?.zones],
-  );
-  const wings = useMemo(
-    () => ['ALL', ...Array.from(new Set((hkData?.zones ?? []).map((z) => z.wing)))],
-    [hkData?.zones],
-  );
-
-  const activeAssignments = useMemo(() => {
-    return (hkData?.assignments ?? []).filter((a) => {
-      if (!a.is_active) return false;
-      if (buildingFilter !== 'ALL' && a.building !== buildingFilter) return false;
-      if (floorFilter !== 'ALL' && a.floor_name !== floorFilter) return false;
-      if (wingFilter !== 'ALL' && a.wing !== wingFilter) return false;
-      if (
-        employeeQuery.trim() &&
-        !`${a.employee_code} ${a.employee_name} ${a.area_name}`
-          .toLowerCase()
-          .includes(employeeQuery.toLowerCase())
-      ) {
-        return false;
-      }
-      return true;
+  async function handleToggleStaffActive(emp: StaffItem) {
+    if (!token) return;
+    await apiFetch(`/api/v1/admin/staff/${emp.id}`, token, {
+      method: 'PUT',
+      body: JSON.stringify({ isActive: !emp.is_active }),
     });
-  }, [hkData?.assignments, buildingFilter, floorFilter, wingFilter, employeeQuery]);
+    setBanner(`${emp.employee_code} marked ${!emp.is_active ? 'Active' : 'Inactive'}.`);
+    await refreshAll(token);
+  }
+
+  async function handleAddFloor(e: React.FormEvent) {
+    e.preventDefault();
+    if (!token || !newFloorName.trim()) return;
+    await apiFetch('/api/v1/admin/floors', token, {
+      method: 'POST',
+      body: JSON.stringify({ name: newFloorName.trim(), sortOrder: floors.length }),
+    });
+    setNewFloorName('');
+    setBanner('Dynamic floor added and synced to Supervisor app.');
+    await refreshAll(token);
+  }
+
+  async function handleAddArea(e: React.FormEvent) {
+    e.preventDefault();
+    if (!token || !selectedConfigFloorId || !newAreaName.trim()) return;
+    await apiFetch('/api/v1/admin/areas', token, {
+      method: 'POST',
+      body: JSON.stringify({ floorId: selectedConfigFloorId, name: newAreaName.trim() }),
+    });
+    setNewAreaName('');
+    setBanner('Dynamic area added to selected floor.');
+    await refreshAll(token);
+  }
+
+  async function handleAddLocation(e: React.FormEvent) {
+    e.preventDefault();
+    if (!token || !selectedConfigFloorId || !selectedConfigAreaId || !newLocationName.trim()) return;
+    await apiFetch('/api/v1/admin/locations', token, {
+      method: 'POST',
+      body: JSON.stringify({
+        floorId: selectedConfigFloorId,
+        areaId: selectedConfigAreaId,
+        name: newLocationName.trim(),
+      }),
+    });
+    setNewLocationName('');
+    setBanner('Wing/Direction/Zone added under area.');
+    await refreshAll(token);
+  }
+
+  async function handleAddCategory(e: React.FormEvent) {
+    e.preventDefault();
+    if (!token || !newCategoryName.trim()) return;
+    await apiFetch('/api/v1/admin/categories', token, {
+      method: 'POST',
+      body: JSON.stringify({ name: newCategoryName.trim() }),
+    });
+    setNewCategoryName('');
+    setBanner('Complaint category added.');
+    await refreshAll(token);
+  }
+
+  async function handleAssignFloorArea(e: React.FormEvent) {
+    e.preventDefault();
+    if (!token || !assignEmpId || !assignFloorId || !assignAreaId) return;
+    await apiFetch('/api/v1/admin/floor-assignments', token, {
+      method: 'POST',
+      body: JSON.stringify({
+        employeeId: assignEmpId,
+        floorId: assignFloorId,
+        areaId: assignAreaId,
+        replaceExisting: !allowMultipleAreas,
+        reason: assignReason,
+      }),
+    });
+    setAssignReason('');
+    setBanner('Floor & area staff assignment updated and synced.');
+    await refreshAll(token);
+  }
+
+  async function handleConfirmEmergencyUnlock(e: React.FormEvent) {
+    e.preventDefault();
+    if (!token || !unlockShiftId || !unlockReason.trim()) return;
+    try {
+      await apiFetch(`/api/v1/admin/shifts/${unlockShiftId}/emergency-unlock`, token, {
+        method: 'POST',
+        body: JSON.stringify({ reason: unlockReason.trim() }),
+      });
+      setUnlockShiftId(null);
+      setUnlockReason('');
+      setBanner('Emergency shift logout unlocked, audited, and staff notified.');
+      await refreshAll(token);
+    } catch (err) {
+      setBanner((err as Error).message);
+    }
+  }
+
+  async function handleReassignComplaint(e: React.FormEvent) {
+    e.preventDefault();
+    if (!token || !reassignComplaintId || !reassignTargetStaffId) return;
+    await apiFetch(`/api/v1/admin/complaints/${reassignComplaintId}/reassign`, token, {
+      method: 'POST',
+      body: JSON.stringify({ newStaffId: reassignTargetStaffId, reason: reassignReason }),
+    });
+    setReassignComplaintId(null);
+    setReassignReason('');
+    setBanner('Complaint reassigned and audit history updated.');
+    await refreshAll(token);
+  }
+
+  async function handleUpdateMovementSettings(e: React.FormEvent) {
+    e.preventDefault();
+    if (!token || !movementSettings) return;
+    await apiFetch('/api/v1/admin/movement/settings', token, {
+      method: 'PUT',
+      body: JSON.stringify({
+        isEnabled: movementSettings.is_enabled,
+        inactivityThresholdMinutes: movementSettings.inactivity_threshold_minutes,
+        locationToleranceMeters: movementSettings.location_tolerance_meters,
+        monitoringStartHour: movementSettings.monitoring_start_hour,
+        monitoringEndHour: movementSettings.monitoring_end_hour,
+        checkFrequencySeconds: movementSettings.check_frequency_seconds,
+        disabledFloors: movementSettings.disabled_floors || [],
+        disabledStaffCodes: movementSettings.disabled_staff_codes || [],
+      }),
+    });
+    setBanner('Movement monitoring policy updated (including floor and staff exclusions).');
+    await refreshAll(token);
+  }
+
+  async function handleMovementAlertAction(alertId: string, action: 'ACKNOWLEDGE' | 'CHECKED' | 'ESCALATE', defaultNote: string) {
+    if (!token) return;
+    const remarks = window.prompt(`Add verification remarks for ${action}:`, defaultNote);
+    if (remarks === null) return;
+    await apiFetch(`/api/v1/movement/alerts/${alertId}/action`, token, {
+      method: 'POST',
+      body: JSON.stringify({ action, remarks: remarks.trim() || defaultNote }),
+    });
+    setBanner(`Movement alert updated to ${action}.`);
+    await refreshAll(token);
+  }
 
   const filteredComplaints = useMemo(() => {
-    return (hkData?.complaints ?? []).filter((c) => {
-      if (buildingFilter !== 'ALL' && c.building !== buildingFilter) return false;
-      if (floorFilter !== 'ALL' && c.floor_name !== floorFilter) return false;
-      if (wingFilter !== 'ALL' && c.wing !== wingFilter) return false;
+    return complaints.filter((c) => {
+      if (complaintFloorFilter !== 'ALL' && c.floor_name !== complaintFloorFilter) return false;
+      if (complaintStatusFilter !== 'ALL' && c.status !== complaintStatusFilter) return false;
       if (
-        employeeQuery.trim() &&
-        !`${c.ticket_code} ${c.assigned_employee_code ?? ''} ${c.area_name} ${c.category}`
+        complaintSearch.trim() &&
+        !`${c.complaint_code} ${c.category} ${c.description} ${c.assigned_staff_code || ''}`
           .toLowerCase()
-          .includes(employeeQuery.toLowerCase())
+          .includes(complaintSearch.toLowerCase())
       ) {
         return false;
       }
       return true;
     });
-  }, [hkData?.complaints, buildingFilter, floorFilter, wingFilter, employeeQuery]);
+  }, [complaints, complaintFloorFilter, complaintStatusFilter, complaintSearch]);
 
-  const todayScans = useMemo(
-    () => (hkData?.scans ?? []).filter((s) => s.date_key === todayKey && s.is_authorized),
-    [hkData?.scans, todayKey],
-  );
+  const filteredAlerts = useMemo(() => {
+    return movementAlerts.filter((a) => {
+      if (movementFloorFilter !== 'ALL' && a.floor_name !== movementFloorFilter) return false;
+      if (movementAreaFilter !== 'ALL' && a.area_name !== movementAreaFilter) return false;
+      if (movementStatusFilter !== 'ALL' && a.status !== movementStatusFilter) return false;
+      if (
+        movementStaffSearch.trim() &&
+        !`${a.employee_name} ${a.employee_code} ${a.alert_code} ${a.area_name}`
+          .toLowerCase()
+          .includes(movementStaffSearch.toLowerCase())
+      ) {
+        return false;
+      }
+      if (movementDateFilter.trim()) {
+        const parsed = new Date(a.alert_created_at);
+        if (Number.isNaN(parsed.getTime())) return false;
+        const createdDate = parsed.toISOString().slice(0, 10);
+        if (createdDate !== movementDateFilter.trim()) return false;
+      }
+      return true;
+    });
+  }, [
+    movementAlerts,
+    movementFloorFilter,
+    movementAreaFilter,
+    movementStatusFilter,
+    movementStaffSearch,
+    movementDateFilter,
+  ]);
 
-  const checkedInEmpSet = useMemo(
-    () => new Set(todayScans.map((s) => s.employee_id)),
-    [todayScans],
-  );
-
-  const assignedEmpIds = useMemo(
-    () => Array.from(new Set(activeAssignments.map((a) => a.employee_id))),
-    [activeAssignments],
-  );
+  const floorComplaintCounts = useMemo(() => {
+    const map = new Map<string, number>();
+    floors.filter((f) => f.is_active).forEach((f) => map.set(f.name, 0));
+    complaints.forEach((c) => map.set(c.floor_name, (map.get(c.floor_name) || 0) + 1));
+    return Array.from(map.entries());
+  }, [floors, complaints]);
 
   if (!token) {
     return (
       <main className="min-h-screen bg-slate-950 text-slate-100 flex items-center justify-center p-6">
         <form
-          onSubmit={handleLogin}
-          className="w-full max-w-md bg-slate-900 border border-slate-800 rounded-2xl p-8 space-y-5"
+          onSubmit={handleAdminLogin}
+          className="w-full max-w-md bg-slate-900 border border-slate-800 rounded-2xl p-8 space-y-5 shadow-2xl"
         >
           <div>
-            <p className="text-xs font-mono tracking-widest text-blue-400">KV WORKPLACE</p>
-            <h1 className="text-2xl font-bold mt-1">Admin Web Dashboard</h1>
+            <p className="text-xs font-mono tracking-widest text-blue-400">KV WORKPLACE OPERATIONS</p>
+            <h1 className="text-2xl font-bold mt-1">Admin Command Web Portal</h1>
             <p className="text-sm text-slate-400 mt-1">
-              Sign in with separate administrator credentials.
+              Sign in with Administrator ID and Password to manage staff, shifts, dynamic floors, complaints, and movement alerts.
             </p>
           </div>
           <input
             className="w-full rounded-xl bg-slate-950 border border-slate-700 px-4 py-3 text-sm"
-            placeholder="Admin Username"
-            value={username}
-            onChange={(e) => setUsername(e.target.value)}
+            placeholder="Admin ID (e.g. admin)"
+            value={adminId}
+            onChange={(e) => setAdminId(e.target.value)}
+            required
           />
           <input
             type="password"
@@ -405,342 +664,1404 @@ export default function OfficeOsAdminDashboardPage() {
             placeholder="Administrator Password"
             value={password}
             onChange={(e) => setPassword(e.target.value)}
+            required
           />
-          {error && <p className="text-sm text-red-400">{error}</p>}
+          {authError && <p className="text-sm text-rose-400">{authError}</p>}
           <button
             type="submit"
-            className="w-full rounded-xl bg-blue-600 hover:bg-blue-500 py-3 font-semibold text-sm"
+            className="w-full rounded-xl bg-blue-600 hover:bg-blue-500 py-3 font-semibold text-sm transition"
           >
-            Authenticate Admin Session
+            Sign In to Admin Portal
           </button>
         </form>
       </main>
     );
   }
 
+  const navGroups: Array<{ title: string; items: Array<{ id: AdminSection; label: string }> }> = [
+    {
+      title: 'Daily Operations',
+      items: [
+        { id: 'OVERVIEW', label: 'Simple Dashboard' },
+        { id: 'ORGANIZATIONS', label: 'Organizations (Super Admin)' },
+        { id: 'AI_ASSISTANT', label: 'Admin AI Assistant' },
+        { id: 'ORG_SHIFTS_ROSTER', label: 'Org, Shifts & Weekly Roster' },
+        { id: 'PASSWORDS_RESET', label: 'Passwords & Data Reset' },
+        { id: 'MASTER_STAFF', label: 'Master Staff Sheet (Excel)' },
+        { id: 'ROSTERS', label: 'Daily Shift Rosters' },
+        { id: 'COMPLAINTS', label: 'Complaints & SLA' },
+        { id: 'SHIFTS', label: 'Shift Attendance & Unlocks' },
+        { id: 'MOVEMENT', label: 'Movement Alerts' },
+        { id: 'FEEDBACK', label: 'Feedback & Requests' },
+      ],
+    },
+    {
+      title: 'Staff & Building Setup',
+      items: [
+        { id: 'STAFF', label: 'Staff & Supervisors' },
+        { id: 'LOCATIONS', label: 'Floors & Work Areas' },
+        { id: 'FLOOR_ASSIGNMENTS', label: 'Floor Assignments' },
+        { id: 'APP_UPDATES', label: 'App Updates' },
+      ],
+    },
+  ];
+
+  const areasForAssignFloor = areas.filter((a) => a.floor_id === assignFloorId && a.is_active);
+  const areasForConfigFloor = areas.filter((a) => a.floor_id === selectedConfigFloorId);
+
   return (
-    <main className="min-h-screen bg-slate-50 text-slate-900 p-8">
-      <header className="max-w-7xl mx-auto flex flex-wrap items-center justify-between gap-4 pb-6 border-b border-slate-200">
-        <div>
-          <p className="text-xs font-mono tracking-widest text-blue-700">KV WORKPLACE • ENTERPRISE</p>
-          <h1 className="text-2xl font-bold">Workforce & Housekeeping Operations Dashboard</h1>
-        </div>
-        <div className="flex flex-wrap gap-3">
+    <div className="min-h-screen bg-slate-50 text-slate-900 flex flex-col lg:flex-row">
+      {/* Sidebar Navigation */}
+      <aside className="lg:w-64 bg-slate-950 text-slate-100 flex-shrink-0">
+        <div className="p-5 flex items-center justify-between border-b border-slate-800">
+          <div>
+            <p className="text-[11px] font-mono text-blue-400 tracking-widest">KV WORKPLACE</p>
+            <h1 className="text-lg font-bold">Admin Portal</h1>
+          </div>
           <button
-            onClick={() => setActiveTab('HOUSEKEEPING')}
-            className={`rounded-xl px-4 py-2.5 text-sm font-semibold ${
-              activeTab === 'HOUSEKEEPING' ? 'bg-blue-600 text-white' : 'bg-white border border-slate-300'
-            }`}
+            onClick={() => setMobileMenuOpen((v) => !v)}
+            className="lg:hidden rounded-lg border border-slate-700 px-3 py-1.5 text-xs"
           >
-            Housekeeping Live Monitor
-          </button>
-          <button
-            onClick={() => setActiveTab('WORKFORCE')}
-            className={`rounded-xl px-4 py-2.5 text-sm font-semibold ${
-              activeTab === 'WORKFORCE' ? 'bg-blue-600 text-white' : 'bg-white border border-slate-300'
-            }`}
-          >
-            Attendance & Shifts
-          </button>
-          <button
-            onClick={downloadExcel}
-            className="rounded-xl bg-emerald-600 text-white px-4 py-2.5 text-sm font-semibold"
-          >
-            Export Excel (.xlsx)
-          </button>
-          <button
-            onClick={() => {
-              setToken(null);
-              setOverview(null);
-              setHkData(null);
-            }}
-            className="rounded-xl border border-slate-300 px-4 py-2.5 text-sm font-semibold"
-          >
-            Sign Out
+            {mobileMenuOpen ? 'Close' : 'Menu'}
           </button>
         </div>
-      </header>
-
-      {activeTab === 'HOUSEKEEPING' ? (
-        <div className="max-w-7xl mx-auto mt-6 space-y-6">
-          {/* Multi-criteria Filter Bar */}
-          <section className="bg-white rounded-2xl border border-slate-200 p-4 flex flex-wrap gap-3 items-center">
-            <select
-              className="rounded-xl border border-slate-300 px-3 py-2 text-sm"
-              value={buildingFilter}
-              onChange={(e) => setBuildingFilter(e.target.value)}
-            >
-              {buildings.map((b) => (
-                <option key={b} value={b}>{b === 'ALL' ? 'All Buildings' : b}</option>
+        <nav className={`${mobileMenuOpen ? 'block' : 'hidden'} lg:block p-3 space-y-4`}>
+          {navGroups.map((group) => (
+            <div key={group.title} className="space-y-1">
+              <p className="px-3 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                {group.title}
+              </p>
+              {group.items.map((item) => (
+                <button
+                  key={item.id}
+                  onClick={() => {
+                    setSection(item.id);
+                    setMobileMenuOpen(false);
+                  }}
+                  className={`w-full text-left px-3.5 py-2 rounded-xl text-sm font-medium transition ${
+                    section === item.id
+                      ? 'bg-blue-600 text-white'
+                      : 'text-slate-300 hover:bg-slate-800'
+                  }`}
+                >
+                  {item.label}
+                </button>
               ))}
-            </select>
-            <select
-              className="rounded-xl border border-slate-300 px-3 py-2 text-sm"
-              value={floorFilter}
-              onChange={(e) => setFloorFilter(e.target.value)}
-            >
-              {floors.map((f) => (
-                <option key={f} value={f}>{f === 'ALL' ? 'All Floors' : f}</option>
-              ))}
-            </select>
-            <select
-              className="rounded-xl border border-slate-300 px-3 py-2 text-sm"
-              value={wingFilter}
-              onChange={(e) => setWingFilter(e.target.value)}
-            >
-              {wings.map((w) => (
-                <option key={w} value={w}>{w === 'ALL' ? 'All Wings' : w}</option>
-              ))}
-            </select>
-            <input
-              className="flex-1 min-w-[200px] rounded-xl border border-slate-300 px-3 py-2 text-sm"
-              placeholder="Filter by Employee ID, Name, Area, or Ticket..."
-              value={employeeQuery}
-              onChange={(e) => setEmployeeQuery(e.target.value)}
-            />
-          </section>
+            </div>
+          ))}
 
-          {/* Floor Presence & Complaint KPI Grid */}
-          <section className="grid grid-cols-2 md:grid-cols-6 gap-4">
-            <div className="bg-white rounded-2xl border border-slate-200 p-4">
-              <p className="text-[11px] font-mono text-slate-500">ASSIGNED STAFF</p>
-              <p className="text-2xl font-bold font-mono mt-1">{assignedEmpIds.length}</p>
-            </div>
-            <div className="bg-white rounded-2xl border border-slate-200 p-4">
-              <p className="text-[11px] font-mono text-emerald-600">CHECKED IN</p>
-              <p className="text-2xl font-bold font-mono mt-1 text-emerald-700">
-                {assignedEmpIds.filter((id) => checkedInEmpSet.has(id)).length}
-              </p>
-            </div>
-            <div className="bg-white rounded-2xl border border-slate-200 p-4">
-              <p className="text-[11px] font-mono text-amber-600">NOT CHECKED IN</p>
-              <p className="text-2xl font-bold font-mono mt-1 text-amber-700">
-                {assignedEmpIds.filter((id) => !checkedInEmpSet.has(id)).length}
-              </p>
-            </div>
-            <div className="bg-white rounded-2xl border border-slate-200 p-4">
-              <p className="text-[11px] font-mono text-slate-500">COMPLAINTS</p>
-              <p className="text-2xl font-bold font-mono mt-1">{filteredComplaints.length}</p>
-            </div>
-            <div className="bg-white rounded-2xl border border-slate-200 p-4">
-              <p className="text-[11px] font-mono text-blue-600">VERIFY PENDING</p>
-              <p className="text-2xl font-bold font-mono mt-1 text-blue-700">
-                {filteredComplaints.filter((c) => c.status === 'VERIFICATION_PENDING' || c.status === 'COMPLETED').length}
-              </p>
-            </div>
-            <div className="bg-white rounded-2xl border border-slate-200 p-4">
-              <p className="text-[11px] font-mono text-rose-600">OVERDUE SLA</p>
-              <p className="text-2xl font-bold font-mono mt-1 text-rose-700">
-                {filteredComplaints.filter((c) => c.status !== 'VERIFIED' && new Date(c.due_at).getTime() < now.getTime()).length}
-              </p>
-            </div>
-          </section>
+          {/* Restricted Developer / Technical Settings (collapsed by default) */}
+          <div className="pt-3 border-t border-slate-800 space-y-1">
+            <button
+              onClick={() => setShowDeveloperNav((v) => !v)}
+              className="w-full text-left px-3 py-1.5 text-[11px] font-semibold uppercase tracking-wider text-slate-400 hover:text-slate-200 flex items-center justify-between"
+            >
+              <span>Restricted Developer</span>
+              <span>{showDeveloperNav ? '−' : '+'}</span>
+            </button>
+            {showDeveloperNav && (
+              <button
+                onClick={() => {
+                  setSection('SYSTEM_INFO');
+                  setMobileMenuOpen(false);
+                }}
+                className={`w-full text-left px-3.5 py-2 rounded-xl text-xs font-medium transition ${
+                  section === 'SYSTEM_INFO'
+                    ? 'bg-blue-600 text-white'
+                    : 'text-slate-400 hover:bg-slate-800'
+                }`}
+              >
+                API & Technical Info (Admin Only)
+              </button>
+            )}
+          </div>
 
-          {/* Floor-Wise Assignment Manager */}
-          <section className="bg-white rounded-2xl border border-slate-200 p-6">
-            <h2 className="text-lg font-semibold mb-3">Floor-Wise Staff Assignment & Presence</h2>
-            <form onSubmit={handleAssignSubmit} className="flex flex-wrap gap-3 mb-5 pb-5 border-b border-slate-100">
+          <div className="pt-3 border-t border-slate-800 space-y-2">
+            <button
+              onClick={() => token && refreshAll(token)}
+              className="w-full rounded-xl bg-slate-800 hover:bg-slate-700 px-3.5 py-2 text-xs font-semibold"
+            >
+              Refresh Data
+            </button>
+            <button
+              onClick={() => setToken(null)}
+              className="w-full rounded-xl border border-rose-500/40 text-rose-300 hover:bg-rose-950 px-3.5 py-2 text-xs font-semibold"
+            >
+              Sign Out
+            </button>
+          </div>
+        </nav>
+      </aside>
+
+      {/* Main Content */}
+      <main className="flex-1 p-5 lg:p-8 overflow-x-hidden space-y-6">
+        {banner && (
+          <div className="rounded-xl bg-blue-50 border border-blue-200 px-4 py-3 text-sm text-blue-900 flex items-center justify-between">
+            <span>{banner}</span>
+            <button onClick={() => setBanner(null)} className="text-xs font-semibold underline">
+              Dismiss
+            </button>
+          </div>
+        )}
+
+        {/* 1. OVERVIEW */}
+        {section === 'OVERVIEW' && summary && (
+          <div className="space-y-6">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <h2 className="text-2xl font-bold">Operations Dashboard Overview</h2>
+              <div className="flex gap-2">
+                <button
+                  onClick={() =>
+                    downloadCsv(
+                      'shift_attendance_report.csv',
+                      ['Employee ID', 'Name', 'Floor', 'Status', 'Login UTC', 'Logout UTC', 'Emergency Unlocked'],
+                      shifts.map((s) => [
+                        s.employee_code,
+                        s.employee_name,
+                        s.floor_name,
+                        s.status,
+                        s.server_login_at,
+                        s.server_logout_at || '',
+                        s.emergency_unlocked ? 'YES' : 'NO',
+                      ]),
+                    )
+                  }
+                  className="rounded-xl bg-emerald-600 text-white px-4 py-2 text-xs font-semibold"
+                >
+                  Export Shifts CSV
+                </button>
+                <button
+                  onClick={() =>
+                    downloadCsv(
+                      'complaints_sla_report.csv',
+                      ['Complaint ID', 'Floor', 'Area', 'Location', 'Category', 'Priority', 'Status', 'Assigned Staff', 'Submitted UTC'],
+                      complaints.map((c) => [
+                        c.complaint_code,
+                        c.floor_name,
+                        c.area_name,
+                        c.location_name,
+                        c.category,
+                        c.priority,
+                        c.status,
+                        c.assigned_staff_code || 'Unassigned',
+                        c.submitted_at,
+                      ]),
+                    )
+                  }
+                  className="rounded-xl bg-blue-600 text-white px-4 py-2 text-xs font-semibold"
+                >
+                  Export Complaints CSV
+                </button>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-5 gap-4">
+              {[
+                ['Total Employees', summary.total_employees, 'text-slate-900'],
+                ['Supervisors', summary.total_supervisors, 'text-blue-700'],
+                ['Active Staff', summary.active_staff, 'text-emerald-700'],
+                ['Active Shifts', summary.active_shifts, 'text-emerald-600'],
+                ['Completed Shifts', summary.completed_shifts, 'text-slate-700'],
+                ['Total Complaints', summary.total_complaints, 'text-slate-900'],
+                ['New / Submitted', summary.new_complaints, 'text-blue-600'],
+                ['Pending / Assigned', summary.pending_complaints, 'text-amber-600'],
+                ['In Progress', summary.in_progress_complaints, 'text-indigo-600'],
+                ['Resolved', summary.resolved_complaints, 'text-emerald-700'],
+                ['Start Overdue (>5m)', summary.start_overdue_complaints, 'text-rose-700'],
+                ['Completion Overdue (>15m)', summary.completion_overdue_complaints, 'text-rose-700'],
+                ['Emergency Unlocks', summary.emergency_unlocks, 'text-amber-700'],
+                ['Unresolved Move Alerts', summary.unresolved_alerts, 'text-rose-600'],
+              ].map(([label, val, color]) => (
+                <div key={String(label)} className="bg-white rounded-2xl border border-slate-200 p-4">
+                  <p className="text-[11px] font-mono text-slate-500 uppercase">{label}</p>
+                  <p className={`text-2xl font-bold font-mono mt-1 ${color}`}>{val}</p>
+                </div>
+              ))}
+            </div>
+
+            {/* Floor-Wise Complaint Bar Chart */}
+            <section className="bg-white rounded-2xl border border-slate-200 p-6">
+              <h3 className="text-base font-semibold mb-4">Floor-Wise Complaint Distribution</h3>
+              <div className="space-y-3">
+                {floorComplaintCounts.map(([floorName, count]) => {
+                  const maxVal = Math.max(1, ...floorComplaintCounts.map(([, c]) => c));
+                  const pct = Math.round((count / maxVal) * 100);
+                  return (
+                    <div key={floorName} className="flex items-center gap-3 text-sm">
+                      <span className="w-28 font-medium text-slate-700">{floorName}</span>
+                      <div className="flex-1 h-4 bg-slate-100 rounded-full overflow-hidden">
+                        <div className="h-full bg-blue-600 rounded-full" style={{ width: `${pct}%` }} />
+                      </div>
+                      <span className="w-10 text-right font-mono font-semibold">{count}</span>
+                    </div>
+                  );
+                })}
+              </div>
+            </section>
+          </div>
+        )}
+
+        {/* 2. STAFF MANAGEMENT */}
+        {section === 'STAFF' && (
+          <div className="space-y-6">
+            <h2 className="text-2xl font-bold">Staff Management (Emp ID & Registered Mobile OTP)</h2>
+            <form
+              onSubmit={handleAddStaff}
+              className="bg-white rounded-2xl border border-slate-200 p-5 grid grid-cols-1 md:grid-cols-6 gap-3"
+            >
+              <input
+                className="rounded-xl border border-slate-300 px-3 py-2 text-sm"
+                placeholder="Emp ID (e.g. EMP010)"
+                value={newStaffCode}
+                onChange={(e) => setNewStaffCode(e.target.value)}
+                required
+              />
+              <input
+                className="rounded-xl border border-slate-300 px-3 py-2 text-sm"
+                placeholder="Full Name"
+                value={newStaffName}
+                onChange={(e) => setNewStaffName(e.target.value)}
+                required
+              />
+              <input
+                className="rounded-xl border border-slate-300 px-3 py-2 text-sm"
+                placeholder="Registered Mobile Number"
+                value={newStaffPhone}
+                onChange={(e) => setNewStaffPhone(e.target.value)}
+                required
+              />
               <select
                 className="rounded-xl border border-slate-300 px-3 py-2 text-sm"
-                value={assignZoneId}
-                onChange={(e) => setAssignZoneId(e.target.value)}
+                value={newStaffRole}
+                onChange={(e) => setNewStaffRole(e.target.value as 'EMPLOYEE' | 'SUPERVISOR')}
               >
-                {(hkData?.zones ?? []).map((z) => (
-                  <option key={z.id} value={z.id}>
-                    {z.floor_name} • {z.wing} • {z.area_name} ({z.qr_code})
-                  </option>
-                ))}
+                <option value="EMPLOYEE">Staff</option>
+                <option value="SUPERVISOR">Supervisor</option>
               </select>
               <select
                 className="rounded-xl border border-slate-300 px-3 py-2 text-sm"
-                value={assignEmployeeId}
-                onChange={(e) => setAssignEmployeeId(e.target.value)}
+                value={newStaffFloor}
+                onChange={(e) => setNewStaffFloor(e.target.value)}
               >
-                {(overview?.employees ?? []).map((emp) => (
-                  <option key={emp.id} value={emp.id}>
-                    {emp.employee_code} — {emp.full_name}
-                  </option>
-                ))}
+                {floors
+                  .filter((f) => f.is_active)
+                  .map((f) => (
+                    <option key={f.id} value={f.name}>
+                      {f.name}
+                    </option>
+                  ))}
               </select>
-              <select
-                className="rounded-xl border border-slate-300 px-3 py-2 text-sm"
-                value={assignSchedule}
-                onChange={(e) => setAssignSchedule(e.target.value)}
+              <button
+                type="submit"
+                className="rounded-xl bg-blue-600 hover:bg-blue-500 text-white px-4 py-2 text-sm font-semibold"
               >
-                <option value="DAILY">DAILY</option>
-                <option value="WEEKLY">WEEKLY</option>
-                <option value="SHIFT">SHIFT</option>
-              </select>
-              <button type="submit" className="rounded-xl bg-blue-600 text-white px-4 py-2 text-sm font-semibold">
-                Assign Employee
+                Add Staff
               </button>
             </form>
 
-            <div className="overflow-x-auto">
+            <div className="bg-white rounded-2xl border border-slate-200 p-5 overflow-x-auto">
               <table className="w-full text-sm text-left">
                 <thead className="text-xs font-mono text-slate-500 border-b">
                   <tr>
-                    <th className="py-2 pr-4">Floor / Area</th>
-                    <th className="py-2 pr-4">QR</th>
-                    <th className="py-2 pr-4">Assigned Employee</th>
-                    <th className="py-2 pr-4">Schedule</th>
-                    <th className="py-2 pr-4">Presence</th>
-                    <th className="py-2">Last QR Scan</th>
+                    <th className="py-2 pr-4">Emp ID</th>
+                    <th className="py-2 pr-4">Full Name</th>
+                    <th className="py-2 pr-4">Registered Phone</th>
+                    <th className="py-2 pr-4">Role</th>
+                    <th className="py-2 pr-4">Assigned Floor / Area</th>
+                    <th className="py-2 pr-4">Shift</th>
+                    <th className="py-2">Status & Action</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {activeAssignments.map((a) => {
-                    const lastScan = todayScans.find((s) => s.employee_id === a.employee_id && s.zone_id === a.zone_id);
+                  {staff.map((emp) => (
+                    <tr key={emp.id} className="border-b last:border-0">
+                      <td className="py-2.5 pr-4 font-mono font-semibold">{emp.employee_code}</td>
+                      <td className="py-2.5 pr-4">{emp.full_name}</td>
+                      <td className="py-2.5 pr-4 font-mono">{emp.contact_number}</td>
+                      <td className="py-2.5 pr-4">{emp.role}</td>
+                      <td className="py-2.5 pr-4">
+                        {emp.assigned_floor_name} • {emp.assigned_area_name}
+                      </td>
+                      <td className="py-2.5 pr-4">
+                        <span
+                          className={`px-2 py-0.5 rounded-full text-xs font-medium ${
+                            emp.current_shift_status === 'ACTIVE'
+                              ? 'bg-emerald-50 text-emerald-700'
+                              : 'bg-slate-100 text-slate-600'
+                          }`}
+                        >
+                          {emp.current_shift_status === 'ACTIVE' ? 'Working' : 'Off Shift'}
+                        </span>
+                      </td>
+                      <td className="py-2.5">
+                        <button
+                          onClick={() => handleToggleStaffActive(emp)}
+                          className={`rounded-lg px-3 py-1 text-xs font-semibold ${
+                            emp.is_active
+                              ? 'bg-rose-50 text-rose-700 border border-rose-200'
+                              : 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                          }`}
+                        >
+                          {emp.is_active ? 'Deactivate' : 'Activate'}
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+
+        {/* 3. DYNAMIC FLOOR -> AREA -> LOCATION & CATEGORIES */}
+        {section === 'LOCATIONS' && (
+          <div className="space-y-6">
+            <h2 className="text-2xl font-bold">Dynamic Floor → Area → Location Configuration</h2>
+            <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
+              {/* Floors */}
+              <section className="bg-white rounded-2xl border border-slate-200 p-5 space-y-3">
+                <h3 className="font-semibold">1. Floors</h3>
+                <form onSubmit={handleAddFloor} className="flex gap-2">
+                  <input
+                    className="flex-1 rounded-xl border border-slate-300 px-3 py-2 text-sm"
+                    placeholder="e.g. 8th Floor"
+                    value={newFloorName}
+                    onChange={(e) => setNewFloorName(e.target.value)}
+                  />
+                  <button className="rounded-xl bg-blue-600 text-white px-3 py-2 text-xs font-semibold">Add</button>
+                </form>
+                <div className="space-y-2 max-h-80 overflow-y-auto">
+                  {floors.map((f) => (
+                    <div
+                      key={f.id}
+                      className={`flex items-center justify-between p-2.5 rounded-xl border cursor-pointer ${
+                        selectedConfigFloorId === f.id ? 'border-blue-500 bg-blue-50' : 'border-slate-200'
+                      }`}
+                      onClick={() => setSelectedConfigFloorId(f.id)}
+                    >
+                      <span className="text-sm font-medium">{f.name}</span>
+                      <button
+                        type="button"
+                        onClick={async (ev) => {
+                          ev.stopPropagation();
+                          if (!token) return;
+                          await apiFetch(`/api/v1/admin/floors/${f.id}`, token, {
+                            method: 'PUT',
+                            body: JSON.stringify({ isActive: !f.is_active }),
+                          });
+                          await refreshAll(token);
+                        }}
+                        className="text-xs px-2 py-0.5 rounded bg-slate-100"
+                      >
+                        {f.is_active ? 'Active' : 'Inactive'}
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </section>
+
+              {/* Areas */}
+              <section className="bg-white rounded-2xl border border-slate-200 p-5 space-y-3">
+                <h3 className="font-semibold">2. Areas on Selected Floor</h3>
+                <form onSubmit={handleAddArea} className="flex gap-2">
+                  <input
+                    className="flex-1 rounded-xl border border-slate-300 px-3 py-2 text-sm"
+                    placeholder="e.g. Restroom, Pantry"
+                    value={newAreaName}
+                    onChange={(e) => setNewAreaName(e.target.value)}
+                  />
+                  <button className="rounded-xl bg-blue-600 text-white px-3 py-2 text-xs font-semibold">Add</button>
+                </form>
+                <div className="space-y-2 max-h-80 overflow-y-auto">
+                  {areasForConfigFloor.map((a) => (
+                    <div
+                      key={a.id}
+                      onClick={() => setSelectedConfigAreaId(a.id)}
+                      className={`flex items-center justify-between p-2.5 rounded-xl border cursor-pointer ${
+                        selectedConfigAreaId === a.id ? 'border-blue-500 bg-blue-50' : 'border-slate-200'
+                      }`}
+                    >
+                      <span className="text-sm font-medium">{a.name}</span>
+                      <button
+                        type="button"
+                        onClick={async (ev) => {
+                          ev.stopPropagation();
+                          if (!token) return;
+                          await apiFetch(`/api/v1/admin/areas/${a.id}`, token, {
+                            method: 'PUT',
+                            body: JSON.stringify({ isActive: !a.is_active }),
+                          });
+                          await refreshAll(token);
+                        }}
+                        className="text-xs px-2 py-0.5 rounded bg-slate-100"
+                      >
+                        {a.is_active ? 'Active' : 'Inactive'}
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </section>
+
+              {/* Dependent Locations */}
+              <section className="bg-white rounded-2xl border border-slate-200 p-5 space-y-3">
+                <h3 className="font-semibold">3. Wings / Directions / Zones</h3>
+                <form onSubmit={handleAddLocation} className="flex gap-2">
+                  <input
+                    className="flex-1 rounded-xl border border-slate-300 px-3 py-2 text-sm"
+                    placeholder="e.g. East Wing, Zone E"
+                    value={newLocationName}
+                    onChange={(e) => setNewLocationName(e.target.value)}
+                  />
+                  <button className="rounded-xl bg-blue-600 text-white px-3 py-2 text-xs font-semibold">Add</button>
+                </form>
+                <div className="space-y-2 max-h-80 overflow-y-auto">
+                  {locations
+                    .filter((l) => l.area_id === selectedConfigAreaId)
+                    .map((l) => (
+                      <div key={l.id} className="flex items-center justify-between p-2.5 rounded-xl border border-slate-200">
+                        <span className="text-sm">{l.name}</span>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            if (!token) return;
+                            await apiFetch(`/api/v1/admin/locations/${l.id}`, token, {
+                              method: 'PUT',
+                              body: JSON.stringify({ isActive: !l.is_active }),
+                            });
+                            await refreshAll(token);
+                          }}
+                          className="text-xs px-2 py-0.5 rounded bg-slate-100"
+                        >
+                          {l.is_active ? 'Active' : 'Inactive'}
+                        </button>
+                      </div>
+                    ))}
+                </div>
+              </section>
+            </div>
+
+            {/* Complaint Categories */}
+            <section className="bg-white rounded-2xl border border-slate-200 p-5 space-y-3">
+              <h3 className="font-semibold">Complaint Categories</h3>
+              <form onSubmit={handleAddCategory} className="flex gap-2 max-w-md">
+                <input
+                  className="flex-1 rounded-xl border border-slate-300 px-3 py-2 text-sm"
+                  placeholder="New Category (e.g. Carpentry)"
+                  value={newCategoryName}
+                  onChange={(e) => setNewCategoryName(e.target.value)}
+                />
+                <button className="rounded-xl bg-emerald-600 text-white px-4 py-2 text-xs font-semibold">Add</button>
+              </form>
+              <div className="flex flex-wrap gap-2">
+                {categories.map((c) => (
+                  <span key={c.id} className="px-3 py-1 rounded-full bg-slate-100 text-xs font-medium">
+                    {c.name}
+                  </span>
+                ))}
+              </div>
+            </section>
+          </div>
+        )}
+
+        {/* 4. FLOOR STAFF ASSIGNMENT */}
+        {section === 'FLOOR_ASSIGNMENTS' && (
+          <div className="space-y-6">
+            <h2 className="text-2xl font-bold">FLOOR STAFF ASSIGNMENT (Floor → Area → Staff)</h2>
+            <form
+              onSubmit={handleAssignFloorArea}
+              className="bg-white rounded-2xl border border-slate-200 p-5 grid grid-cols-1 md:grid-cols-5 gap-3"
+            >
+              <select
+                className="rounded-xl border border-slate-300 px-3 py-2 text-sm"
+                value={assignFloorId}
+                onChange={(e) => {
+                  setAssignFloorId(e.target.value);
+                  setAssignAreaId('');
+                }}
+              >
+                {floors
+                  .filter((f) => f.is_active)
+                  .map((f) => (
+                    <option key={f.id} value={f.id}>
+                      {f.name}
+                    </option>
+                  ))}
+              </select>
+              <select
+                className="rounded-xl border border-slate-300 px-3 py-2 text-sm"
+                value={assignAreaId}
+                onChange={(e) => setAssignAreaId(e.target.value)}
+                required
+              >
+                <option value="">Select Area</option>
+                {areasForAssignFloor.map((a) => (
+                  <option key={a.id} value={a.id}>
+                    {a.name}
+                  </option>
+                ))}
+              </select>
+              <select
+                className="rounded-xl border border-slate-300 px-3 py-2 text-sm"
+                value={assignEmpId}
+                onChange={(e) => setAssignEmpId(e.target.value)}
+              >
+                {staff
+                  .filter((s) => s.role === 'EMPLOYEE')
+                  .map((s) => (
+                    <option key={s.id} value={s.id}>
+                      {s.employee_code} — {s.full_name}
+                    </option>
+                  ))}
+              </select>
+              <input
+                className="rounded-xl border border-slate-300 px-3 py-2 text-sm"
+                placeholder="Reason (optional)"
+                value={assignReason}
+                onChange={(e) => setAssignReason(e.target.value)}
+              />
+              <button type="submit" className="rounded-xl bg-blue-600 text-white px-4 py-2 text-sm font-semibold">
+                Assign / Transfer Staff
+              </button>
+              <label className="md:col-span-5 flex items-center gap-2 text-xs text-slate-600 pt-1">
+                <input
+                  type="checkbox"
+                  checked={allowMultipleAreas}
+                  onChange={(e) => setAllowMultipleAreas(e.target.checked)}
+                />
+                Allow multiple area assignments (keep staff member&apos;s existing floor/area assignments)
+              </label>
+            </form>
+
+            <section className="bg-white rounded-2xl border border-slate-200 p-5 overflow-x-auto">
+              <h3 className="font-semibold mb-3">Active Floor & Area Staff Assignments</h3>
+              <table className="w-full text-sm text-left">
+                <thead className="text-xs font-mono text-slate-500 border-b">
+                  <tr>
+                    <th className="py-2 pr-4">Floor</th>
+                    <th className="py-2 pr-4">Area</th>
+                    <th className="py-2 pr-4">Staff Member</th>
+                    <th className="py-2 pr-4">Working Status</th>
+                    <th className="py-2 pr-4">Assigned By</th>
+                    <th className="py-2">Action</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {assignments.map((a) => {
+                    const workStatus = a.working_status || 'Shift Not Started';
                     return (
                       <tr key={a.id} className="border-b last:border-0">
-                        <td className="py-2.5 pr-4 font-medium">{a.floor_name} • {a.wing} • {a.area_name}</td>
-                        <td className="py-2.5 pr-4 font-mono text-blue-700">{a.qr_code}</td>
-                        <td className="py-2.5 pr-4">{a.employee_code} / {a.employee_name}</td>
-                        <td className="py-2.5 pr-4">{a.schedule_type}</td>
+                        <td className="py-2.5 pr-4 font-medium">{a.floor_name}</td>
+                        <td className="py-2.5 pr-4">{a.area_name}</td>
                         <td className="py-2.5 pr-4">
-                          <span className={`px-2.5 py-0.5 rounded-full text-xs font-medium border ${
-                            lastScan ? 'bg-emerald-50 text-emerald-700 border-emerald-200' : 'bg-amber-50 text-amber-700 border-amber-200'
-                          }`}>
-                            {lastScan ? 'Checked In' : 'Not Checked In'}
+                          {a.employee_code} — {a.employee_name}
+                        </td>
+                        <td className="py-2.5 pr-4">
+                          <span
+                            className={`px-2 py-0.5 rounded-full text-xs font-semibold ${
+                              workStatus === 'Working'
+                                ? 'bg-emerald-50 text-emerald-700'
+                                : workStatus === 'Inactive'
+                                  ? 'bg-rose-50 text-rose-700'
+                                  : 'bg-amber-50 text-amber-700'
+                            }`}
+                          >
+                            {workStatus}
                           </span>
                         </td>
-                        <td className="py-2.5 font-mono text-xs text-slate-500">
-                          {lastScan ? new Date(lastScan.scanned_at).toLocaleTimeString() : '—'}
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
-          </section>
-
-          {/* Complaint Monitoring Table */}
-          <section className="bg-white rounded-2xl border border-slate-200 p-6">
-            <h2 className="text-lg font-semibold mb-4">Supervisor Complaints & Resolution Monitor</h2>
-            <div className="overflow-x-auto">
-              <table className="w-full text-sm text-left">
-                <thead className="text-xs font-mono text-slate-500 border-b">
-                  <tr>
-                    <th className="py-2 pr-4">Ticket</th>
-                    <th className="py-2 pr-4">Location</th>
-                    <th className="py-2 pr-4">Category & Requirement</th>
-                    <th className="py-2 pr-4">Priority</th>
-                    <th className="py-2 pr-4">Assigned Staff</th>
-                    <th className="py-2">Status</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {filteredComplaints.map((c) => {
-                    const overdue = c.status !== 'VERIFIED' && new Date(c.due_at).getTime() < now.getTime();
-                    return (
-                      <tr key={c.id} className="border-b last:border-0">
-                        <td className="py-2.5 pr-4 font-mono">{c.ticket_code}</td>
-                        <td className="py-2.5 pr-4">{c.floor_name} • {c.wing} • {c.area_name}</td>
-                        <td className="py-2.5 pr-4">
-                          <div className="font-medium">{c.category}</div>
-                          <div className="text-xs text-slate-500">{c.description}</div>
-                        </td>
-                        <td className="py-2.5 pr-4 font-mono text-xs">{c.priority}</td>
-                        <td className="py-2.5 pr-4">{c.assigned_employee_code ?? 'Unassigned'}</td>
+                        <td className="py-2.5 pr-4 font-mono text-xs">{a.assigned_by_code}</td>
                         <td className="py-2.5">
-                          <span className={`px-2.5 py-0.5 rounded-full text-xs font-medium border ${
-                            c.status === 'VERIFIED'
-                              ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                              : overdue
-                                ? 'bg-rose-50 text-rose-700 border-rose-200'
-                                : 'bg-blue-50 text-blue-700 border-blue-200'
-                          }`}>
-                            {c.status}{overdue ? ' (OVERDUE)' : ''}
-                          </span>
+                          <button
+                            onClick={async () => {
+                              if (!token) return;
+                              await apiFetch(`/api/v1/admin/floor-assignments/${a.id}`, token, { method: 'DELETE' });
+                              await refreshAll(token);
+                            }}
+                            className="text-xs text-rose-600 font-semibold hover:underline"
+                          >
+                            Remove
+                          </button>
                         </td>
                       </tr>
                     );
                   })}
                 </tbody>
               </table>
-            </div>
-          </section>
-        </div>
-      ) : (
-        <>
-          <section className="max-w-7xl mx-auto mt-6 grid grid-cols-1 md:grid-cols-4 gap-4">
-            <div className="bg-white rounded-2xl border border-slate-200 p-5">
-              <p className="text-xs font-mono text-slate-500">ENROLLED STAFF</p>
-              <p className="text-3xl font-bold font-mono mt-2">{overview?.employees.length ?? 0}</p>
-            </div>
-            <div className="bg-white rounded-2xl border border-slate-200 p-5">
-              <p className="text-xs font-mono text-slate-500">SHIFT SESSIONS</p>
-              <p className="text-3xl font-bold font-mono mt-2">{overview?.attendance.length ?? 0}</p>
-            </div>
-            <div className="bg-white rounded-2xl border border-slate-200 p-5">
-              <p className="text-xs font-mono text-slate-500">MANAGED DEVICES</p>
-              <p className="text-3xl font-bold font-mono mt-2">{overview?.devices.length ?? 0}</p>
-            </div>
-            <div className="bg-white rounded-2xl border border-slate-200 p-5">
-              <p className="text-xs font-mono text-slate-500">MASKED WORK CALLS</p>
-              <p className="text-3xl font-bold font-mono mt-2">{overview?.calls.length ?? 0}</p>
-            </div>
-          </section>
+            </section>
 
-          <section className="max-w-7xl mx-auto mt-8 bg-white rounded-2xl border border-slate-200 p-6">
-            <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
-              <h2 className="text-lg font-semibold">Recent Attendance Sessions</h2>
-              <span className="text-xs font-mono text-slate-500">
-                Live Shift Check: {now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
-              </span>
-            </div>
-            <div className="overflow-x-auto">
+            <section className="bg-white rounded-2xl border border-slate-200 p-5 overflow-x-auto">
+              <h3 className="font-semibold mb-3">Assignment Transfer History (Audit Trail)</h3>
               <table className="w-full text-sm text-left">
                 <thead className="text-xs font-mono text-slate-500 border-b">
                   <tr>
-                    <th className="py-2 pr-4">Employee ID</th>
-                    <th className="py-2 pr-4">Date</th>
-                    <th className="py-2 pr-4">Status</th>
-                    <th className="py-2 pr-4">Assigned Shift</th>
-                    <th className="py-2 pr-4">Site</th>
-                    <th className="py-2">Geofence</th>
+                    <th className="py-2 pr-4">Staff</th>
+                    <th className="py-2 pr-4">Previous</th>
+                    <th className="py-2 pr-4">New</th>
+                    <th className="py-2 pr-4">Admin</th>
+                    <th className="py-2 pr-4">Reason</th>
+                    <th className="py-2">Timestamp</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {(overview?.attendance ?? []).map((row) => {
-                    const employee = overview?.employees.find(
-                      (emp) =>
-                        emp.id === row.employee_id ||
-                        emp.employee_code.toUpperCase() === row.employee_code.toUpperCase(),
-                    );
-                    const shiftEval = evaluateAssignedShiftStatus(row, employee, now);
-                    return (
-                      <tr key={row.id} className="border-b last:border-0">
-                        <td className="py-2.5 pr-4 font-mono">{row.employee_code}</td>
-                        <td className="py-2.5 pr-4">{row.date_key}</td>
-                        <td className="py-2.5 pr-4">{row.status}</td>
-                        <td className="py-2.5 pr-4">
-                          <div className="flex flex-col gap-0.5 items-start">
-                            <span
-                              className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-medium border ${shiftEval.badgeClass}`}
-                            >
-                              {shiftEval.showPulse && (
-                                <span className="h-1.5 w-1.5 rounded-full bg-current" />
-                              )}
-                              {shiftEval.label}
-                            </span>
-                            <span className="text-[11px] font-mono text-slate-400">
-                              {shiftEval.windowLabel}
-                            </span>
-                          </div>
-                        </td>
-                        <td className="py-2.5 pr-4">{row.site_name}</td>
-                        <td className="py-2.5">{row.within_geofence ? 'Verified' : 'Remote'}</td>
-                      </tr>
-                    );
-                  })}
+                  {assignmentHistory.map((h) => (
+                    <tr key={h.id} className="border-b last:border-0 text-xs">
+                      <td className="py-2 pr-4 font-medium">
+                        {h.employee_code} ({h.employee_name})
+                      </td>
+                      <td className="py-2 pr-4">
+                        {h.previous_floor_name ? `${h.previous_floor_name} / ${h.previous_area_name}` : '—'}
+                      </td>
+                      <td className="py-2 pr-4">
+                        {h.new_floor_name ? `${h.new_floor_name} / ${h.new_area_name}` : 'Removed'}
+                      </td>
+                      <td className="py-2 pr-4 font-mono">{h.changed_by_code}</td>
+                      <td className="py-2 pr-4">{h.reason}</td>
+                      <td className="py-2 font-mono">{new Date(h.changed_at).toLocaleString()}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </section>
+          </div>
+        )}
+
+        {/* 5. SHIFTS & 9-HOUR EMERGENCY UNLOCK */}
+        {section === 'SHIFTS' && (
+          <div className="space-y-6">
+            <h2 className="text-2xl font-bold">Shift Attendance & 9-Hour Emergency Unlock</h2>
+            <section className="bg-white rounded-2xl border border-slate-200 p-5 overflow-x-auto">
+              <table className="w-full text-sm text-left">
+                <thead className="text-xs font-mono text-slate-500 border-b">
+                  <tr>
+                    <th className="py-2 pr-4">Staff</th>
+                    <th className="py-2 pr-4">Floor / Area</th>
+                    <th className="py-2 pr-4">Server Login</th>
+                    <th className="py-2 pr-4">9h Unlock Eligibility</th>
+                    <th className="py-2 pr-4">Status</th>
+                    <th className="py-2">Emergency Unlock</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {shifts.map((s) => (
+                    <tr key={s.id} className="border-b last:border-0">
+                      <td className="py-2.5 pr-4 font-medium">
+                        {s.employee_code} — {s.employee_name}
+                      </td>
+                      <td className="py-2.5 pr-4">
+                        {s.floor_name} / {s.area_name}
+                      </td>
+                      <td className="py-2.5 pr-4 font-mono text-xs">{new Date(s.server_login_at).toLocaleString()}</td>
+                      <td className="py-2.5 pr-4 font-mono text-xs">
+                        {s.emergency_unlocked
+                          ? 'Unlocked by Admin'
+                          : (s.remaining_unlock_seconds || 0) > 0
+                            ? `${formatDurationSeconds(s.remaining_unlock_seconds || 0)} left`
+                            : 'Eligible (>= 9h)'}
+                      </td>
+                      <td className="py-2.5 pr-4">{s.status}</td>
+                      <td className="py-2.5">
+                        {s.status === 'ACTIVE' && !s.emergency_unlocked && (
+                          <button
+                            onClick={() => setUnlockShiftId(s.id)}
+                            className="rounded-lg bg-amber-500 text-white px-3 py-1 text-xs font-semibold"
+                          >
+                            Emergency Unlock
+                          </button>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </section>
+
+            {unlockShiftId && (
+              <form
+                onSubmit={handleConfirmEmergencyUnlock}
+                className="bg-amber-50 border border-amber-300 rounded-2xl p-5 space-y-3 max-w-lg"
+              >
+                <h3 className="font-semibold text-amber-950">Confirm Authorized Emergency Shift Unlock</h3>
+                <input
+                  className="w-full rounded-xl border border-amber-300 bg-white px-3 py-2 text-sm"
+                  placeholder="Enter mandatory emergency reason (e.g. Medical emergency)"
+                  value={unlockReason}
+                  onChange={(e) => setUnlockReason(e.target.value)}
+                  required
+                />
+                <div className="flex gap-2">
+                  <button type="submit" className="rounded-xl bg-amber-600 text-white px-4 py-2 text-xs font-semibold">
+                    Confirm Emergency Unlock
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setUnlockShiftId(null)}
+                    className="rounded-xl border border-slate-300 px-4 py-2 text-xs"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </form>
+            )}
+
+            <section className="bg-white rounded-2xl border border-slate-200 p-5">
+              <h3 className="font-semibold mb-3">Permanent Emergency Unlock Audit History</h3>
+              <ul className="space-y-2 text-xs">
+                {emergencyUnlocks.map((u) => (
+                  <li key={u.id} className="p-3 rounded-xl bg-slate-50 border border-slate-200">
+                    <strong>{u.employee_code}</strong> ({u.employee_name}) unlocked by Admin <strong>{u.admin_code}</strong> — Reason: {u.reason} •{' '}
+                    <span className="font-mono">{new Date(u.unlocked_at).toLocaleString()}</span>
+                  </li>
+                ))}
+                {emergencyUnlocks.length === 0 && <li className="text-slate-500">No emergency unlocks recorded.</li>}
+              </ul>
+            </section>
+          </div>
+        )}
+
+        {/* 6. COMPLAINT MANAGEMENT */}
+        {section === 'COMPLAINTS' && (
+          <div className="space-y-6">
+            <h2 className="text-2xl font-bold">All-Floor Complaint Management (5m / 15m SLA)</h2>
+            <div className="bg-white rounded-2xl border border-slate-200 p-4 flex flex-wrap gap-3">
+              <input
+                className="flex-1 min-w-[200px] rounded-xl border border-slate-300 px-3 py-2 text-sm"
+                placeholder="Search Complaint ID, description, staff..."
+                value={complaintSearch}
+                onChange={(e) => setComplaintSearch(e.target.value)}
+              />
+              <select
+                className="rounded-xl border border-slate-300 px-3 py-2 text-sm"
+                value={complaintFloorFilter}
+                onChange={(e) => setComplaintFloorFilter(e.target.value)}
+              >
+                <option value="ALL">All Floors</option>
+                {floors.map((f) => (
+                  <option key={f.id} value={f.name}>
+                    {f.name}
+                  </option>
+                ))}
+              </select>
+              <select
+                className="rounded-xl border border-slate-300 px-3 py-2 text-sm"
+                value={complaintStatusFilter}
+                onChange={(e) => setComplaintStatusFilter(e.target.value)}
+              >
+                <option value="ALL">All Statuses</option>
+                {COMPLAINT_STATUSES.map((st) => (
+                  <option key={st} value={st}>
+                    {st}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="bg-white rounded-2xl border border-slate-200 p-5 overflow-x-auto">
+              <table className="w-full text-sm text-left">
+                <thead className="text-xs font-mono text-slate-500 border-b">
+                  <tr>
+                    <th className="py-2 pr-4">ID</th>
+                    <th className="py-2 pr-4">Floor → Area → Location</th>
+                    <th className="py-2 pr-4">Issue</th>
+                    <th className="py-2 pr-4">Staff</th>
+                    <th className="py-2 pr-4">Status</th>
+                    <th className="py-2 pr-4">Completion Photo</th>
+                    <th className="py-2">Admin Actions</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {filteredComplaints.map((c) => (
+                    <tr key={c.id} className="border-b last:border-0">
+                      <td className="py-2.5 pr-4 font-mono font-semibold">{c.complaint_code}</td>
+                      <td className="py-2.5 pr-4">
+                        {c.floor_name} → {c.area_name} → {c.location_name}
+                      </td>
+                      <td className="py-2.5 pr-4">
+                        <div className="font-medium">
+                          {c.category} ({c.priority})
+                        </div>
+                        <div className="text-xs text-slate-500">{c.description}</div>
+                      </td>
+                      <td className="py-2.5 pr-4">{c.assigned_staff_code || 'Unclaimed'}</td>
+                      <td className="py-2.5 pr-4">
+                        <span
+                          className={`px-2 py-0.5 rounded-full text-xs font-semibold ${
+                            c.status.includes('OVERDUE')
+                              ? 'bg-rose-100 text-rose-700'
+                              : c.status === 'RESOLVED'
+                                ? 'bg-emerald-100 text-emerald-700'
+                                : 'bg-blue-100 text-blue-700'
+                          }`}
+                        >
+                          {c.status}
+                        </span>
+                      </td>
+                      <td className="py-2.5 pr-4">
+                        {c.completion_photo_url ? (
+                          <a
+                            href={`${API_URL}${c.completion_photo_url}`}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="text-xs text-blue-600 underline"
+                          >
+                            View Photo
+                          </a>
+                        ) : (
+                          <span className="text-xs text-slate-400">Pending</span>
+                        )}
+                      </td>
+                      <td className="py-2.5">
+                        <button
+                          onClick={() => setReassignComplaintId(c.id)}
+                          className="rounded-lg border border-slate-300 px-2.5 py-1 text-xs font-semibold"
+                        >
+                          Reassign
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
                 </tbody>
               </table>
             </div>
-          </section>
-        </>
-      )}
-    </main>
+
+            {reassignComplaintId && (
+              <form
+                onSubmit={handleReassignComplaint}
+                className="bg-blue-50 border border-blue-200 rounded-2xl p-5 space-y-3 max-w-lg"
+              >
+                <h3 className="font-semibold">Reassign Complaint to Staff Member</h3>
+                <select
+                  className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm"
+                  value={reassignTargetStaffId}
+                  onChange={(e) => setReassignTargetStaffId(e.target.value)}
+                  required
+                >
+                  <option value="">Select Staff Member</option>
+                  {staff
+                    .filter((s) => s.role === 'EMPLOYEE' && s.is_active)
+                    .map((s) => (
+                      <option key={s.id} value={s.id}>
+                        {s.employee_code} — {s.full_name} ({s.assigned_floor_name})
+                      </option>
+                    ))}
+                </select>
+                <input
+                  className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm"
+                  placeholder="Reassignment reason"
+                  value={reassignReason}
+                  onChange={(e) => setReassignReason(e.target.value)}
+                  required
+                />
+                <div className="flex gap-2">
+                  <button type="submit" className="rounded-xl bg-blue-600 text-white px-4 py-2 text-xs font-semibold">
+                    Confirm Reassignment
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setReassignComplaintId(null)}
+                    className="rounded-xl border border-slate-300 px-4 py-2 text-xs"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </form>
+            )}
+          </div>
+        )}
+
+        {/* 7. MOVEMENT MONITORING DASHBOARD, SETTINGS & ALERTS */}
+        {section === 'MOVEMENT' && (
+          <div className="space-y-6">
+            <div>
+              <h2 className="text-2xl font-bold">MOVEMENT MONITORING DASHBOARD & SETTINGS</h2>
+              <p className="text-sm text-slate-500 mt-1">
+                Privacy-preserving shift-only inactivity monitoring. Alerts notify supervisors for verification and never auto-end shifts.
+              </p>
+            </div>
+
+            {/* 7 Movement Dashboard KPIs */}
+            <div className="grid grid-cols-2 sm:grid-cols-4 xl:grid-cols-7 gap-3">
+              {[
+                [
+                  'Active Monitored Staff',
+                  movementSummary?.activeMonitoringStaff ?? summary?.active_shifts ?? 0,
+                  'text-emerald-700',
+                ],
+                ['Total Alerts', movementSummary?.totalAlerts ?? movementAlerts.length, 'text-slate-900'],
+                [
+                  'Acknowledged',
+                  movementSummary?.acknowledgedAlerts ?? movementAlerts.filter((a) => a.status === 'ACKNOWLEDGED').length,
+                  'text-blue-700',
+                ],
+                [
+                  'Unresolved',
+                  movementSummary?.unresolvedAlerts ??
+                    movementAlerts.filter((a) => ['MOVEMENT_ALERT', 'ACKNOWLEDGED', 'ESCALATED'].includes(a.status)).length,
+                  'text-rose-700',
+                ],
+                [
+                  'Movement Resumed',
+                  movementSummary?.movementResumedAlerts ?? movementAlerts.filter((a) => a.status === 'MOVEMENT_RESUMED').length,
+                  'text-teal-700',
+                ],
+                [
+                  'Monitoring Unavailable',
+                  movementSummary?.monitoringUnavailableCount ??
+                    movementAlerts.filter((a) => a.status === 'MONITORING_UNAVAILABLE').length,
+                  'text-amber-700',
+                ],
+                [
+                  'Escalated',
+                  movementSummary?.escalatedAlerts ?? movementAlerts.filter((a) => a.status === 'ESCALATED').length,
+                  'text-rose-600',
+                ],
+              ].map(([label, val, color]) => (
+                <div key={String(label)} className="bg-white rounded-2xl border border-slate-200 p-4">
+                  <p className="text-[10px] font-mono text-slate-500 uppercase">{label}</p>
+                  <p className={`text-2xl font-bold font-mono mt-1 ${color}`}>{val}</p>
+                </div>
+              ))}
+            </div>
+
+            {movementSettings && (
+              <form
+                onSubmit={handleUpdateMovementSettings}
+                className="bg-white rounded-2xl border border-slate-200 p-5 space-y-4"
+              >
+                <div className="grid grid-cols-1 md:grid-cols-5 gap-4 items-end">
+                  <label className="flex items-center gap-2 text-sm font-semibold">
+                    <input
+                      type="checkbox"
+                      checked={movementSettings.is_enabled}
+                      onChange={(e) =>
+                        setMovementSettings({ ...movementSettings, is_enabled: e.target.checked })
+                      }
+                    />
+                    Enable Monitoring
+                  </label>
+                  <label className="text-xs font-medium text-slate-600">
+                    Inactivity Threshold (Min, Default 15)
+                    <input
+                      type="number"
+                      min={3}
+                      max={120}
+                      className="mt-1 w-full rounded-xl border border-slate-300 px-3 py-2 text-sm text-slate-900"
+                      value={movementSettings.inactivity_threshold_minutes}
+                      onChange={(e) =>
+                        setMovementSettings({
+                          ...movementSettings,
+                          inactivity_threshold_minutes: Number(e.target.value) || 15,
+                        })
+                      }
+                    />
+                  </label>
+                  <label className="text-xs font-medium text-slate-600">
+                    Location Tolerance (m)
+                    <input
+                      type="number"
+                      min={5}
+                      max={100}
+                      className="mt-1 w-full rounded-xl border border-slate-300 px-3 py-2 text-sm text-slate-900"
+                      value={movementSettings.location_tolerance_meters}
+                      onChange={(e) =>
+                        setMovementSettings({
+                          ...movementSettings,
+                          location_tolerance_meters: Number(e.target.value) || 15,
+                        })
+                      }
+                    />
+                  </label>
+                  <label className="text-xs font-medium text-slate-600">
+                    Check Frequency (sec)
+                    <input
+                      type="number"
+                      min={15}
+                      max={300}
+                      className="mt-1 w-full rounded-xl border border-slate-300 px-3 py-2 text-sm text-slate-900"
+                      value={movementSettings.check_frequency_seconds}
+                      onChange={(e) =>
+                        setMovementSettings({
+                          ...movementSettings,
+                          check_frequency_seconds: Number(e.target.value) || 60,
+                        })
+                      }
+                    />
+                  </label>
+                  <label className="text-xs font-medium text-slate-600">
+                    Working Hours (Start – End, 24h)
+                    <div className="mt-1 flex gap-2">
+                      <input
+                        type="number"
+                        min={0}
+                        max={23}
+                        className="w-1/2 rounded-xl border border-slate-300 px-3 py-2 text-sm text-slate-900"
+                        value={movementSettings.monitoring_start_hour}
+                        onChange={(e) =>
+                          setMovementSettings({
+                            ...movementSettings,
+                            monitoring_start_hour: Number(e.target.value),
+                          })
+                        }
+                      />
+                      <input
+                        type="number"
+                        min={0}
+                        max={23}
+                        className="w-1/2 rounded-xl border border-slate-300 px-3 py-2 text-sm text-slate-900"
+                        value={movementSettings.monitoring_end_hour}
+                        onChange={(e) =>
+                          setMovementSettings({
+                            ...movementSettings,
+                            monitoring_end_hour: Number(e.target.value),
+                          })
+                        }
+                      />
+                    </div>
+                  </label>
+                </div>
+
+                {/* Per-Floor Enable/Disable Monitoring Toggles */}
+                <div className="space-y-1.5">
+                  <p className="text-xs font-semibold text-slate-600">
+                    Per-Floor Monitoring (Blue = Enabled, Slate = Disabled)
+                  </p>
+                  <div className="flex flex-wrap gap-2">
+                    {floors
+                      .filter((f) => f.is_active)
+                      .map((f) => {
+                        const disabledList = movementSettings.disabled_floors || [];
+                        const isDisabled = disabledList.some((x) => x.toLowerCase() === f.name.toLowerCase());
+                        return (
+                          <button
+                            type="button"
+                            key={f.id}
+                            onClick={() => {
+                              const next = isDisabled
+                                ? disabledList.filter((x) => x.toLowerCase() !== f.name.toLowerCase())
+                                : [...disabledList, f.name];
+                              setMovementSettings({ ...movementSettings, disabled_floors: next });
+                            }}
+                            className={`px-3 py-1.5 rounded-full text-xs font-semibold border transition ${
+                              isDisabled
+                                ? 'bg-slate-100 text-slate-500 border-slate-300'
+                                : 'bg-blue-50 text-blue-700 border-blue-300'
+                            }`}
+                          >
+                            {f.name} {isDisabled ? '(Off)' : '(On)'}
+                          </button>
+                        );
+                      })}
+                  </div>
+                </div>
+
+                {/* Per-Staff Enable/Disable Monitoring Toggles */}
+                <div className="space-y-1.5">
+                  <p className="text-xs font-semibold text-slate-600">
+                    Per-Staff Monitoring (Emerald = Enabled, Slate = Excluded)
+                  </p>
+                  <div className="flex flex-wrap gap-2">
+                    {staff
+                      .filter((s) => s.role === 'EMPLOYEE' && s.is_active)
+                      .map((s) => {
+                        const disabledCodes = movementSettings.disabled_staff_codes || [];
+                        const isDisabled = disabledCodes.some(
+                          (x) => x.toUpperCase() === s.employee_code.toUpperCase(),
+                        );
+                        return (
+                          <button
+                            type="button"
+                            key={s.id}
+                            onClick={() => {
+                              const next = isDisabled
+                                ? disabledCodes.filter((x) => x.toUpperCase() !== s.employee_code.toUpperCase())
+                                : [...disabledCodes, s.employee_code];
+                              setMovementSettings({ ...movementSettings, disabled_staff_codes: next });
+                            }}
+                            className={`px-3 py-1.5 rounded-full text-xs font-semibold border transition ${
+                              isDisabled
+                                ? 'bg-slate-100 text-slate-500 border-slate-300'
+                                : 'bg-emerald-50 text-emerald-700 border-emerald-300'
+                            }`}
+                          >
+                            {s.employee_code} ({s.full_name}) {isDisabled ? 'Off' : 'On'}
+                          </button>
+                        );
+                      })}
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                  <span className="text-xs text-slate-500">
+                    Alert Recipients: Floor Supervisors &amp; Admin • Active during staff shift &amp; working hours only.
+                  </span>
+                  <button
+                    type="submit"
+                    className="rounded-xl bg-blue-600 hover:bg-blue-500 text-white px-5 py-2.5 text-sm font-semibold"
+                  >
+                    Save Movement Monitoring Policy
+                  </button>
+                </div>
+              </form>
+            )}
+
+            {/* Multi-Axis Filters: Floor, Area, Staff, Date, Status */}
+            <div className="bg-white rounded-2xl border border-slate-200 p-4 flex flex-wrap gap-3">
+              <input
+                className="flex-1 min-w-[200px] rounded-xl border border-slate-300 px-3 py-2 text-sm"
+                placeholder="Search Staff Name, Staff ID, Area, or Alert ID..."
+                value={movementStaffSearch}
+                onChange={(e) => setMovementStaffSearch(e.target.value)}
+              />
+              <select
+                className="rounded-xl border border-slate-300 px-3 py-2 text-sm"
+                value={movementFloorFilter}
+                onChange={(e) => setMovementFloorFilter(e.target.value)}
+              >
+                <option value="ALL">All Floors</option>
+                {floors.map((f) => (
+                  <option key={f.id} value={f.name}>
+                    {f.name}
+                  </option>
+                ))}
+              </select>
+              <select
+                className="rounded-xl border border-slate-300 px-3 py-2 text-sm"
+                value={movementAreaFilter}
+                onChange={(e) => setMovementAreaFilter(e.target.value)}
+              >
+                <option value="ALL">All Areas</option>
+                {Array.from(new Set(areas.map((a) => a.name))).map((areaName) => (
+                  <option key={areaName} value={areaName}>
+                    {areaName}
+                  </option>
+                ))}
+              </select>
+              <input
+                type="date"
+                className="rounded-xl border border-slate-300 px-3 py-2 text-sm"
+                value={movementDateFilter}
+                onChange={(e) => setMovementDateFilter(e.target.value)}
+              />
+              <select
+                className="rounded-xl border border-slate-300 px-3 py-2 text-sm"
+                value={movementStatusFilter}
+                onChange={(e) => setMovementStatusFilter(e.target.value)}
+              >
+                <option value="ALL">All Alert Statuses</option>
+                <option value="MOVEMENT_ALERT">Movement Alert</option>
+                <option value="ACKNOWLEDGED">Acknowledged</option>
+                <option value="CHECKED">Checked</option>
+                <option value="MOVEMENT_RESUMED">Movement Resumed</option>
+                <option value="ESCALATED">Escalated</option>
+                <option value="MONITORING_UNAVAILABLE">Monitoring Unavailable</option>
+              </select>
+            </div>
+
+            <div className="bg-white rounded-2xl border border-slate-200 p-5 overflow-x-auto">
+              <table className="w-full text-sm text-left">
+                <thead className="text-xs font-mono text-slate-500 border-b">
+                  <tr>
+                    <th className="py-2 pr-4">Alert ID</th>
+                    <th className="py-2 pr-4">Staff</th>
+                    <th className="py-2 pr-4">Floor / Area</th>
+                    <th className="py-2 pr-4">Last Movement &amp; Created</th>
+                    <th className="py-2 pr-4">No Movement</th>
+                    <th className="py-2 pr-4">Status &amp; Data</th>
+                    <th className="py-2 pr-4">Remarks</th>
+                    <th className="py-2">Actions</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {filteredAlerts.map((a) => (
+                    <tr key={a.id} className="border-b last:border-0">
+                      <td className="py-2.5 pr-4 font-mono font-semibold">{a.alert_code}</td>
+                      <td className="py-2.5 pr-4">
+                        <div className="font-medium">{a.employee_name}</div>
+                        <div className="text-xs font-mono text-slate-500">{a.employee_code}</div>
+                      </td>
+                      <td className="py-2.5 pr-4">
+                        {a.floor_name} • {a.area_name}
+                      </td>
+                      <td className="py-2.5 pr-4 font-mono text-xs text-slate-600">
+                        <div>Last: {new Date(a.last_movement_at).toLocaleTimeString()}</div>
+                        <div>Alert: {new Date(a.alert_created_at).toLocaleString()}</div>
+                      </td>
+                      <td className="py-2.5 pr-4 font-mono font-semibold">{a.inactivity_minutes} min</td>
+                      <td className="py-2.5 pr-4">
+                        <div className="font-semibold">{a.status}</div>
+                        <div className="text-[11px] text-slate-500">
+                          Data: {a.data_availability || 'AVAILABLE'}
+                          {a.acknowledged_by_code ? ` • By ${a.acknowledged_by_code}` : ''}
+                        </div>
+                      </td>
+                      <td className="py-2.5 pr-4 text-xs text-slate-600">{a.remarks || '—'}</td>
+                      <td className="py-2.5">
+                        <div className="flex flex-wrap gap-1.5">
+                          <button
+                            onClick={() =>
+                              void handleMovementAlertAction(a.id, 'ACKNOWLEDGE', 'Acknowledged by Admin')
+                            }
+                            className="rounded-lg border border-blue-300 text-blue-700 px-2 py-1 text-xs font-semibold"
+                          >
+                            Ack
+                          </button>
+                          <button
+                            onClick={() =>
+                              void handleMovementAlertAction(a.id, 'CHECKED', 'Verified by Admin')
+                            }
+                            className="rounded-lg bg-emerald-600 text-white px-2 py-1 text-xs font-semibold"
+                          >
+                            Checked
+                          </button>
+                          <button
+                            onClick={() =>
+                              void handleMovementAlertAction(a.id, 'ESCALATE', 'Escalated for review')
+                            }
+                            className="rounded-lg border border-rose-300 text-rose-700 px-2 py-1 text-xs font-semibold"
+                          >
+                            Escalate
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  ))}
+                  {filteredAlerts.length === 0 && (
+                    <tr>
+                      <td colSpan={8} className="py-6 text-center text-slate-500">
+                        No movement alerts matching the selected filters.
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+
+        {/* 8. APP VERSION & UPDATE MANAGEMENT */}
+        {section === 'APP_UPDATES' && token && (
+          <AdminAppUpdatesPanel
+            versions={appVersions}
+            installedDevices={installedDevices}
+            onCreateVersion={async (payload) => {
+              await apiFetch('/api/v1/admin/app-versions', token, {
+                method: 'POST',
+                body: JSON.stringify(payload),
+              });
+              setBanner('App version record saved.');
+              await refreshAll(token);
+            }}
+            onPublishVersion={async (id) => {
+              await apiFetch(`/api/v1/admin/app-versions/${id}/publish`, token, { method: 'POST' });
+              setBanner('Update notice published to mobile clients.');
+              await refreshAll(token);
+            }}
+            onWithdrawVersion={async (id) => {
+              await apiFetch(`/api/v1/admin/app-versions/${id}/withdraw`, token, { method: 'POST' });
+              setBanner('Update notice withdrawn.');
+              await refreshAll(token);
+            }}
+          />
+        )}
+
+        {/* MASTER STAFF SHEET (EXCEL IMPORT & EXPORT) */}
+        {section === 'MASTER_STAFF' && token && (
+          <AdminMasterStaffPanel
+            importHistory={importHistory}
+            onDownloadTemplate={() => apiFetch('/api/v1/admin/master-staff/template', token)}
+            onExportExisting={() => apiFetch('/api/v1/admin/master-staff/export', token)}
+            onPreviewImport={(fileName, csvContent) =>
+              apiFetch('/api/v1/admin/master-staff/import/preview', token, {
+                method: 'POST',
+                body: JSON.stringify({ fileName, csvContent }),
+              })
+            }
+            onConfirmImport={async (fileName, csvContent) => {
+              await apiFetch('/api/v1/admin/master-staff/import/confirm', token, {
+                method: 'POST',
+                body: JSON.stringify({ fileName, csvContent }),
+              });
+              setBanner('Master Staff Sheet synced across Admin, Supervisor, and Staff portals.');
+              await refreshAll(token);
+            }}
+          />
+        )}
+
+        {/* DAILY SHIFT ROSTERS MONITOR */}
+        {section === 'ROSTERS' && token && (
+          <AdminShiftRosterMonitorPanel rosters={dailyRosters} />
+        )}
+
+        {/* FEEDBACK & CHANGE REQUESTS HUB */}
+        {section === 'FEEDBACK' && token && (
+          <AdminFeedbackHubPanel
+            feedbackList={feedbackList}
+            onSubmitFeedback={async (payload) => {
+              await apiFetch('/api/v1/feedback', token, {
+                method: 'POST',
+                body: JSON.stringify(payload),
+              });
+              setBanner('Feedback request submitted to Backend Team.');
+              await refreshAll(token);
+            }}
+            onRespondFeedback={async (id, status, backendTeamResponse) => {
+              await apiFetch(`/api/v1/feedback/${id}`, token, {
+                method: 'PUT',
+                body: JSON.stringify({ status, backendTeamResponse }),
+              });
+              setBanner('Feedback ticket updated.');
+              await refreshAll(token);
+            }}
+          />
+        )}
+
+        {section === 'ORGANIZATIONS' && token && (
+          <AdminOrgManagementPanel
+            token={token}
+            apiBaseUrl={API_URL}
+            apiFetch={apiFetch}
+            onBanner={setBanner}
+          />
+        )}
+
+        {section === 'AI_ASSISTANT' && token && (
+          <AdminAiChatbotPanel token={token} apiFetch={apiFetch} onBanner={setBanner} />
+        )}
+
+        {section === 'ORG_SHIFTS_ROSTER' && token && (
+          <AdminOrgShiftsAndWeeklyRosterPanel token={token} apiFetch={apiFetch} onBanner={setBanner} />
+        )}
+
+        {section === 'PASSWORDS_RESET' && token && (
+          <AdminPasswordAndDataResetPanel token={token} apiFetch={apiFetch} onBanner={setBanner} />
+        )}
+
+        {/* 9. PROTECTED SYSTEM INFORMATION & API MANAGEMENT */}
+        {section === 'SYSTEM_INFO' && token && (
+          <AdminSystemInfoPanel
+            systemInfo={systemInfo}
+            onRefreshSystemInfo={async () => {
+              const info = await apiFetch('/api/v1/admin/system-info', token);
+              setSystemInfo(info);
+              setBanner('Refreshed live backend health & system version.');
+            }}
+            onRecordDeployment={async (payload) => {
+              await apiFetch('/api/v1/admin/deployments', token, {
+                method: 'POST',
+                body: JSON.stringify(payload),
+              });
+              setBanner('Deployment record logged.');
+              await refreshAll(token);
+            }}
+            onRollbackDeployment={async (deploymentId, reason) => {
+              await apiFetch(`/api/v1/admin/deployments/${deploymentId}/rollback`, token, {
+                method: 'POST',
+                body: JSON.stringify({ reason }),
+              });
+              setBanner('Rollback recorded cleanly with data preserved.');
+              await refreshAll(token);
+            }}
+          />
+        )}
+      </main>
+    </div>
   );
 }

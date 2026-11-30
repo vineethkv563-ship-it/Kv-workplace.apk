@@ -4,14 +4,21 @@ import android.app.Application
 import com.example.data.local.OfficeOsDatabase
 import com.example.data.local.SecureVault
 import com.example.data.remote.SyncScheduler
+import com.example.data.repository.BatteryMonitoringRepository
+import com.example.data.repository.CompanyVerificationRepository
+import com.example.data.repository.EnterprisePortalRepository
 import com.example.data.repository.HousekeepingRepository
+import com.example.data.repository.MasterOpsRepository
 import com.example.data.repository.OfficeOsRepository
 import com.example.data.repository.ProfileRepository
+import com.example.data.repository.WorkplaceModeRepository
+import com.example.device.BatteryMonitorEngine
 import com.example.device.CallDurationMonitor
 import com.example.device.ExcelReportExporter
 import com.example.device.HousekeepingNotificationHelper
 import com.example.device.HousekeepingPdfExporter
 import com.example.device.LocationEngine
+import com.example.device.MovementMonitorEngine
 import com.example.device.WorkProfileInspector
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -37,7 +44,28 @@ class OfficeOsApplication : Application() {
     lateinit var profileRepository: ProfileRepository
         private set
 
+    lateinit var masterOpsRepository: MasterOpsRepository
+        private set
+
+    lateinit var workplaceModeRepository: WorkplaceModeRepository
+        private set
+
+    lateinit var enterprisePortalRepository: EnterprisePortalRepository
+        private set
+
+    lateinit var companyVerificationRepository: CompanyVerificationRepository
+        private set
+
     lateinit var callDurationMonitor: CallDurationMonitor
+        private set
+
+    lateinit var movementMonitorEngine: MovementMonitorEngine
+        private set
+
+    lateinit var batteryMonitorEngine: BatteryMonitorEngine
+        private set
+
+    lateinit var batteryMonitoringRepository: BatteryMonitoringRepository
         private set
 
     override fun onCreate() {
@@ -45,6 +73,8 @@ class OfficeOsApplication : Application() {
         database = OfficeOsDatabase.getInstance(this)
         secureVault = SecureVault(this)
         callDurationMonitor = CallDurationMonitor(this)
+        movementMonitorEngine = MovementMonitorEngine(this)
+        batteryMonitorEngine = BatteryMonitorEngine(this)
         HousekeepingNotificationHelper.ensureChannel(this)
 
         val locationEngine = LocationEngine(this)
@@ -56,7 +86,16 @@ class OfficeOsApplication : Application() {
             secureVault = secureVault,
             locationEngine = locationEngine,
             workProfileInspector = WorkProfileInspector(this),
-            excelReportExporter = ExcelReportExporter(this)
+            excelReportExporter = ExcelReportExporter(this),
+            workplaceModeDao = database.workplaceModeDao(),
+            enterpriseDao = database.enterprisePortalDao()
+        )
+
+        batteryMonitoringRepository = BatteryMonitoringRepository(
+            context = this,
+            batteryDao = database.batteryMonitoringDao(),
+            officeOsDao = database.officeOsDao(),
+            engine = batteryMonitorEngine
         )
 
         housekeepingRepository = HousekeepingRepository(
@@ -73,9 +112,44 @@ class OfficeOsApplication : Application() {
             profileDao = database.profileDao()
         )
 
+        masterOpsRepository = MasterOpsRepository(
+            context = this,
+            officeOsDao = database.officeOsDao(),
+            housekeepingDao = database.housekeepingDao(),
+            masterOpsDao = database.masterOpsDao(),
+            secureVault = secureVault,
+            workplaceModeDao = database.workplaceModeDao()
+        )
+
+        workplaceModeRepository = WorkplaceModeRepository(
+            context = this,
+            officeOsDao = database.officeOsDao(),
+            workplaceModeDao = database.workplaceModeDao()
+        )
+
+        enterprisePortalRepository = EnterprisePortalRepository(
+            context = this,
+            officeOsDao = database.officeOsDao(),
+            enterpriseDao = database.enterprisePortalDao(),
+            masterOpsDao = database.masterOpsDao(),
+            housekeepingDao = database.housekeepingDao(),
+            workplaceModeDao = database.workplaceModeDao(),
+            secureVault = secureVault
+        )
+
+        companyVerificationRepository = CompanyVerificationRepository(
+            context = this,
+            officeOsDao = database.officeOsDao(),
+            enterpriseDao = database.enterprisePortalDao(),
+            secureVault = secureVault
+        )
+
         appScope.launch {
             repository.ensureBootstrapData()
             housekeepingRepository.ensureBootstrapHousekeepingData()
+            masterOpsRepository.ensureMasterBootstrapData()
+            workplaceModeRepository.ensureBootstrapData()
+            enterprisePortalRepository.ensureEnterpriseBootstrapData()
         }
 
         SyncScheduler.schedulePeriodicSync(this)

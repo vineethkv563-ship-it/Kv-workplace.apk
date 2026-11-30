@@ -10,6 +10,7 @@ import com.example.data.local.ComplaintPriority
 import com.example.data.local.ComplaintStatus
 import com.example.data.local.EmployeeEntity
 import com.example.data.local.FloorAssignmentEntity
+import com.example.data.local.HousekeepingCatalog
 import com.example.data.local.HousekeepingDao
 import com.example.data.local.HousekeepingZoneEntity
 import com.example.data.local.OfficeOsDao
@@ -288,6 +289,31 @@ class HousekeepingRepository(
         Result.success(zone)
     }
 
+    private suspend fun syncEmployeeAndActiveShiftLocation(
+        employee: EmployeeEntity,
+        floorName: String,
+        areaName: String,
+        building: String? = null
+    ) {
+        val updatedEmp = employee.copy(
+            buildingName = building?.takeIf { it.isNotBlank() } ?: employee.buildingName,
+            assignedFloorName = floorName,
+            assignedAreaName = areaName,
+            syncStatus = SyncState.PENDING
+        )
+        officeOsDao.upsertEmployee(updatedEmp)
+        val activeShift = officeOsDao.getActiveSession(employee.id)
+        if (activeShift != null) {
+            officeOsDao.updateAttendance(
+                activeShift.copy(
+                    assignedFloorName = floorName,
+                    assignedAreaName = areaName,
+                    syncStatus = SyncState.PENDING
+                )
+            )
+        }
+    }
+
     suspend fun assignEmployeeToZone(
         actorCode: String,
         actorRole: String,
@@ -296,6 +322,11 @@ class HousekeepingRepository(
         scheduleType: String,
         shiftName: String
     ): Result<FloorAssignmentEntity> = withContext(Dispatchers.IO) {
+        if (!actorRole.equals(UserRole.ADMIN, ignoreCase = true)) {
+            return@withContext Result.failure(
+                SecurityException("Only authorized Admins can modify staff floor assignments.")
+            )
+        }
         val zone = housekeepingDao.findZoneById(zoneId)
             ?: return@withContext Result.failure(IllegalArgumentException("Selected floor area not found."))
         val emp = officeOsDao.findEmployeeById(employeeId)
@@ -324,6 +355,7 @@ class HousekeepingRepository(
             isActive = true
         )
         housekeepingDao.upsertAssignment(entity)
+        syncEmployeeAndActiveShiftLocation(emp, zone.floorName, zone.areaName, zone.building)
         officeOsDao.insertAuditLog(
             SecurityAuditEntity(
                 actorCode = actorCode,
@@ -335,6 +367,150 @@ class HousekeepingRepository(
         Result.success(entity)
     }
 
+    /**
+     * Admin dynamic Floor -> Area -> Staff assignment supporting:
+     * - Multiple staff per area
+     * - Multi-area assignment for one staff ONLY when explicitly requested (replaceExisting = false)
+     * - Full previous -> new floor/area assignment history audit trail
+     * - Real-time sync to employee profile, active shift, complaint floor visibility & movement monitoring
+     */
+    suspend fun assignStaffToDynamicFloorArea(
+        actorCode: String,
+        actorRole: String,
+        building: String,
+        floorName: String,
+        areaName: String,
+        employeeId: String,
+        scheduleType: String = AssignmentSchedule.DAILY,
+        shiftName: String = "",
+        replaceExisting: Boolean = true,
+        reason: String = ""
+    ): Result<FloorAssignmentEntity> = withContext(Dispatchers.IO) {
+        if (!actorRole.equals(UserRole.ADMIN, ignoreCase = true)) {
+            return@withContext Result.failure(
+                SecurityException("Only authorized Admins can modify staff floor assignments.")
+            )
+        }
+        val cleanFloor = floorName.trim()
+        val cleanArea = areaName.trim()
+        val cleanBuilding = building.trim().ifBlank { HousekeepingCatalog.buildings.first() }
+        if (cleanFloor.isBlank() || cleanArea.isBlank()) {
+            return@withContext Result.failure(IllegalArgumentException("Select both a Floor and an Area."))
+        }
+        val emp = officeOsDao.findEmployeeById(employeeId)
+            ?: return@withContext Result.failure(IllegalArgumentException("Selected staff member not found."))
+
+        // Find an existing active zone for this Floor + Area, or auto-provision one so QR & assignments stay unified
+        val allZones = housekeepingDao.getAllZonesSnapshot()
+        val zone = allZones.firstOrNull {
+            it.isActive &&
+                it.floorName.equals(cleanFloor, ignoreCase = true) &&
+                it.areaName.equals(cleanArea, ignoreCase = true) &&
+                it.building.equals(cleanBuilding, ignoreCase = true)
+        } ?: allZones.firstOrNull {
+            it.isActive &&
+                it.floorName.equals(cleanFloor, ignoreCase = true) &&
+                it.areaName.equals(cleanArea, ignoreCase = true)
+        } ?: run {
+            val nextCode = "QR" + (allZones.size + 1).toString().padStart(3, '0')
+            val areaType = when {
+                cleanArea.contains("restroom", ignoreCase = true) -> "RESTROOM"
+                cleanArea.contains("pantry", ignoreCase = true) -> "PANTRY"
+                cleanArea.contains("workstation", ignoreCase = true) -> "WORKSTATION"
+                else -> "COMMON_AREA"
+            }
+            val created = HousekeepingZoneEntity(
+                qrCode = nextCode,
+                building = cleanBuilding,
+                floorName = cleanFloor,
+                wing = "Main Wing",
+                areaType = areaType,
+                areaName = cleanArea
+            )
+            housekeepingDao.upsertZone(created)
+            created
+        }
+
+        if (housekeepingDao.findActiveAssignment(zone.id, emp.id) != null) {
+            return@withContext Result.failure(
+                IllegalStateException("${emp.employeeCode} (${emp.fullName}) is already assigned to $cleanFloor • $cleanArea.")
+            )
+        }
+
+        val currentActive = housekeepingDao.getActiveAssignmentsForEmployee(emp.id)
+        val prevSummary = currentActive.firstOrNull()?.let { "${it.floorName} / ${it.areaName}" }
+            ?: emp.assignedFloorName.takeIf { it.isNotBlank() }?.let { "$it / ${emp.assignedAreaName}" }
+        val cleanReason = reason.trim().ifBlank {
+            if (prevSummary != null && replaceExisting) "Transferred from $prevSummary to $cleanFloor / $cleanArea"
+            else "Assigned to $cleanFloor / $cleanArea"
+        }
+
+        if (replaceExisting && currentActive.isNotEmpty()) {
+            currentActive.forEach { old ->
+                housekeepingDao.deactivateAssignment(
+                    id = old.id,
+                    status = AssignmentStatus.REASSIGNED,
+                    note = "From ${old.floorName}/${old.areaName} -> $cleanFloor/$cleanArea by $actorCode ($cleanReason)"
+                )
+            }
+        }
+
+        val entity = FloorAssignmentEntity(
+            zoneId = zone.id,
+            qrCode = zone.qrCode,
+            building = zone.building,
+            floorName = cleanFloor,
+            wing = zone.wing,
+            areaName = cleanArea,
+            employeeId = emp.id,
+            employeeCode = emp.employeeCode,
+            employeeName = emp.fullName,
+            scheduleType = scheduleType,
+            shiftName = shiftName.ifBlank { emp.shiftName },
+            assignmentStatus = if (prevSummary != null && replaceExisting) AssignmentStatus.REASSIGNED else AssignmentStatus.ASSIGNED,
+            assignedByCode = actorCode,
+            assignedByRole = actorRole,
+            previousEmployeeCode = if (prevSummary != null) "Prev: $prevSummary" else null,
+            reassignmentNote = cleanReason,
+            effectiveDateKey = dateKeyFormat.format(Date()),
+            isActive = true
+        )
+        housekeepingDao.upsertAssignment(entity)
+        syncEmployeeAndActiveShiftLocation(emp, cleanFloor, cleanArea, zone.building)
+
+        officeOsDao.insertAuditLog(
+            SecurityAuditEntity(
+                actorCode = actorCode,
+                action = if (prevSummary != null && replaceExisting) "FLOOR_STAFF_TRANSFERRED" else "FLOOR_STAFF_ASSIGNED",
+                detail = "[$actorRole] ${emp.employeeCode} (${emp.fullName}): ${prevSummary ?: "Unassigned"} -> $cleanFloor / $cleanArea. Reason: $cleanReason",
+                severity = "INFO"
+            )
+        )
+        Result.success(entity)
+    }
+
+    suspend fun transferStaffFloorAssignment(
+        actorCode: String,
+        actorRole: String,
+        existingAssignment: FloorAssignmentEntity,
+        targetFloorName: String,
+        targetAreaName: String,
+        reason: String
+    ): Result<FloorAssignmentEntity> = assignStaffToDynamicFloorArea(
+        actorCode = actorCode,
+        actorRole = actorRole,
+        building = existingAssignment.building,
+        floorName = targetFloorName,
+        areaName = targetAreaName,
+        employeeId = existingAssignment.employeeId,
+        scheduleType = existingAssignment.scheduleType,
+        shiftName = existingAssignment.shiftName,
+        replaceExisting = true,
+        reason = reason.trim().ifBlank {
+            "Transferred from ${existingAssignment.floorName}/${existingAssignment.areaName} to $targetFloorName/$targetAreaName"
+        }
+    )
+
     suspend fun reassignEmployeeForZone(
         actorCode: String,
         actorRole: String,
@@ -342,6 +518,11 @@ class HousekeepingRepository(
         newEmployeeId: String,
         reason: String
     ): Result<FloorAssignmentEntity> = withContext(Dispatchers.IO) {
+        if (!actorRole.equals(UserRole.ADMIN, ignoreCase = true)) {
+            return@withContext Result.failure(
+                SecurityException("Only authorized Admins can reassign staff floor duties.")
+            )
+        }
         val newEmp = officeOsDao.findEmployeeById(newEmployeeId)
             ?: return@withContext Result.failure(IllegalArgumentException("Replacement employee not found."))
         if (newEmp.id == existingAssignment.employeeId) {
@@ -377,6 +558,7 @@ class HousekeepingRepository(
             isActive = true
         )
         housekeepingDao.upsertAssignment(updated)
+        syncEmployeeAndActiveShiftLocation(newEmp, existingAssignment.floorName, existingAssignment.areaName, existingAssignment.building)
         officeOsDao.insertAuditLog(
             SecurityAuditEntity(
                 actorCode = actorCode,
@@ -392,12 +574,26 @@ class HousekeepingRepository(
         actorCode: String,
         actorRole: String,
         assignment: FloorAssignmentEntity
-    ) = withContext(Dispatchers.IO) {
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        if (!actorRole.equals(UserRole.ADMIN, ignoreCase = true)) {
+            return@withContext Result.failure(
+                SecurityException("Only authorized Admins can remove staff floor assignments.")
+            )
+        }
         housekeepingDao.deactivateAssignment(
             id = assignment.id,
             status = AssignmentStatus.UNASSIGNED,
-            note = "Unassigned by $actorCode"
+            note = "Removed from ${assignment.floorName}/${assignment.areaName} by $actorCode"
         )
+        // Re-sync employee's primary floor/area to their remaining active assignment (if any) or clear
+        val remaining = housekeepingDao.getActiveAssignmentsForEmployee(assignment.employeeId).firstOrNull()
+        officeOsDao.findEmployeeById(assignment.employeeId)?.let { emp ->
+            if (remaining != null) {
+                syncEmployeeAndActiveShiftLocation(emp, remaining.floorName, remaining.areaName, remaining.building)
+            } else {
+                syncEmployeeAndActiveShiftLocation(emp, "", "", emp.buildingName)
+            }
+        }
         officeOsDao.insertAuditLog(
             SecurityAuditEntity(
                 actorCode = actorCode,
@@ -406,6 +602,7 @@ class HousekeepingRepository(
                 severity = "WARN"
             )
         )
+        Result.success(Unit)
     }
 
     /**
@@ -456,7 +653,13 @@ class HousekeepingRepository(
         } else null
 
         val assignment = housekeepingDao.findActiveAssignment(zone.id, employee.id)
-        val isAuthorized = assignment != null
+        val employeeAssignments = housekeepingDao.getActiveAssignmentsForEmployee(employee.id)
+        val activeShiftFloor = officeOsDao.getActiveSession(employee.id)?.assignedFloorName
+        val matchesDeployedFloor = employeeAssignments.isEmpty() && (
+            (!activeShiftFloor.isNullOrBlank() && zone.floorName.equals(activeShiftFloor.trim(), ignoreCase = true)) ||
+                (employee.assignedFloorName.isNotBlank() && zone.floorName.equals(employee.assignedFloorName.trim(), ignoreCase = true))
+            )
+        val isAuthorized = assignment != null || matchesDeployedFloor
         val today = dateKeyFormat.format(Date(now))
 
         if (!isAuthorized) {

@@ -1,6 +1,8 @@
 package com.example.ui.screens
 
 import android.Manifest
+import android.content.Intent
+import android.provider.Settings
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -42,7 +44,9 @@ import androidx.compose.material.icons.outlined.CameraAlt
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.CleaningServices
 import androidx.compose.material.icons.outlined.Contacts
+import androidx.compose.material.icons.outlined.DirectionsWalk
 import androidx.compose.material.icons.outlined.Email
+import androidx.compose.material.icons.outlined.Feedback
 import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material.icons.outlined.Key
 import androidx.compose.material.icons.outlined.Lock
@@ -52,9 +56,11 @@ import androidx.compose.material.icons.outlined.PhotoLibrary
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Public
 import androidx.compose.material.icons.outlined.PushPin
+import androidx.compose.material.icons.outlined.QrCodeScanner
 import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.outlined.Stop
 import androidx.compose.material.icons.outlined.SupportAgent
+import androidx.compose.material.icons.outlined.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -92,16 +98,27 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
+import android.net.Uri
 import com.example.data.local.AllowedAppEntity
 import com.example.data.local.AttendanceSessionEntity
+import com.example.data.local.MovementDataAvailability
+import com.example.data.local.QrScanLogEntity
+import com.example.data.local.QrScanType
+import com.example.data.local.ShiftContactType
 import com.example.data.local.ShiftStatus
+import com.example.data.local.StaffGender
 import com.example.data.local.SupervisorDeploymentEntity
 import com.example.data.local.WorkAppKey
+import com.example.data.local.WorkplaceModeConfigEntity
+import com.example.data.repository.AssignedSupervisorContact
+import com.example.data.repository.PriorityContactItem
+import com.example.data.repository.ShiftCallingPriorityPlan
 import com.example.device.DpcPolicyState
 import com.example.device.KioskLauncherController
 import com.example.device.KvDevicePolicyController
 import com.example.device.WorkAppLauncher
 import com.example.ui.components.EmptyLedgerCard
+import com.example.ui.components.QrScannerDialog
 import com.example.ui.components.SectionHeader
 import com.example.ui.components.StatusPill
 import com.example.ui.components.TelemetryFormatters
@@ -118,10 +135,14 @@ import com.example.ui.theme.ObsidianDeep
 import com.example.ui.theme.ObsidianElevated
 import com.example.ui.theme.ObsidianSurface
 import com.example.ui.theme.TealTelemetry
+import com.example.ui.viewmodel.EnterprisePortalViewModel
 import com.example.ui.viewmodel.HousekeepingViewModel
+import com.example.ui.viewmodel.MasterOpsUiState
+import com.example.ui.viewmodel.MasterOpsViewModel
 import com.example.ui.viewmodel.OfficeOsUiState
 import com.example.ui.viewmodel.OfficeOsViewModel
 import com.example.ui.viewmodel.ProfileViewModel
+import com.example.ui.viewmodel.WorkplaceModeViewModel
 import kotlinx.coroutines.delay
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -144,29 +165,51 @@ fun LockedWorkLauncherHost(
     viewModel: OfficeOsViewModel,
     housekeepingViewModel: HousekeepingViewModel,
     profileViewModel: ProfileViewModel,
+    masterOpsViewModel: MasterOpsViewModel,
+    workplaceModeViewModel: WorkplaceModeViewModel,
+    enterpriseViewModel: EnterprisePortalViewModel,
     dpcState: DpcPolicyState,
     onRequestLockTask: () -> Unit,
     onBeforeLaunchApprovedApp: () -> Unit,
     onRefreshDpcState: () -> Unit,
     onLogoutAndUnlock: () -> Unit,
+    onAppLogoutPreservingShift: () -> Unit,
     onEmergencyAdminUnlock: (adminId: String, adminPassword: String, onError: (String) -> Unit) -> Unit
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val hkState by housekeepingViewModel.uiState.collectAsStateWithLifecycle()
     val profileState by profileViewModel.uiState.collectAsStateWithLifecycle()
+    val masterState by masterOpsViewModel.uiState.collectAsStateWithLifecycle()
+    val modeState by workplaceModeViewModel.uiState.collectAsStateWithLifecycle()
+    val enterpriseState by enterpriseViewModel.uiState.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
     val context = LocalContext.current
 
     var activeTab by rememberSaveable { mutableStateOf(LauncherDockTab.HOME_APPS) }
     var showEmergencyUnlockDialog by rememberSaveable { mutableStateOf(false) }
+    var showAppLogoutOtpDialog by rememberSaveable { mutableStateOf(false) }
+    var showEssentialControlsDialog by rememberSaveable { mutableStateOf(false) }
+    var showStaffFeedbackDialog by rememberSaveable { mutableStateOf(false) }
+    var showStaffChangePasswordDialog by rememberSaveable { mutableStateOf(false) }
+    var showQuickQrScanner by rememberSaveable { mutableStateOf(false) }
+    var quickScanType by rememberSaveable { mutableStateOf(QrScanType.CHECK_IN) }
     var autoActivatedSessionUserId by rememberSaveable { mutableStateOf<String?>(null) }
     var autoPinActivatedForUserId by rememberSaveable { mutableStateOf<String?>(null) }
+    val todayKey = remember { SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date()) }
+    val activeFloorScan = remember(hkState.qrScans, uiState.currentUser?.id, uiState.currentUser?.employeeCode, todayKey) {
+        val u = uiState.currentUser ?: return@remember null
+        hkState.qrScans.firstOrNull {
+            it.dateKey == todayKey &&
+                it.isAuthorized &&
+                it.checkOutAt == null &&
+                (it.employeeId == u.id || it.employeeCode.equals(u.employeeCode, ignoreCase = true))
+        }
+    }
 
     val homeRoleLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
     ) {
         onRefreshDpcState()
-        // Immediately activate Screen Pinning / Lock Task right after the Default Home prompt finishes
         val uid = uiState.currentUser?.id
         if (uid != null && autoPinActivatedForUserId != uid) {
             autoPinActivatedForUserId = uid
@@ -180,8 +223,6 @@ fun LockedWorkLauncherHost(
         onRefreshDpcState()
     }
 
-    // Automatically activate "Set Home" and "Pin Screen" upon Shift Login with zero extra clicks.
-    // Guarded strictly once per logged-in user session so it NEVER loops or flickers.
     LaunchedEffect(uiState.isLoading, uiState.currentUser?.id) {
         val user = uiState.currentUser ?: return@LaunchedEffect
         if (uiState.isLoading) return@LaunchedEffect
@@ -203,6 +244,12 @@ fun LockedWorkLauncherHost(
         }
     }
 
+    LaunchedEffect(masterState.deepLinkComplaintId) {
+        if (!masterState.deepLinkComplaintId.isNullOrBlank()) {
+            activeTab = LauncherDockTab.FLOORS
+        }
+    }
+
     LaunchedEffect(uiState.statusBanner) {
         val message = uiState.statusBanner ?: return@LaunchedEffect
         snackbarHostState.showSnackbar(message)
@@ -219,6 +266,30 @@ fun LockedWorkLauncherHost(
         val message = profileState.errorBanner ?: profileState.statusBanner ?: return@LaunchedEffect
         snackbarHostState.showSnackbar(message)
         profileViewModel.clearBanners()
+    }
+
+    LaunchedEffect(masterState.bannerMessage) {
+        val message = masterState.bannerMessage ?: return@LaunchedEffect
+        snackbarHostState.showSnackbar(message)
+        masterOpsViewModel.clearBanner()
+    }
+
+    LaunchedEffect(modeState.statusBanner, modeState.errorBanner) {
+        val message = modeState.errorBanner ?: modeState.statusBanner ?: return@LaunchedEffect
+        snackbarHostState.showSnackbar(message)
+        workplaceModeViewModel.dismissBanners()
+    }
+
+    LaunchedEffect(enterpriseState.statusMessage, enterpriseState.errorMessage) {
+        val message = enterpriseState.errorMessage ?: enterpriseState.statusMessage ?: return@LaunchedEffect
+        snackbarHostState.showSnackbar(message)
+        enterpriseViewModel.clearBanners()
+    }
+
+    LaunchedEffect(enterpriseState.pendingShareIntent) {
+        val intent = enterpriseState.pendingShareIntent ?: return@LaunchedEffect
+        runCatching { context.startActivity(Intent.createChooser(intent, "Export My Weekly Roster")) }
+        enterpriseViewModel.consumeShareIntent()
     }
 
     // Trap Back button inside the locked launcher so staff cannot escape to system Home screen
@@ -290,45 +361,128 @@ fun LockedWorkLauncherHost(
                 .fillMaxSize()
                 .padding(innerPadding)
         ) {
+            val callingPriorityPlan = remember(
+                uiState.currentUser,
+                uiState.allEmployees,
+                uiState.supervisors,
+                masterState.dailyShiftRosters
+            ) {
+                uiState.currentUser?.let { staff ->
+                    masterOpsViewModel.repository.portalManager.resolveShiftWiseCallingPriority(
+                        staff = staff,
+                        allEmployees = uiState.allEmployees,
+                        supervisorDeployments = uiState.supervisors,
+                        dailyRosters = masterState.dailyShiftRosters
+                    )
+                }
+            }
+
             when (activeTab) {
-                LauncherDockTab.HOME_APPS -> WorkLauncherScreen(
-                    uiState = uiState,
-                    dpcState = dpcState,
-                    onRequestDefaultHome = {
-                        val intent = KioskLauncherController.createRequestDefaultHomeIntent(context)
-                        runCatching { homeRoleLauncher.launch(intent) }
-                            .onFailure { viewModel.showStatus("Open Android Settings -> Default Apps -> Home App -> KV Workplace.") }
-                    },
-                    onRequestPinScreen = onRequestLockTask,
-                    onRequestDeviceAdmin = {
-                        val intent = KvDevicePolicyController.createActivateDeviceAdminIntent(context)
-                        runCatching { deviceAdminLauncher.launch(intent) }
-                            .onFailure { viewModel.showStatus("Unable to open Device Admin enrollment.") }
-                    },
-                    onBeforeLaunchApprovedApp = onBeforeLaunchApprovedApp,
-                    onClockIn = viewModel::clockIn,
-                    onToggleBreak = viewModel::toggleBreak,
-                    onShiftLogout = onLogoutAndUnlock,
-                    onOpenEmergencyUnlock = { showEmergencyUnlockDialog = true },
-                    onAppLaunched = viewModel::logLauncherAppOpened,
-                    onSupervisorCalled = viewModel::logSupervisorCall,
-                    onShowMessage = viewModel::showStatus
-                )
+                LauncherDockTab.HOME_APPS -> {
+                    val assignedSupervisor = remember(
+                        uiState.currentUser,
+                        uiState.allEmployees,
+                        uiState.supervisors,
+                        masterState.dailyShiftRosters
+                    ) {
+                        uiState.currentUser?.let { staff ->
+                            masterOpsViewModel.repository.portalManager.resolveAssignedSupervisor(
+                                staff = staff,
+                                allEmployees = uiState.allEmployees,
+                                supervisorDeployments = uiState.supervisors,
+                                dailyRosters = masterState.dailyShiftRosters
+                            )
+                        }
+                    }
+                    WorkLauncherScreen(
+                        uiState = uiState,
+                        masterState = masterState,
+                        modeConfig = modeState.modeConfig,
+                        dpcState = dpcState,
+                        activeFloorScan = activeFloorScan,
+                        assignedSupervisor = assignedSupervisor,
+                        callingPriorityPlan = callingPriorityPlan,
+                        onOpenFloorQrScanner = { scanType ->
+                            quickScanType = scanType
+                            showQuickQrScanner = true
+                        },
+                        onOpenFloorsTab = { activeTab = LauncherDockTab.FLOORS },
+                        onSubmitDutyPhoto = { uri, siteName, building, floorName, workArea, category, notes ->
+                            uiState.currentUser?.let { staff ->
+                                workplaceModeViewModel.captureOfficialDutyPhoto(
+                                    employee = staff,
+                                    sourceUri = uri,
+                                    siteName = siteName,
+                                    building = building,
+                                    floorName = floorName,
+                                    workArea = workArea,
+                                    activityCategory = category,
+                                    notes = notes
+                                )
+                            }
+                        },
+                        onRequestDefaultHome = {
+                            val intent = KioskLauncherController.createRequestDefaultHomeIntent(context)
+                            runCatching { homeRoleLauncher.launch(intent) }
+                                .onFailure { viewModel.showStatus("Open Android Settings -> Default Apps -> Home App -> KV Workplace.") }
+                        },
+                        onRequestPinScreen = onRequestLockTask,
+                        onRequestDeviceAdmin = {
+                            val intent = KvDevicePolicyController.createActivateDeviceAdminIntent(context)
+                            runCatching { deviceAdminLauncher.launch(intent) }
+                                .onFailure { viewModel.showStatus("Unable to open Device Admin enrollment.") }
+                        },
+                        onBeforeLaunchApprovedApp = onBeforeLaunchApprovedApp,
+                        onClockIn = {
+                            val u = uiState.currentUser
+                            if (u != null) masterOpsViewModel.startFloorShift(u) else viewModel.clockIn()
+                        },
+                        onToggleBreak = viewModel::toggleBreak,
+                        onShiftLogout = onLogoutAndUnlock,
+                        onOpenAppLogoutOtp = { showAppLogoutOtpDialog = true },
+                        onOpenEmergencyUnlock = { showEmergencyUnlockDialog = true },
+                        onOpenEssentialControls = { showEssentialControlsDialog = true },
+                        dutyPolicy = modeState.dutyPolicy,
+                        onOpenFeedbackDialog = { showStaffFeedbackDialog = true },
+                        onDismissOptionalUpdate = masterOpsViewModel::dismissOptionalUpdate,
+                        onAppLaunched = viewModel::logLauncherAppOpened,
+                        onSupervisorCalled = viewModel::logSupervisorCall,
+                        onShowMessage = viewModel::showStatus
+                    )
+                }
 
                 LauncherDockTab.FLOORS -> {
                     uiState.currentUser?.let { staff ->
+                        val authorizedComplaints = remember(hkState.complaints, staff.id, uiState.activeSession) {
+                            masterOpsViewModel.repository.getAuthorizedComplaints(
+                                user = staff,
+                                allComplaints = hkState.complaints,
+                                activeShift = uiState.activeSession
+                            )
+                        }
                         EmployeeHousekeepingTab(
                             employee = staff,
+                            activeShift = uiState.activeSession,
                             hkState = hkState,
+                            authorizedComplaints = authorizedComplaints,
+                            complaintHistory = masterState.complaintHistory,
+                            highlightedComplaintId = masterState.deepLinkComplaintId,
                             nowMillis = uiState.nowMillis,
-                            onScanQr = { payload, scanType ->
-                                housekeepingViewModel.scanLocationQr(staff, payload, scanType)
+                            onScanQr = { rawPayload, scanType ->
+                                housekeepingViewModel.scanLocationQr(
+                                    employee = staff,
+                                    rawPayload = rawPayload,
+                                    scanType = scanType
+                                )
                             },
-                            onUpdateComplaintStatus = { complaintId, nextStatus, afterPhoto ->
-                                housekeepingViewModel.updateComplaintProgress(staff, complaintId, nextStatus, afterPhoto)
+                            onClaimWorkInProgress = { cId ->
+                                masterOpsViewModel.claimComplaintAtomically(staff, cId)
+                            },
+                            onCompleteWithPhoto = { cId, photoPath, remarks ->
+                                masterOpsViewModel.completeComplaintWithMandatoryPhoto(staff, cId, photoPath, remarks)
                             },
                             onDismissWarning = housekeepingViewModel::clearWarning,
-                            onShowMessage = housekeepingViewModel::showMessage
+                            onShowMessage = viewModel::showStatus
                         )
                     }
                 }
@@ -362,9 +516,11 @@ fun LockedWorkLauncherHost(
 
                 LauncherDockTab.SUPERVISORS -> PostLoginSupervisorsPage(
                     uiState = uiState,
+                    callingPriorityPlan = callingPriorityPlan,
                     onBeforeLaunchApprovedApp = onBeforeLaunchApprovedApp,
                     onSupervisorCalled = viewModel::logSupervisorCall,
                     onShowMessage = viewModel::showStatus,
+                    onOpenFeedbackDialog = { showStaffFeedbackDialog = true },
                     onToggleTelephonyMonitor = viewModel::toggleNativeTelephonyMonitor,
                     onPermissionResult = viewModel::refreshPhoneStatePermission,
                     onUpdateDialerMeta = viewModel::updateDialerMeta,
@@ -372,13 +528,87 @@ fun LockedWorkLauncherHost(
                     onFinishWorkCallTimer = viewModel::finishWorkCallSessionTimer
                 )
 
-                LauncherDockTab.SHIFT_LOG -> EmployeeShiftScreen(
-                    uiState = uiState,
-                    onClockIn = viewModel::clockIn,
-                    onToggleBreak = viewModel::toggleBreak,
-                    onClockOut = onLogoutAndUnlock,
-                    onSyncNow = viewModel::syncNow
-                )
+                LauncherDockTab.SHIFT_LOG -> Column(modifier = Modifier.fillMaxSize()) {
+                    val staff = uiState.currentUser
+                    if (staff != null) {
+                        val myWeeklyEntries = remember(enterpriseState.weeklyRosterEntries, staff.id, staff.employeeCode) {
+                            enterpriseState.weeklyRosterEntries.filter {
+                                it.employeeId == staff.id || it.employeeCode.equals(staff.employeeCode, ignoreCase = true)
+                            }
+                        }
+                        Surface(
+                            color = ObsidianSurface,
+                            border = BorderStroke(1.dp, ObsidianBorder),
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 8.dp)
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text("My Weekly Office Duty Roster", style = MaterialTheme.typography.titleSmall, color = IceText, fontWeight = FontWeight.Bold)
+                                    TextButton(
+                                        onClick = { showStaffChangePasswordDialog = true },
+                                        modifier = Modifier.testTag("staff_change_password_btn")
+                                    ) {
+                                        Text("Change Password", color = CobaltBright)
+                                    }
+                                }
+                                val latest = myWeeklyEntries.firstOrNull()
+                                if (latest == null) {
+                                    Text("No weekly office shift roster published for you yet.", style = MaterialTheme.typography.bodySmall, color = IceMuted)
+                                } else {
+                                    Text(
+                                        text = "Week ${latest.weekStartDate}: Mon ${latest.monShift.ifBlank { "-" }} • Tue ${latest.tueShift.ifBlank { "-" }} • Wed ${latest.wedShift.ifBlank { "-" }} • Thu ${latest.thuShift.ifBlank { "-" }} • Fri ${latest.friShift.ifBlank { "-" }} • Sat ${latest.satShift.ifBlank { "-" }} • Sun ${latest.sunShift.ifBlank { "-" }}",
+                                        style = MaterialTheme.typography.labelMedium.copy(fontFamily = JetBrainsMonoFontFamily),
+                                        color = CobaltBright
+                                    )
+                                    OutlinedButton(
+                                        onClick = {
+                                            enterpriseViewModel.exportWeeklyRosterXlsx(
+                                                weekStartIso = latest.weekStartDate,
+                                                scopeTitle = "${staff.employeeCode} ${staff.fullName} Personal Roster",
+                                                entries = listOf(latest),
+                                                filePrefix = "My_Weekly_Roster_${staff.employeeCode}"
+                                            )
+                                        },
+                                        modifier = Modifier.testTag("staff_export_own_roster_btn")
+                                    ) {
+                                        Text("Export My Weekly Roster (.xlsx)", color = IceText)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    EmployeeShiftScreen(
+                        uiState = uiState,
+                        onClockIn = viewModel::clockIn,
+                        onToggleBreak = viewModel::toggleBreak,
+                        onClockOut = onLogoutAndUnlock,
+                        onSyncNow = viewModel::syncNow,
+                        modifier = Modifier.weight(1f)
+                    )
+                    if (showStaffChangePasswordDialog && staff != null) {
+                        ChangePasswordDialog(
+                            employee = staff,
+                            isBusy = enterpriseState.isBusy,
+                            errorMessage = enterpriseState.errorMessage,
+                            onConfirm = { curr, newP, confP ->
+                                enterpriseViewModel.changeOwnPassword(staff, curr, newP, confP) {
+                                    showStaffChangePasswordDialog = false
+                                }
+                            },
+                            onDismiss = { showStaffChangePasswordDialog = false }
+                        )
+                    }
+                }
             }
         }
     }
@@ -391,6 +621,86 @@ fun LockedWorkLauncherHost(
                     onError(err)
                 }
             }
+        )
+    }
+
+    if (showAppLogoutOtpDialog) {
+        uiState.currentUser?.let { currentStaff ->
+            TwoStepAppLogoutDialog(
+                user = currentStaff,
+                otpStatusMessage = masterState.otpStatusMessage,
+                isBusy = masterState.isBusy,
+                onRequestOtp = { phone -> masterOpsViewModel.requestAppLogoutOtp(currentStaff, phone) },
+                onVerifyAndLogout = { phone, otp ->
+                    masterOpsViewModel.verifyAppLogoutOtp(currentStaff, phone, otp) {
+                        showAppLogoutOtpDialog = false
+                        onAppLogoutPreservingShift()
+                    }
+                },
+                onDismiss = {
+                    showAppLogoutOtpDialog = false
+                    masterOpsViewModel.clearOtpPreview()
+                }
+            )
+        }
+    }
+
+    if (showStaffFeedbackDialog) {
+        uiState.currentUser?.let { currentStaff ->
+            SubmitFeedbackDialog(
+                isBusy = masterState.isBusy,
+                onDismiss = { showStaffFeedbackDialog = false },
+                onSubmit = { category, priority, title, description ->
+                    masterOpsViewModel.submitFeedbackRequest(
+                        actor = currentStaff,
+                        category = category,
+                        priority = priority,
+                        title = title,
+                        description = description,
+                        onSubmitted = { showStaffFeedbackDialog = false }
+                    )
+                }
+            )
+        }
+    }
+
+    if (showQuickQrScanner) {
+        uiState.currentUser?.let { currentStaff ->
+            QrScannerDialog(
+                initialScanType = quickScanType,
+                onDismiss = { showQuickQrScanner = false },
+                onQrScanned = { rawPayload, scanType ->
+                    showQuickQrScanner = false
+                    housekeepingViewModel.scanLocationQr(
+                        employee = currentStaff,
+                        rawPayload = rawPayload,
+                        scanType = scanType
+                    )
+                }
+            )
+        }
+    }
+
+    if (activeTab != LauncherDockTab.FLOORS && !hkState.warningDialogMessage.isNullOrBlank()) {
+        AlertDialog(
+            onDismissRequest = housekeepingViewModel::clearWarning,
+            icon = { Icon(Icons.Outlined.WarningAmber, contentDescription = null, tint = CrimsonAlert) },
+            title = { Text("Unassigned Floor QR Warning") },
+            text = { Text(hkState.warningDialogMessage ?: "") },
+            confirmButton = {
+                TextButton(onClick = housekeepingViewModel::clearWarning) {
+                    Text("Understood")
+                }
+            }
+        )
+    }
+
+    if (showEssentialControlsDialog) {
+        EssentialControlsDialog(
+            policy = modeState.dutyPolicy,
+            dpcState = dpcState,
+            onFeedback = viewModel::showStatus,
+            onDismiss = { showEssentialControlsDialog = false }
         )
     }
 }
@@ -508,7 +818,23 @@ private fun LiveClockAndShiftHeader(
 @Composable
 fun WorkLauncherScreen(
     uiState: OfficeOsUiState,
+    masterState: MasterOpsUiState = MasterOpsUiState(),
+    modeConfig: WorkplaceModeConfigEntity = WorkplaceModeConfigEntity(),
     dpcState: DpcPolicyState,
+    activeFloorScan: QrScanLogEntity? = null,
+    assignedSupervisor: AssignedSupervisorContact? = null,
+    callingPriorityPlan: ShiftCallingPriorityPlan? = null,
+    onOpenFloorQrScanner: (scanType: String) -> Unit = {},
+    onOpenFloorsTab: () -> Unit = {},
+    onSubmitDutyPhoto: (
+        sourceUri: Uri,
+        siteName: String,
+        building: String,
+        floorName: String,
+        workArea: String,
+        category: String,
+        notes: String
+    ) -> Unit = { _, _, _, _, _, _, _ -> },
     onRequestDefaultHome: () -> Unit,
     onRequestPinScreen: () -> Unit,
     onRequestDeviceAdmin: () -> Unit,
@@ -516,7 +842,12 @@ fun WorkLauncherScreen(
     onClockIn: () -> Unit,
     onToggleBreak: () -> Unit,
     onShiftLogout: () -> Unit,
+    onOpenAppLogoutOtp: () -> Unit = {},
     onOpenEmergencyUnlock: () -> Unit,
+    onOpenEssentialControls: () -> Unit = {},
+    dutyPolicy: com.example.data.local.DutyRestrictionPolicyEntity = com.example.data.local.DutyRestrictionPolicyEntity(),
+    onOpenFeedbackDialog: () -> Unit = {},
+    onDismissOptionalUpdate: (String) -> Unit = {},
     onAppLaunched: (AllowedAppEntity) -> Unit,
     onSupervisorCalled: (SupervisorDeploymentEntity) -> Unit,
     onShowMessage: (String) -> Unit,
@@ -525,6 +856,7 @@ fun WorkLauncherScreen(
     val context = LocalContext.current
     val user = uiState.currentUser ?: return
     val active = uiState.activeSession
+    var openCameraTrigger by remember { mutableStateOf(0) }
 
     val enabledApps = remember(uiState.allowedApps) {
         uiState.allowedApps.filter { it.isEnabled }
@@ -641,6 +973,19 @@ fun WorkLauncherScreen(
             }
         }
 
+        // Dynamic In-App Update Notification (renders NOTHING when no newer update is published)
+        if (masterState.appUpdateEvaluation.shouldShowBanner(masterState.dismissedOptionalVersion)) {
+            item(key = "app_update_banner") {
+                AppUpdateNotificationHost(
+                    evaluation = masterState.appUpdateEvaluation,
+                    dismissedOptionalVersion = masterState.dismissedOptionalVersion,
+                    darkLauncherStyle = true,
+                    onDismissOptionalVersion = onDismissOptionalUpdate,
+                    onShowMessage = onShowMessage
+                )
+            }
+        }
+
         // Big Tabular Clock (isolated leaf ticker) + Active Shift Control Strip
         item(key = "clock_shift_card") {
             Surface(
@@ -696,11 +1041,28 @@ fun WorkLauncherScreen(
                                 Text("Shift Login Active")
                             }
                         }
+                        val nowElapsed = android.os.SystemClock.elapsedRealtime()
+                        val restrictionsActive = dutyPolicy.shouldEnforceRestrictions(
+                            activeWorkplaceMode = modeConfig.activeMode,
+                            emergencyUnlocked = active?.emergencyUnlocked == true
+                        )
+                        val lockRemainingMs = active?.remainingShiftLockMillis(
+                            serverNowMillis = uiState.nowMillis,
+                            currentElapsedRealtimeMs = nowElapsed,
+                            blockClockTampering = dutyPolicy.blockClockTampering
+                        ) ?: 0L
+                        val canShiftOut = active?.canNormalShiftLogout(
+                            serverNowMillis = uiState.nowMillis,
+                            currentElapsedRealtimeMs = nowElapsed,
+                            blockClockTampering = dutyPolicy.blockClockTampering
+                        ) ?: true
                         Button(
                             onClick = onShiftLogout,
                             enabled = !uiState.isBusy,
                             shape = RoundedCornerShape(12.dp),
-                            colors = ButtonDefaults.buttonColors(containerColor = CrimsonAlert),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = if (canShiftOut) CrimsonAlert else ObsidianElevated
+                            ),
                             modifier = Modifier
                                 .weight(1f)
                                 .height(48.dp)
@@ -708,7 +1070,426 @@ fun WorkLauncherScreen(
                         ) {
                             Icon(Icons.Outlined.Stop, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(modifier = Modifier.width(6.dp))
-                            Text("Shift Logout")
+                            Text(
+                                text = if (canShiftOut) {
+                                    "Shift Logout"
+                                } else {
+                                    "Locked ${lockRemainingMs / 3_600_000L}h ${(lockRemainingMs % 3_600_000L) / 60_000L}m"
+                                },
+                                maxLines = 1
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        OutlinedButton(
+                            onClick = onOpenEssentialControls,
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, CobaltBright.copy(alpha = 0.55f)),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(42.dp)
+                                .testTag("launcher_essential_controls_button")
+                        ) {
+                            Text("Essential Controls", color = CobaltBright, style = MaterialTheme.typography.labelMedium, maxLines = 1)
+                        }
+                        if (active != null) {
+                            val otpBlockedByDutyLock = dutyPolicy.shouldEnforceRestrictions(
+                                activeWorkplaceMode = modeConfig.activeMode,
+                                emergencyUnlocked = active.emergencyUnlocked
+                            ) && !active.canNormalShiftLogout(
+                                serverNowMillis = uiState.nowMillis,
+                                currentElapsedRealtimeMs = android.os.SystemClock.elapsedRealtime(),
+                                blockClockTampering = dutyPolicy.blockClockTampering
+                            )
+                            TextButton(
+                                onClick = {
+                                    if (otpBlockedByDutyLock) {
+                                        onShowMessage("Duty Mode lock active. Use Admin Emergency Unlock before shift end.")
+                                    } else {
+                                        onOpenAppLogoutOtp()
+                                    }
+                                },
+                                modifier = Modifier.testTag("launcher_app_logout_otp_button")
+                            ) {
+                                Text(
+                                    text = if (otpBlockedByDutyLock) "OTP Locked" else "App Logout (OTP)",
+                                    color = if (otpBlockedByDutyLock) IceMuted else CobaltBright,
+                                    style = MaterialTheme.typography.labelSmall
+                                )
+                            }
+                        }
+                    }
+
+                    if (active != null) {
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            text = "Floor: ${active.assignedFloorName} • Duty-Hours Battery & Motion Monitoring Active",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = IceMuted,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+        }
+
+        // Quick Floor Deployment QR Check-In / Check-Out Card directly on Staff Home
+        item(key = "home_floor_qr_card") {
+            Surface(
+                shape = RoundedCornerShape(18.dp),
+                color = ObsidianSurface,
+                border = BorderStroke(
+                    width = 1.dp,
+                    color = if (activeFloorScan != null) EmeraldLive.copy(alpha = 0.6f) else CobaltBright.copy(alpha = 0.45f)
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("home_floor_qr_card")
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "FLOOR DEPLOYMENT QR",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (activeFloorScan != null) Color(0xFF34D399) else CobaltBright
+                            )
+                            Text(
+                                text = if (activeFloorScan != null) {
+                                    "${activeFloorScan.floorName} • ${activeFloorScan.areaName}"
+                                } else {
+                                    "Scan Floor Deployment QR"
+                                },
+                                style = MaterialTheme.typography.titleMedium,
+                                color = IceText,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = if (activeFloorScan != null) {
+                                    "${activeFloorScan.qrCode} • Checked in at ${TelemetryFormatters.formatShortTime(activeFloorScan.scannedAt)}"
+                                } else {
+                                    "Scan the wall-mounted QR code placed on your assigned floor"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (activeFloorScan != null) Color(0xFF34D399) else IceMuted
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        StatusPill(
+                            label = if (activeFloorScan != null) "ON FLOOR" else "SCAN QR",
+                            containerColor = if (activeFloorScan != null) Color(0xFF064E3B) else ObsidianElevated,
+                            contentColor = if (activeFloorScan != null) Color(0xFF34D399) else CobaltBright,
+                            leadingDot = activeFloorScan != null
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Button(
+                            onClick = { onOpenFloorQrScanner(QrScanType.CHECK_IN) },
+                            shape = RoundedCornerShape(12.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = EmeraldLive),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("home_scan_floor_qr_button")
+                        ) {
+                            Icon(Icons.Outlined.QrCodeScanner, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Scan Floor QR")
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                if (activeFloorScan != null) {
+                                    onOpenFloorQrScanner(QrScanType.CHECK_OUT)
+                                } else {
+                                    onOpenFloorsTab()
+                                }
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = IceText),
+                            modifier = Modifier
+                                .height(48.dp)
+                                .testTag("home_floor_qr_secondary_button")
+                        ) {
+                            Text(if (activeFloorScan != null) "Check-Out" else "My Floors")
+                        }
+                    }
+                }
+            }
+        }
+
+        // Privacy-Preserving Shift Movement Monitoring Transparency & Limitation Card
+        item(key = "staff_movement_monitoring_card") {
+            val settings = masterState.movementSettings
+            val sensor = masterState.movementSensor
+            val isOnActiveShift = active != null && active.status == ShiftStatus.ACTIVE
+            val isExcludedByPolicy = !settings.isEnabled ||
+                (active != null && settings.isFloorDisabled(active.assignedFloorName)) ||
+                settings.isStaffDisabled(user.employeeCode)
+
+            val statusLabel: String
+            val badgeBg: Color
+            val badgeFg: Color
+            val statusSummary: String
+            when {
+                !isOnActiveShift -> {
+                    statusLabel = "PAUSED"
+                    badgeBg = ObsidianElevated
+                    badgeFg = IceMuted
+                    statusSummary = "Off shift — monitoring activates only during your active shift."
+                }
+                isExcludedByPolicy -> {
+                    statusLabel = "PAUSED"
+                    badgeBg = ObsidianElevated
+                    badgeFg = IceMuted
+                    statusSummary = "Monitoring is currently paused by Admin policy for your floor or profile."
+                }
+                sensor.dataAvailability == MovementDataAvailability.BATTERY_RESTRICTED -> {
+                    statusLabel = "BATTERY RESTRICTED"
+                    badgeBg = Color(0xFF451A03)
+                    badgeFg = AmberShift
+                    statusSummary = "Battery Saver or background optimization is restricting motion sensing. No false inactivity alert will be sent."
+                }
+                sensor.dataAvailability == MovementDataAvailability.UNAVAILABLE -> {
+                    statusLabel = "UNKNOWN"
+                    badgeBg = Color(0xFF451A03)
+                    badgeFg = AmberShift
+                    statusSummary = "Reliable motion data is unavailable on this device. Status is marked UNKNOWN and no false alert will be generated."
+                }
+                else -> {
+                    statusLabel = "MONITORING"
+                    badgeBg = Color(0xFF064E3B)
+                    badgeFg = Color(0xFF34D399)
+                    statusSummary = "Last movement: ${TelemetryFormatters.formatShortTime(sensor.lastMovementAt)} • ${settings.inactivityThresholdMinutes}-min inactivity alert (${settings.monitoringStartHour}:00–${settings.monitoringEndHour}:00)"
+                }
+            }
+
+            Surface(
+                shape = RoundedCornerShape(18.dp),
+                color = ObsidianSurface,
+                border = BorderStroke(
+                    width = 1.dp,
+                    color = when (statusLabel) {
+                        "MONITORING" -> EmeraldLive.copy(alpha = 0.45f)
+                        "BATTERY RESTRICTED", "UNKNOWN" -> AmberShift.copy(alpha = 0.6f)
+                        else -> ObsidianBorder
+                    }
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("staff_movement_monitoring_card")
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.DirectionsWalk,
+                                contentDescription = "Movement Monitoring",
+                                tint = badgeFg,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Text(
+                                text = "STAFF MOVEMENT MONITORING",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = badgeFg
+                            )
+                        }
+                        StatusPill(
+                            label = statusLabel,
+                            containerColor = badgeBg,
+                            contentColor = badgeFg,
+                            leadingDot = statusLabel == "MONITORING"
+                        )
+                    }
+
+                    Text(
+                        text = statusSummary,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = IceText
+                    )
+
+                    Text(
+                        text = "Privacy Notice: Active only during your shift and working hours using privacy-preserving device motion (no continuous GPS history). Alerts notify your supervisor to check in and never automatically end your shift.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = IceMuted
+                    )
+
+                    val settingsBlockedByDutyLock = dutyPolicy.blockSettingsApp &&
+                        dutyPolicy.shouldEnforceRestrictions(
+                            activeWorkplaceMode = modeConfig.activeMode,
+                            emergencyUnlocked = active?.emergencyUnlocked == true
+                        )
+                    if (isOnActiveShift && !isExcludedByPolicy &&
+                        sensor.dataAvailability == MovementDataAvailability.BATTERY_RESTRICTED
+                    ) {
+                        if (settingsBlockedByDutyLock) {
+                            Text(
+                                text = "Android Settings access is restricted during Duty Mode. Contact your Admin if Battery Saver must be adjusted.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = AmberShift
+                            )
+                        } else {
+                            OutlinedButton(
+                                onClick = {
+                                    onBeforeLaunchApprovedApp()
+                                    val opened = runCatching {
+                                        context.startActivity(
+                                            Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+                                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                        )
+                                    }.isSuccess
+                                    if (!opened) {
+                                        onShowMessage("Battery optimization settings unavailable on this device.")
+                                    }
+                                },
+                                shape = RoundedCornerShape(10.dp),
+                                colors = ButtonDefaults.outlinedButtonColors(contentColor = AmberShift),
+                                border = BorderStroke(1.dp, AmberShift.copy(alpha = 0.6f)),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(48.dp)
+                                    .testTag("open_battery_settings_button")
+                            ) {
+                                Text("Review Android Battery Optimization Settings")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Admin-Locked Duty Mode vs Festival Mode Camera Control Card
+        item(key = "staff_mode_control_card") {
+            StaffModeControlCard(
+                employee = user,
+                modeConfig = modeConfig,
+                onSubmitDutyPhoto = onSubmitDutyPhoto,
+                onMessage = onShowMessage,
+                openCameraTrigger = openCameraTrigger
+            )
+        }
+
+        // Staff App — Shift-Wise Calling Priority Card
+        // 1st Preference: Current Shift Mobile -> 2nd Preference: On-Duty Ladies/Gents Supervisor (gender & shift matched)
+        if (callingPriorityPlan != null && callingPriorityPlan.contacts.isNotEmpty()) {
+            item(key = "shift_wise_calling_priority_card") {
+                ShiftWiseCallingPriorityCard(
+                    plan = callingPriorityPlan,
+                    onCallContact = { item ->
+                        onBeforeLaunchApprovedApp()
+                        val res = WorkAppLauncher.openPhoneDialer(
+                            context = context,
+                            phoneNumber = item.phoneNumber,
+                            contactLabel = item.fullName
+                        )
+                        onShowMessage(
+                            res.fold(
+                                onSuccess = { "Opening dialer for ${item.fullName} (${item.phoneNumber})..." },
+                                onFailure = { it.message ?: "Unable to open phone dialer." }
+                            )
+                        )
+                    },
+                    onOpenFeedbackDialog = onOpenFeedbackDialog
+                )
+            }
+        } else if (assignedSupervisor != null) {
+            item(key = "contact_assigned_supervisor_card") {
+                Surface(
+                    shape = RoundedCornerShape(18.dp),
+                    color = ObsidianSurface,
+                    border = BorderStroke(1.dp, EmeraldLive.copy(alpha = 0.45f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Text(
+                            text = "ON-DUTY SUPERVISOR",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Color(0xFF34D399)
+                        )
+                        Text(
+                            text = "${assignedSupervisor.fullName} (${assignedSupervisor.code})",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = IceText
+                        )
+                        Text(
+                            text = "${assignedSupervisor.roleTitle} • ${assignedSupervisor.phoneNumber}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = IceMuted
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Button(
+                                onClick = {
+                                    onBeforeLaunchApprovedApp()
+                                    val res = WorkAppLauncher.openPhoneDialer(
+                                        context = context,
+                                        phoneNumber = assignedSupervisor.phoneNumber,
+                                        contactLabel = assignedSupervisor.fullName
+                                    )
+                                    onShowMessage(
+                                        res.fold(
+                                            onSuccess = { "Opening dialer for ${assignedSupervisor.fullName}..." },
+                                            onFailure = { it.message ?: "Unable to open phone dialer." }
+                                        )
+                                    )
+                                },
+                                shape = RoundedCornerShape(12.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = EmeraldLive),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(48.dp)
+                                    .testTag("staff_call_supervisor_button")
+                            ) {
+                                Icon(Icons.Outlined.Call, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Call Supervisor")
+                            }
+                            OutlinedButton(
+                                onClick = onOpenFeedbackDialog,
+                                shape = RoundedCornerShape(12.dp),
+                                colors = ButtonDefaults.outlinedButtonColors(contentColor = IceText),
+                                modifier = Modifier
+                                    .height(48.dp)
+                                    .testTag("staff_send_feedback_button")
+                            ) {
+                                Icon(Icons.Outlined.Feedback, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("Feedback")
+                            }
                         }
                     }
                 }
@@ -847,12 +1628,17 @@ fun WorkLauncherScreen(
                             app = app,
                             modifier = Modifier.weight(1f),
                             onClick = {
-                                onBeforeLaunchApprovedApp()
-                                val res = WorkAppLauncher.launchApprovedApp(context, app)
-                                if (res.isSuccess) {
+                                if (app.appKey == WorkAppKey.CAMERA) {
+                                    openCameraTrigger += 1
                                     onAppLaunched(app)
                                 } else {
-                                    onShowMessage(res.exceptionOrNull()?.message ?: "Unable to open ${app.displayName}.")
+                                    onBeforeLaunchApprovedApp()
+                                    val res = WorkAppLauncher.launchApprovedApp(context, app)
+                                    if (res.isSuccess) {
+                                        onAppLaunched(app)
+                                    } else {
+                                        onShowMessage(res.exceptionOrNull()?.message ?: "Unable to open ${app.displayName}.")
+                                    }
                                 }
                             }
                         )
@@ -926,15 +1712,165 @@ fun WorkLauncherScreen(
             }
         }
 
-        // Direct-Call Supervisor Deployment Roster inside the Launcher (same layout as Page 1!)
-        item(key = "supervisors_roster") {
-            SupervisorShiftDeploymentCard(
-                supervisors = activeSupervisors,
-                onCallClick = { sup -> callSupervisor(sup) }
-            )
-        }
-
         item(key = "bottom_spacer") { Spacer(modifier = Modifier.height(16.dp)) }
+    }
+}
+
+/**
+ * Shift-Wise Calling Priority Card for Staff:
+ * 1. Current Shift Mobile (1st Preference)
+ * 2. On-Duty Ladies Supervisor (Ladies Staff) OR On-Duty Gents Supervisor ONLY (Gents Staff)
+ */
+@Composable
+fun ShiftWiseCallingPriorityCard(
+    plan: ShiftCallingPriorityPlan,
+    onCallContact: (PriorityContactItem) -> Unit,
+    onOpenFeedbackDialog: (() -> Unit)? = null
+) {
+    Surface(
+        shape = RoundedCornerShape(18.dp),
+        color = ObsidianSurface,
+        border = BorderStroke(1.dp, CobaltBright.copy(alpha = 0.45f)),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("shift_wise_calling_priority_card")
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "CALLING PRIORITY • ${plan.currentShiftBucket.uppercase()}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = CobaltBright
+                    )
+                    Text(
+                        text = "Shift-Wise Contacts",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = IceText
+                    )
+                    Text(
+                        text = if (plan.staffGender == StaffGender.FEMALE) {
+                            "1. Shift Mobile  →  2. On-Duty Ladies Supervisor"
+                        } else {
+                            "1. Shift Mobile  →  2. On-Duty Gents Supervisor"
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = IceMuted
+                    )
+                }
+                StatusPill(
+                    label = plan.staffGroupLabel.uppercase(),
+                    containerColor = ObsidianElevated,
+                    contentColor = if (plan.staffGender == StaffGender.FEMALE) Color(0xFFF472B6) else Color(0xFF34D399)
+                )
+            }
+
+            plan.contacts.forEach { contact ->
+                val isFirst = contact.priorityOrder == 1
+                val accent = if (isFirst) CobaltBright else EmeraldLive
+                val badgeBg = if (isFirst) Color(0xFF172554) else Color(0xFF064E3B)
+                val badgeFg = if (isFirst) Color(0xFF93C5FD) else Color(0xFF34D399)
+
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = ObsidianElevated,
+                    border = BorderStroke(1.dp, accent.copy(alpha = 0.4f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("priority_contact_card_${contact.priorityOrder}")
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            StatusPill(
+                                label = contact.preferenceLabel.uppercase(),
+                                containerColor = badgeBg,
+                                contentColor = badgeFg
+                            )
+                            Text(
+                                text = contact.shiftName,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = IceMuted
+                            )
+                        }
+
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = contact.fullName,
+                                style = MaterialTheme.typography.titleSmall,
+                                color = IceText
+                            )
+                            Text(
+                                text = "${contact.roleTitle} • ${contact.shiftWindow}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = IceMuted
+                            )
+                            Text(
+                                text = contact.phoneNumber,
+                                style = MaterialTheme.typography.labelMedium.copy(
+                                    fontFamily = JetBrainsMonoFontFamily,
+                                    fontWeight = FontWeight.SemiBold
+                                ),
+                                color = badgeFg
+                            )
+                        }
+
+                        Button(
+                            onClick = { onCallContact(contact) },
+                            shape = RoundedCornerShape(12.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = accent),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                                .testTag(
+                                    if (isFirst) "call_priority_1_shift_mobile" else "staff_call_supervisor_button"
+                                )
+                        ) {
+                            Icon(Icons.Outlined.Call, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = if (isFirst) {
+                                    "Call Shift Mobile (1st Preference)"
+                                } else if (plan.staffGender == StaffGender.FEMALE) {
+                                    "Call Ladies Supervisor (2nd Preference)"
+                                } else {
+                                    "Call Gents Supervisor (2nd Preference)"
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (onOpenFeedbackDialog != null) {
+                OutlinedButton(
+                    onClick = onOpenFeedbackDialog,
+                    shape = RoundedCornerShape(12.dp),
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = IceText),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("staff_send_feedback_button")
+                ) {
+                    Icon(Icons.Outlined.Feedback, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Send Feedback / Change Request")
+                }
+            }
+        }
     }
 }
 
@@ -1013,15 +1949,18 @@ private fun EmergencyAdminUnlockDialog(
 }
 
 /**
- * Dedicated post-login Supervisors page mirroring the 1st page's Supervisor Shift Deployment
- * direct-calling roster, plus optional work call-duration telemetry below.
+ * Dedicated post-login Calls & Shift Contacts page enforcing strict Shift-Wise Calling Priority
+ * (1st: Current Shift Mobile, 2nd: On-Duty Ladies/Gents Supervisor matched to staff gender & shift),
+ * plus optional work call-duration telemetry.
  */
 @Composable
 private fun PostLoginSupervisorsPage(
     uiState: OfficeOsUiState,
+    callingPriorityPlan: ShiftCallingPriorityPlan?,
     onBeforeLaunchApprovedApp: () -> Unit,
     onSupervisorCalled: (SupervisorDeploymentEntity) -> Unit,
     onShowMessage: (String) -> Unit,
+    onOpenFeedbackDialog: () -> Unit,
     onToggleTelephonyMonitor: (Boolean) -> Unit,
     onPermissionResult: () -> Unit,
     onUpdateDialerMeta: (category: String, direction: String) -> Unit,
@@ -1029,46 +1968,6 @@ private fun PostLoginSupervisorsPage(
     onFinishWorkCallTimer: () -> Unit
 ) {
     val context = LocalContext.current
-    val activeSupervisors = remember(uiState.supervisors) {
-        uiState.supervisors.filter { it.isActive }
-    }
-    var pendingSupervisor by remember { mutableStateOf<SupervisorDeploymentEntity?>(null) }
-
-    val callPermissionLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestPermission()
-    ) {
-        val target = pendingSupervisor
-        pendingSupervisor = null
-        if (target != null) {
-            onBeforeLaunchApprovedApp()
-            val res = WorkAppLauncher.callSupervisorDirectly(context, target.phoneNumber)
-            onSupervisorCalled(target)
-            onShowMessage(
-                res.fold(
-                    onSuccess = { "Connecting to ${target.fullName}..." },
-                    onFailure = { it.message ?: "Call failed." }
-                )
-            )
-        }
-    }
-
-    fun triggerCall(supervisor: SupervisorDeploymentEntity) {
-        if (WorkAppLauncher.hasDirectCallPermission(context)) {
-            onBeforeLaunchApprovedApp()
-            val res = WorkAppLauncher.callSupervisorDirectly(context, supervisor.phoneNumber)
-            onSupervisorCalled(supervisor)
-            onShowMessage(
-                res.fold(
-                    onSuccess = { "Calling ${supervisor.fullName} directly..." },
-                    onFailure = { it.message ?: "Call failed." }
-                )
-            )
-        } else {
-            pendingSupervisor = supervisor
-            callPermissionLauncher.launch(Manifest.permission.CALL_PHONE)
-        }
-    }
-
     var showCallTelemetry by rememberSaveable { mutableStateOf(false) }
 
     Column(
@@ -1096,7 +1995,7 @@ private fun PostLoginSupervisorsPage(
             ) {
                 Box(contentAlignment = Alignment.Center) {
                     Text(
-                        text = "Shift Supervisors",
+                        text = "Shift Contacts",
                         style = MaterialTheme.typography.labelLarge,
                         color = IceText
                     )
@@ -1129,11 +2028,35 @@ private fun PostLoginSupervisorsPage(
                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
-                item {
-                    SupervisorShiftDeploymentCard(
-                        supervisors = activeSupervisors,
-                        onCallClick = { sup -> triggerCall(sup) }
-                    )
+                if (callingPriorityPlan != null && callingPriorityPlan.contacts.isNotEmpty()) {
+                    item {
+                        ShiftWiseCallingPriorityCard(
+                            plan = callingPriorityPlan,
+                            onCallContact = { contact ->
+                                onBeforeLaunchApprovedApp()
+                                val res = WorkAppLauncher.openPhoneDialer(
+                                    context = context,
+                                    phoneNumber = contact.phoneNumber,
+                                    contactLabel = contact.fullName
+                                )
+                                onShowMessage(
+                                    res.fold(
+                                        onSuccess = { "Opening dialer for ${contact.fullName} (${contact.phoneNumber})..." },
+                                        onFailure = { it.message ?: "Unable to open phone dialer." }
+                                    )
+                                )
+                            },
+                            onOpenFeedbackDialog = onOpenFeedbackDialog
+                        )
+                    }
+                } else {
+                    item {
+                        EmptyLedgerCard(
+                            icon = Icons.Outlined.SupportAgent,
+                            title = "No Shift Contacts Assigned",
+                            description = "Contact your administrator to configure shift mobile and supervisor contacts for your current shift."
+                        )
+                    }
                 }
                 item { Spacer(modifier = Modifier.height(16.dp)) }
             }

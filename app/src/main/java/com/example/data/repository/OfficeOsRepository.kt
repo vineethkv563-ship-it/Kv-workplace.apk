@@ -3,19 +3,24 @@ package com.example.data.repository
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.SystemClock
 import com.example.data.local.AllowedAppEntity
 import com.example.data.local.AttendanceSessionEntity
 import com.example.data.local.CallDurationEntity
+import com.example.data.local.DutyRestrictionPolicyEntity
 import com.example.data.local.EmployeeEntity
 import com.example.data.local.GeofenceSiteEntity
 import com.example.data.local.HousekeepingDao
+import com.example.data.local.WorkplaceModeDao
 import com.example.data.local.LocationPingEntity
 import com.example.data.local.ManagedDeviceEntity
 import com.example.data.local.OfficeOsDao
 import com.example.data.local.SecureVault
 import com.example.data.local.SecurityAuditEntity
 import com.example.data.local.SessionPreferences
+import com.example.data.local.ShiftContactType
 import com.example.data.local.ShiftStatus
+import com.example.data.local.StaffGender
 import com.example.data.local.SupervisorDeploymentEntity
 import com.example.data.local.SupervisorShiftSlot
 import com.example.data.local.SyncState
@@ -54,10 +59,13 @@ class OfficeOsRepository(
     private val secureVault: SecureVault,
     private val locationEngine: LocationEngine,
     private val workProfileInspector: WorkProfileInspector,
-    private val excelReportExporter: ExcelReportExporter
+    private val excelReportExporter: ExcelReportExporter,
+    private val workplaceModeDao: WorkplaceModeDao? = null,
+    private val enterpriseDao: com.example.data.local.EnterprisePortalDao? = null
 ) {
     private val dateKeyFormat = SimpleDateFormat("yyyy-MM-dd", Locale.US)
     private val bootstrapDone = AtomicBoolean(false)
+    private val authInFlight = AtomicBoolean(false)
 
     val sessionPreferencesFlow: Flow<SessionPreferences> = secureVault.preferencesFlow
     val allEmployeesFlow: Flow<List<EmployeeEntity>> = dao.observeAllEmployees()
@@ -195,35 +203,124 @@ class OfficeOsRepository(
 
         if (dao.countSupervisors() == 0) {
             val defaultSupervisors = listOf(
+                // 1st Preference: Shift-Wise Mobile Numbers
                 SupervisorDeploymentEntity(
-                    id = UUID.randomUUID().toString(),
-                    fullName = "Rajesh Verma",
-                    roleTitle = "Floor Duty Supervisor",
-                    department = "Operations Desk",
-                    phoneNumber = "+15550101001",
+                    id = "shift-mobile-morning",
+                    fullName = "Morning Shift Mobile Desk",
+                    roleTitle = "Current Shift Mobile",
+                    department = "Shift Control Desk",
+                    phoneNumber = "+91 9876500100",
                     shiftType = SupervisorShiftSlot.PRESENT_SHIFT,
-                    shiftWindow = "08:00 – 16:00 (On Duty Now)",
-                    isActive = true
+                    shiftWindow = "07:00 – 16:00 (Morning Shift)",
+                    isActive = true,
+                    contactType = ShiftContactType.SHIFT_MOBILE,
+                    supervisorGender = StaffGender.ALL,
+                    shiftName = "Morning Shift"
                 ),
                 SupervisorDeploymentEntity(
-                    id = UUID.randomUUID().toString(),
-                    fullName = "Meera Krishnan",
-                    roleTitle = "Staff Shift Coordinator",
-                    department = "Field Workforce",
-                    phoneNumber = "+15550101002",
+                    id = "shift-mobile-afternoon",
+                    fullName = "Afternoon Shift Mobile Desk",
+                    roleTitle = "Current Shift Mobile",
+                    department = "Shift Control Desk",
+                    phoneNumber = "+91 9876500200",
                     shiftType = SupervisorShiftSlot.STAFF_SHIFT,
-                    shiftWindow = "09:00 – 18:00 (Staff Shift)",
-                    isActive = true
+                    shiftWindow = "14:00 – 23:00 (Afternoon Shift)",
+                    isActive = true,
+                    contactType = ShiftContactType.SHIFT_MOBILE,
+                    supervisorGender = StaffGender.ALL,
+                    shiftName = "Afternoon Shift"
                 ),
                 SupervisorDeploymentEntity(
-                    id = UUID.randomUUID().toString(),
-                    fullName = "Arjun Dev",
-                    roleTitle = "Incoming Shift Supervisor",
-                    department = "Evening Operations",
-                    phoneNumber = "+15550101003",
+                    id = "shift-mobile-night",
+                    fullName = "Night Shift Mobile Desk",
+                    roleTitle = "Current Shift Mobile",
+                    department = "Shift Control Desk",
+                    phoneNumber = "+91 9876500300",
                     shiftType = SupervisorShiftSlot.NEXT_SHIFT,
-                    shiftWindow = "16:00 – 00:00 (Next Shift)",
-                    isActive = true
+                    shiftWindow = "22:00 – 07:00 (Night Shift)",
+                    isActive = true,
+                    contactType = ShiftContactType.SHIFT_MOBILE,
+                    supervisorGender = StaffGender.ALL,
+                    shiftName = "Night Shift"
+                ),
+                // 2nd Preference: Gender-Matched On-Duty Shift Supervisors
+                SupervisorDeploymentEntity(
+                    id = "sup-gents-morning",
+                    fullName = "Rajesh Verma (SUP-101)",
+                    roleTitle = "On-Duty Gents Supervisor",
+                    department = "Facility & Housekeeping",
+                    phoneNumber = "+91 9876540101",
+                    shiftType = SupervisorShiftSlot.PRESENT_SHIFT,
+                    shiftWindow = "07:00 – 16:00 (Morning Shift)",
+                    isActive = true,
+                    contactType = ShiftContactType.SUPERVISOR,
+                    supervisorGender = StaffGender.MALE,
+                    shiftName = "Morning Shift"
+                ),
+                SupervisorDeploymentEntity(
+                    id = "sup-ladies-morning",
+                    fullName = "Meera Krishnan (SUP-102)",
+                    roleTitle = "On-Duty Ladies Supervisor",
+                    department = "Facility & Housekeeping",
+                    phoneNumber = "+91 9876540102",
+                    shiftType = SupervisorShiftSlot.PRESENT_SHIFT,
+                    shiftWindow = "07:00 – 16:00 (Morning Shift)",
+                    isActive = true,
+                    contactType = ShiftContactType.SUPERVISOR,
+                    supervisorGender = StaffGender.FEMALE,
+                    shiftName = "Morning Shift"
+                ),
+                SupervisorDeploymentEntity(
+                    id = "sup-gents-afternoon",
+                    fullName = "Arjun Dev (SUP-103)",
+                    roleTitle = "On-Duty Gents Supervisor",
+                    department = "Evening Operations",
+                    phoneNumber = "+91 9876540103",
+                    shiftType = SupervisorShiftSlot.STAFF_SHIFT,
+                    shiftWindow = "14:00 – 23:00 (Afternoon Shift)",
+                    isActive = true,
+                    contactType = ShiftContactType.SUPERVISOR,
+                    supervisorGender = StaffGender.MALE,
+                    shiftName = "Afternoon Shift"
+                ),
+                SupervisorDeploymentEntity(
+                    id = "sup-ladies-afternoon",
+                    fullName = "Lakshmi Menon (SUP-104)",
+                    roleTitle = "On-Duty Ladies Supervisor",
+                    department = "Evening Operations",
+                    phoneNumber = "+91 9876540104",
+                    shiftType = SupervisorShiftSlot.STAFF_SHIFT,
+                    shiftWindow = "14:00 – 23:00 (Afternoon Shift)",
+                    isActive = true,
+                    contactType = ShiftContactType.SUPERVISOR,
+                    supervisorGender = StaffGender.FEMALE,
+                    shiftName = "Afternoon Shift"
+                ),
+                SupervisorDeploymentEntity(
+                    id = "sup-gents-night",
+                    fullName = "Vikram Singh (SUP-105)",
+                    roleTitle = "On-Duty Gents Supervisor",
+                    department = "Night Operations",
+                    phoneNumber = "+91 9876540105",
+                    shiftType = SupervisorShiftSlot.NEXT_SHIFT,
+                    shiftWindow = "22:00 – 07:00 (Night Shift)",
+                    isActive = true,
+                    contactType = ShiftContactType.SUPERVISOR,
+                    supervisorGender = StaffGender.MALE,
+                    shiftName = "Night Shift"
+                ),
+                SupervisorDeploymentEntity(
+                    id = "sup-ladies-night",
+                    fullName = "Shalini Rao (SUP-106)",
+                    roleTitle = "On-Duty Ladies Supervisor",
+                    department = "Night Operations",
+                    phoneNumber = "+91 9876540106",
+                    shiftType = SupervisorShiftSlot.NEXT_SHIFT,
+                    shiftWindow = "22:00 – 07:00 (Night Shift)",
+                    isActive = true,
+                    contactType = ShiftContactType.SUPERVISOR,
+                    supervisorGender = StaffGender.FEMALE,
+                    shiftName = "Night Shift"
                 )
             )
             defaultSupervisors.forEach { dao.upsertSupervisor(it) }
@@ -245,7 +342,9 @@ class OfficeOsRepository(
                 role = UserRole.ADMIN,
                 isActive = true,
                 workProfileRequired = true,
-                syncStatus = SyncState.SYNCED
+                syncStatus = SyncState.SYNCED,
+                gender = StaffGender.MALE,
+                isSuperAdmin = true
             )
             val staff1 = EmployeeEntity(
                 id = UUID.randomUUID().toString(),
@@ -262,7 +361,8 @@ class OfficeOsRepository(
                 role = UserRole.EMPLOYEE,
                 isActive = true,
                 workProfileRequired = true,
-                syncStatus = SyncState.SYNCED
+                syncStatus = SyncState.SYNCED,
+                gender = StaffGender.MALE
             )
             val staff2 = EmployeeEntity(
                 id = UUID.randomUUID().toString(),
@@ -279,11 +379,80 @@ class OfficeOsRepository(
                 role = UserRole.EMPLOYEE,
                 isActive = true,
                 workProfileRequired = true,
-                syncStatus = SyncState.SYNCED
+                syncStatus = SyncState.SYNCED,
+                gender = StaffGender.FEMALE
+            )
+            val carelonAdmin = EmployeeEntity(
+                id = UUID.randomUUID().toString(),
+                employeeCode = "CAR-ADMIN",
+                fullName = "Carelon Operations Admin",
+                department = "Operations Administration",
+                designation = "Company Administrator",
+                shiftName = "Executive 08:30–17:30",
+                shiftStartHour = 8,
+                shiftStartMinute = 30,
+                shiftEndHour = 17,
+                shiftEndMinute = 30,
+                passwordHash = secureVault.hashPassword("Admin@KV2026"),
+                role = UserRole.ADMIN,
+                isActive = true,
+                workProfileRequired = true,
+                syncStatus = SyncState.SYNCED,
+                gender = StaffGender.MALE,
+                companyId = "comp-carelon",
+                companyName = "Carelon",
+                isSuperAdmin = false
+            )
+            val abcStaff = EmployeeEntity(
+                id = UUID.randomUUID().toString(),
+                employeeCode = "ABC-2001",
+                fullName = "Rohan Kulkarni",
+                department = "Facility Operations",
+                designation = "Site Associate",
+                shiftName = "Day Shift 09:00–18:00",
+                shiftStartHour = 9,
+                shiftStartMinute = 0,
+                shiftEndHour = 18,
+                shiftEndMinute = 0,
+                passwordHash = secureVault.hashPassword("KVWork@2026"),
+                role = UserRole.EMPLOYEE,
+                isActive = true,
+                workProfileRequired = true,
+                syncStatus = SyncState.SYNCED,
+                gender = StaffGender.MALE,
+                companyId = "comp-abc-facility",
+                companyName = "ABC Facility Services",
+                buildingName = "ABC Plaza Main",
+                assignedFloorName = "1st Floor"
+            )
+            val xyzStaff = EmployeeEntity(
+                id = UUID.randomUUID().toString(),
+                employeeCode = "XYZ-3001",
+                fullName = "Meera Krishnan",
+                department = "Workspace Operations",
+                designation = "Workspace Coordinator",
+                shiftName = "Day Shift 09:00–18:00",
+                shiftStartHour = 9,
+                shiftStartMinute = 0,
+                shiftEndHour = 18,
+                shiftEndMinute = 0,
+                passwordHash = secureVault.hashPassword("KVWork@2026"),
+                role = UserRole.EMPLOYEE,
+                isActive = true,
+                workProfileRequired = true,
+                syncStatus = SyncState.SYNCED,
+                gender = StaffGender.FEMALE,
+                companyId = "comp-xyz-workspace",
+                companyName = "XYZ Workspace",
+                buildingName = "XYZ Innovation Hub",
+                assignedFloorName = "2nd Floor"
             )
             dao.upsertEmployee(admin)
+            dao.upsertEmployee(carelonAdmin)
             dao.upsertEmployee(staff1)
             dao.upsertEmployee(staff2)
+            dao.upsertEmployee(abcStaff)
+            dao.upsertEmployee(xyzStaff)
 
             dao.insertAuditLog(
                 SecurityAuditEntity(
@@ -298,109 +467,301 @@ class OfficeOsRepository(
         bootstrapDone.set(true)
     }
 
+    /**
+     * Unified Common Login for ALL 4 roles:
+     * - Staff (EMPLOYEE) -> Staff Portal / WorkLauncherActivity
+     * - Supervisor (SUPERVISOR) -> Supervisor Portal
+     * - Company Admin (ADMIN, !isSuperAdmin) -> Assigned Company Admin Portal
+     * - Super Admin (ADMIN, isSuperAdmin) -> Super Admin Platform Control
+     *
+     * When [portalRole] is null (default Common Login), role is detected automatically
+     * from the authenticated account record. Preserves existing Admin & Super Admin credentials
+     * without modification, enforces company status & isolation, and persists encrypted
+     * Remember Me session tokens.
+     */
     suspend fun authenticate(
         identifier: String,
         password: String,
-        portalRole: String
+        portalRole: String? = null,
+        rememberMe: Boolean = true
     ): AuthResult = withContext(Dispatchers.IO) {
-        ensureBootstrapData()
-        val cleanId = identifier.trim()
-        if (cleanId.isBlank() || password.isBlank()) {
-            return@withContext AuthResult.Error("Enter both your credential ID and password.")
+        if (!authInFlight.compareAndSet(false, true)) {
+            return@withContext AuthResult.Error("Sign-in is already in progress. Please wait.")
         }
-
-        val prefs = secureVault.getSnapshot()
-
-        val remoteToken: String? = runCatching {
-            val api = OfficeOsApiFactory.create(prefs.serverBaseUrl)
-            val res = api.login(LoginRequestDto(cleanId, password, portalRole))
-            if (res.isSuccessful) res.body()?.accessToken else null
-        }.getOrNull()
-
-        val localUser = dao.findEmployeeByCode(cleanId)
-            ?: return@withContext AuthResult.Error("Account '$cleanId' not found in KV Workplace directory.")
-
-        if (!localUser.isActive) {
-            return@withContext AuthResult.Error("Access suspended by administrator. Contact your on-duty supervisor.")
-        }
-
-        if (localUser.role != portalRole) {
-            val expectedPortal = when (localUser.role) {
-                UserRole.ADMIN -> "Admin Console"
-                UserRole.SUPERVISOR -> "Supervisor Dashboard"
-                else -> "Staff Portal"
+        try {
+            ensureBootstrapData()
+            val cleanId = identifier.trim()
+            if (cleanId.isBlank() || password.isBlank()) {
+                return@withContext AuthResult.Error("Enter both your Login / Employee ID and password.")
             }
-            return@withContext AuthResult.Error("This credential belongs to the $expectedPortal.")
-        }
 
-        val expectedHash = secureVault.hashPassword(password)
-        if (remoteToken == null && localUser.passwordHash != expectedHash) {
-            dao.insertAuditLog(
-                SecurityAuditEntity(
-                    actorCode = cleanId,
-                    action = "AUTH_FAILED",
-                    detail = "Invalid access credential attempted on $portalRole portal.",
-                    severity = "WARN"
+            val prefs = secureVault.getSnapshot()
+            val localUser = dao.findEmployeeByCode(cleanId)
+                ?: return@withContext AuthResult.Error("Invalid Login ID or password. Account '$cleanId' was not found.")
+
+            if (!localUser.isActive) {
+                dao.insertAuditLog(
+                    SecurityAuditEntity(
+                        actorCode = cleanId,
+                        action = "DEACTIVATED_LOGIN_BLOCKED",
+                        detail = "Blocked sign-in attempt for deactivated account $cleanId.",
+                        severity = "WARN"
+                    )
                 )
-            )
-            return@withContext AuthResult.Error("Invalid password for $cleanId.")
-        }
+                return@withContext AuthResult.Error("Account deactivated by administrator. Contact your Admin or Super Admin.")
+            }
 
-        val sessionToken = remoteToken ?: "local-jwt-${UUID.randomUUID()}"
-        val isEmployeePortal = localUser.role == UserRole.EMPLOYEE
+            val isSuperAdmin = localUser.role == UserRole.ADMIN &&
+                (localUser.isSuperAdmin || localUser.employeeCode.equals("admin", ignoreCase = true))
 
-        if (isEmployeePortal) {
-            // Stage 1: App Login — authenticate and persist encrypted staff credentials inside the app.
-            // Shift Login & locked Work Launcher activation happen in Stage 2 inside the app.
-            secureVault.saveEnrolledStaffCredentials(
-                userId = localUser.id,
-                employeeCode = localUser.employeeCode,
-                rawPassword = password
-            )
-            secureVault.recordPrivacyConsent(System.currentTimeMillis())
-            recordDevicePosture(localUser)
+            // Verify company active status and tenant isolation for non-Super-Admin accounts
+            val assignedCompany = enterpriseDao?.findCompanyById(localUser.companyId)
+                ?: enterpriseDao?.getCompaniesSnapshot()?.firstOrNull {
+                    it.name.equals(localUser.companyName, ignoreCase = true)
+                }
 
+            if (!isSuperAdmin && assignedCompany != null && !assignedCompany.effectiveActive) {
+                dao.insertAuditLog(
+                    SecurityAuditEntity(
+                        actorCode = cleanId,
+                        action = "INACTIVE_COMPANY_LOGIN_BLOCKED",
+                        detail = "Blocked sign-in for $cleanId because company '${assignedCompany.name}' is ${assignedCompany.companyStatus}.",
+                        severity = "WARN"
+                    )
+                )
+                return@withContext AuthResult.Error(
+                    "Company account '${assignedCompany.name}' is currently inactive or suspended."
+                )
+            }
+
+            if (!isSuperAdmin) {
+                if (!prefs.hasVerifiedActiveCompany) {
+                    return@withContext AuthResult.Error(
+                        "Company verification required. Please verify your Company Code first."
+                    )
+                }
+                val matchesVerifiedCompany = localUser.companyId == prefs.verifiedCompanyId ||
+                    localUser.companyName.equals(prefs.verifiedCompanyName, ignoreCase = true)
+                if (!matchesVerifiedCompany) {
+                    dao.insertAuditLog(
+                        SecurityAuditEntity(
+                            actorCode = cleanId,
+                            action = "CROSS_COMPANY_LOGIN_BLOCKED",
+                            detail = "Blocked cross-tenant login attempt for $cleanId (${localUser.companyName}) under verified company ${prefs.verifiedCompanyName} (${prefs.verifiedCompanyCode}).",
+                            severity = "CRITICAL"
+                        )
+                    )
+                    return@withContext AuthResult.Error(
+                        "Access denied: Account '$cleanId' does not belong to ${prefs.verifiedCompanyName}."
+                    )
+                }
+            }
+
+            // Optional explicit portal role guard (used only if caller specifies a portal)
+            if (portalRole != null && localUser.role != portalRole) {
+                val expectedPortal = when (localUser.role) {
+                    UserRole.ADMIN -> "Admin Console"
+                    UserRole.SUPERVISOR -> "Supervisor Dashboard"
+                    else -> "Staff Portal"
+                }
+                return@withContext AuthResult.Error("This credential belongs to the $expectedPortal.")
+            }
+
+            val nowMillis = System.currentTimeMillis()
+            if (localUser.lockedUntilMillis > nowMillis) {
+                val minsLeft = ((localUser.lockedUntilMillis - nowMillis) / 60_000L).coerceAtLeast(1L)
+                return@withContext AuthResult.Error("Account temporarily locked after repeated failed attempts. Try again in $minsLeft min or contact Admin.")
+            }
+
+            // Fast local verification first (no UI blocking on unreachable backend timeout)
+            val normalizedInputDigits = password.filter { it.isDigit() }
+            val normalizedPhoneDigits = localUser.contactNumber.filter { it.isDigit() }
+            val matchesStoredHash = secureVault.verifyPasswordHash(password, localUser.passwordHash)
+            val matchesInitialMobile = localUser.initialPasswordActive &&
+                normalizedPhoneDigits.length >= 10 &&
+                (password.trim() == localUser.contactNumber.trim() ||
+                    normalizedInputDigits == normalizedPhoneDigits ||
+                    (normalizedInputDigits.length == 10 && normalizedPhoneDigits.endsWith(normalizedInputDigits)))
+            val matchesInitialDefaultStaffPwd = localUser.initialPasswordActive &&
+                localUser.role == UserRole.EMPLOYEE &&
+                password == DEFAULT_STAFF_INITIAL_PASSWORD
+
+            // Optional fast-timeout remote authentication ONLY if local hash didn't match
+            val remoteToken: String? = if (!matchesStoredHash && !matchesInitialMobile && !matchesInitialDefaultStaffPwd) {
+                kotlinx.coroutines.withTimeoutOrNull(1800L) {
+                    runCatching {
+                        val api = OfficeOsApiFactory.create(prefs.serverBaseUrl)
+                        val res = api.login(
+                            LoginRequestDto(
+                                identifier = cleanId,
+                                password = password,
+                                portal = localUser.role,
+                                companyId = prefs.verifiedCompanyId ?: localUser.companyId,
+                                companyCode = prefs.verifiedCompanyCode ?: assignedCompany?.companyCode
+                            )
+                        )
+                        if (res.isSuccessful) res.body()?.accessToken else null
+                    }.getOrNull()
+                }
+            } else null
+
+            if (remoteToken == null && !matchesStoredHash && !matchesInitialMobile && !matchesInitialDefaultStaffPwd) {
+                val attempts = localUser.failedLoginAttempts + 1
+                val lockUntil = if (attempts >= 5) nowMillis + 15 * 60_000L else 0L
+                dao.upsertEmployee(
+                    localUser.copy(
+                        failedLoginAttempts = attempts,
+                        lockedUntilMillis = lockUntil
+                    )
+                )
+                dao.insertAuditLog(
+                    SecurityAuditEntity(
+                        actorCode = cleanId,
+                        action = if (lockUntil > 0L) "AUTH_LOCKED" else "AUTH_FAILED",
+                        detail = if (lockUntil > 0L) {
+                            "Account locked for 15 minutes after $attempts failed login attempts."
+                        } else {
+                            "Invalid password attempted for $cleanId (attempt $attempts/5)."
+                        },
+                        severity = if (lockUntil > 0L) "CRITICAL" else "WARN"
+                    )
+                )
+                val errMsg = if (lockUntil > 0L) {
+                    "Account locked for 15 minutes after 5 failed attempts. Use Forgot Password or contact Admin."
+                } else {
+                    "Invalid password for $cleanId (${5 - attempts} attempt(s) remaining)."
+                }
+                return@withContext AuthResult.Error(errMsg)
+            }
+
+            // Auto-bind verified company context only for Super Admin if none stored on device
+            if (isSuperAdmin && !prefs.hasVerifiedActiveCompany) {
+                val targetCompany = assignedCompany ?: enterpriseDao?.getCompaniesSnapshot()?.firstOrNull { it.effectiveActive }
+                if (targetCompany != null) {
+                    secureVault.saveVerifiedCompany(
+                        companyId = targetCompany.id,
+                        companyCode = targetCompany.companyCode,
+                        companyName = targetCompany.name,
+                        companyLogo = targetCompany.logoPath,
+                        companyStatus = targetCompany.companyStatus
+                    )
+                }
+            }
+
+            val mustChange = localUser.mustChangePassword || matchesInitialMobile || matchesInitialDefaultStaffPwd
+            val updatedUser = localUser.copy(
+                failedLoginAttempts = 0,
+                lockedUntilMillis = 0L,
+                mustChangePassword = mustChange,
+                lastLoginAt = nowMillis
+            ).also { dao.upsertEmployee(it) }
+
+            val sessionToken = remoteToken ?: "local-jwt-${UUID.randomUUID()}"
+            val hasExistingActiveShift = dao.getActiveSession(updatedUser.id) != null
+            val isExplicitTwoStageStaffEnrollment = portalRole == UserRole.EMPLOYEE &&
+                updatedUser.role == UserRole.EMPLOYEE &&
+                !updatedUser.mustChangePassword &&
+                !hasExistingActiveShift
+
+            if (isExplicitTwoStageStaffEnrollment) {
+                // Stage 1 App Login enrollment: store credentials without launching active shift session yet
+                secureVault.saveEnrolledStaffCredentials(
+                    userId = updatedUser.id,
+                    employeeCode = updatedUser.employeeCode,
+                    rawPassword = password
+                )
+                secureVault.recordPrivacyConsent(nowMillis)
+            } else {
+                // Unified Common Login (or active shift / password change gate): persist Remember Me session
+                secureVault.saveSession(
+                    userId = updatedUser.id,
+                    employeeCode = updatedUser.employeeCode,
+                    role = updatedUser.role,
+                    token = sessionToken,
+                    shiftActive = hasExistingActiveShift
+                )
+                if (updatedUser.role == UserRole.EMPLOYEE && !updatedUser.mustChangePassword) {
+                    if (rememberMe) {
+                        secureVault.saveEnrolledStaffCredentials(
+                            userId = updatedUser.id,
+                            employeeCode = updatedUser.employeeCode,
+                            rawPassword = password
+                        )
+                    }
+                    secureVault.recordPrivacyConsent(nowMillis)
+                }
+            }
+
+            recordDevicePosture(updatedUser)
+
+            val roleLabel = when {
+                isSuperAdmin -> "SUPER_ADMIN"
+                else -> updatedUser.role
+            }
             dao.insertAuditLog(
                 SecurityAuditEntity(
-                    actorCode = localUser.employeeCode,
-                    action = "APP_LOGIN_SAVED",
-                    detail = if (remoteToken != null) {
-                        "Completed first-time Staff App Login via API. Credentials saved for in-app Shift Login."
+                    actorCode = updatedUser.employeeCode,
+                    action = if (updatedUser.mustChangePassword) "FIRST_LOGIN_PASSWORD_CHANGE_REQUIRED" else "AUTH_SUCCESS",
+                    detail = if (updatedUser.mustChangePassword) {
+                        "Authenticated $roleLabel with initial/temporary password. Mandatory password change required."
                     } else {
-                        "Completed first-time Staff App Login offline. Credentials saved for in-app Shift Login."
+                        "Authenticated $roleLabel (${updatedUser.companyName}) via unified login."
                     },
                     severity = "INFO"
                 )
             )
             SyncScheduler.triggerImmediateSync(context)
-            return@withContext AuthResult.Success(localUser, remoteAuthenticated = remoteToken != null)
+            AuthResult.Success(updatedUser, remoteAuthenticated = remoteToken != null)
+        } finally {
+            authInFlight.set(false)
         }
+    }
 
-        // Admin & Supervisor portals open directly into their dashboards
-        secureVault.saveSession(
-            userId = localUser.id,
-            employeeCode = localUser.employeeCode,
-            role = localUser.role,
-            token = sessionToken,
-            shiftActive = false
-        )
-
-        recordDevicePosture(localUser)
-
-        dao.insertAuditLog(
-            SecurityAuditEntity(
-                actorCode = localUser.employeeCode,
-                action = "AUTH_SUCCESS",
-                detail = if (remoteToken != null) {
-                    "Authenticated via KV Workplace API ($portalRole)."
-                } else {
-                    "Authenticated via Keystore-verified offline ledger ($portalRole)."
-                },
-                severity = "INFO"
+    /**
+     * Checks whether the currently persisted Remember Me session is still valid.
+     * Immediately revokes access if the user was deactivated or their company was deactivated/suspended.
+     */
+    suspend fun validateActiveSessionOrRevoke(userId: String): String? = withContext(Dispatchers.IO) {
+        val user = dao.findEmployeeById(userId)
+        if (user == null || !user.isActive) {
+            secureVault.clearSession()
+            secureVault.clearEnrolledStaffCredentials()
+            dao.insertAuditLog(
+                SecurityAuditEntity(
+                    actorCode = user?.employeeCode ?: userId,
+                    action = "SESSION_REVOKED_ACCOUNT_INACTIVE",
+                    detail = "Revoked saved session immediately because account is deactivated or removed.",
+                    severity = "WARN"
+                )
             )
-        )
-        SyncScheduler.triggerImmediateSync(context)
-        AuthResult.Success(localUser, remoteAuthenticated = remoteToken != null)
+            return@withContext "Your account has been deactivated by an administrator. Session revoked."
+        }
+        val isSuperAdmin = user.role == UserRole.ADMIN &&
+            (user.isSuperAdmin || user.employeeCode.equals("admin", ignoreCase = true))
+        if (!isSuperAdmin) {
+            val company = enterpriseDao?.findCompanyById(user.companyId)
+                ?: enterpriseDao?.getCompaniesSnapshot()?.firstOrNull {
+                    it.name.equals(user.companyName, ignoreCase = true)
+                }
+            if (company != null && !company.effectiveActive) {
+                secureVault.clearSession()
+                secureVault.clearEnrolledStaffCredentials()
+                dao.insertAuditLog(
+                    SecurityAuditEntity(
+                        actorCode = user.employeeCode,
+                        action = "SESSION_REVOKED_COMPANY_INACTIVE",
+                        detail = "Revoked saved session because company '${company.name}' is ${company.companyStatus}.",
+                        severity = "WARN"
+                    )
+                )
+                return@withContext "Access revoked: Company '${company.name}' is inactive or suspended."
+            }
+        }
+        null
+    }
+
+    companion object {
+        const val DEFAULT_STAFF_INITIAL_PASSWORD = "KVWork@2026"
     }
 
     /**
@@ -410,6 +771,9 @@ class OfficeOsRepository(
     suspend fun shiftLoginWithSavedAccount(): AuthResult = withContext(Dispatchers.IO) {
         ensureBootstrapData()
         val prefs = secureVault.getSnapshot()
+        if (!prefs.hasVerifiedActiveCompany) {
+            return@withContext AuthResult.Error("Company verification is required before starting a shift.")
+        }
         val savedCode = prefs.savedStaffEmployeeCode
         val savedPassword = prefs.savedStaffPassword
         if (savedCode.isNullOrBlank()) {
@@ -417,15 +781,23 @@ class OfficeOsRepository(
         }
 
         val localUser = dao.findEmployeeByCode(savedCode)
-            ?: return@withContext AuthResult.Error("Saved account '$savedCode' was removed from the directory.")
+            ?: return@withContext AuthResult.Error("Saved account '$savedCode' not found.")
+        val matchesVerifiedCompany = localUser.companyId == prefs.verifiedCompanyId ||
+            localUser.companyName.equals(prefs.verifiedCompanyName, ignoreCase = true)
+        if (!matchesVerifiedCompany) {
+            return@withContext AuthResult.Error("Saved account '$savedCode' does not belong to ${prefs.verifiedCompanyName}.")
+        }
 
         if (!localUser.isActive) {
             return@withContext AuthResult.Error("Access suspended by administrator. Contact your on-duty supervisor.")
         }
 
+        if (localUser.mustChangePassword) {
+            return@withContext AuthResult.Error("Password change required. Sign in with your Employee ID to set a new password.")
+        }
+
         if (!savedPassword.isNullOrBlank()) {
-            val expectedHash = secureVault.hashPassword(savedPassword)
-            if (localUser.passwordHash != expectedHash) {
+            if (!secureVault.verifyPasswordHash(savedPassword, localUser.passwordHash)) {
                 return@withContext AuthResult.Error("Saved credential expired. Please sign in again with your updated password.")
             }
         }
@@ -433,7 +805,15 @@ class OfficeOsRepository(
         val remoteToken: String? = if (!savedPassword.isNullOrBlank()) {
             runCatching {
                 val api = OfficeOsApiFactory.create(prefs.serverBaseUrl)
-                val res = api.login(LoginRequestDto(savedCode, savedPassword, UserRole.EMPLOYEE))
+                val res = api.login(
+                    LoginRequestDto(
+                        identifier = savedCode,
+                        password = savedPassword,
+                        portal = UserRole.EMPLOYEE,
+                        companyCode = prefs.verifiedCompanyCode,
+                        companyId = prefs.verifiedCompanyId
+                    )
+                )
                 if (res.isSuccessful) res.body()?.accessToken else null
             }.getOrNull()
         } else null
@@ -473,6 +853,7 @@ class OfficeOsRepository(
         if (employee != null && dao.getActiveSession(employee.id) != null) {
             clockOut(employee)
         }
+        secureVault.saveDutyLockCheckpoint(active = false, shiftId = null)
         dao.insertAuditLog(
             SecurityAuditEntity(
                 actorCode = actorCode,
@@ -574,13 +955,20 @@ class OfficeOsRepository(
             } else false
 
             val now = System.currentTimeMillis()
+            val nowElapsed = SystemClock.elapsedRealtime()
             val cal = Calendar.getInstance().apply { timeInMillis = now }
             val scheduledMinutes = employee.shiftStartHour * 60 + employee.shiftStartMinute
             val actualMinutes = cal.get(Calendar.HOUR_OF_DAY) * 60 + cal.get(Calendar.MINUTE)
             val isLate = actualMinutes > scheduledMinutes + 15
 
+            val policy = workplaceModeDao?.getDutyRestrictionPolicy() ?: DutyRestrictionPolicyEntity()
+            val durationMinutes = policy.shiftDurationMinutes.coerceIn(30, 24 * 60)
+            val durationMs = durationMinutes * 60_000L
+
+            val resolvedCompanyId = secureVault.getSnapshot().verifiedCompanyId ?: employee.companyId
             val session = AttendanceSessionEntity(
                 id = UUID.randomUUID().toString(),
+                companyId = resolvedCompanyId,
                 employeeId = employee.id,
                 employeeCode = employee.employeeCode,
                 employeeName = employee.fullName,
@@ -593,13 +981,27 @@ class OfficeOsRepository(
                 withinGeofence = withinGeofence,
                 siteName = site?.name ?: "KV Workplace HQ",
                 isLate = isLate,
+                assignedFloorName = employee.assignedFloorName.ifBlank { "1st Floor" },
+                assignedAreaName = employee.assignedAreaName.ifBlank { "Main Wing" },
+                serverClockInAt = now,
+                nineHourUnlockAt = now + durationMs,
+                clockInElapsedRealtimeMs = nowElapsed,
+                accumulatedDutyMsBeforeReboot = 0L,
+                configuredShiftDurationMinutes = durationMinutes,
                 syncStatus = SyncState.PENDING
             )
             dao.upsertAttendance(session)
+            secureVault.saveDutyLockCheckpoint(
+                active = true,
+                shiftId = session.id,
+                durationMinutes = durationMinutes,
+                wallCheckpointMs = now
+            )
 
             if (locationResult != null && site != null && distance != null) {
                 dao.insertLocationPing(
                     LocationPingEntity(
+                        companyId = resolvedCompanyId,
                         employeeId = employee.id,
                         employeeCode = employee.employeeCode,
                         sessionId = session.id,
@@ -619,7 +1021,7 @@ class OfficeOsRepository(
                 SecurityAuditEntity(
                     actorCode = employee.employeeCode,
                     action = "SHIFT_CLOCK_IN",
-                    detail = "Started shift in KV Workplace Controlled Launcher.",
+                    detail = "Started Duty Mode shift (${durationMinutes / 60}h ${durationMinutes % 60}m lock) on ${session.assignedFloorName} (${session.assignedAreaName}).",
                     severity = "INFO"
                 )
             )
@@ -673,6 +1075,7 @@ class OfficeOsRepository(
                 syncStatus = SyncState.PENDING
             )
             dao.updateAttendance(closed)
+            secureVault.saveDutyLockCheckpoint(active = false, shiftId = null)
 
             dao.insertAuditLog(
                 SecurityAuditEntity(
@@ -705,7 +1108,9 @@ class OfficeOsRepository(
             } else 0.0
 
             val within = site == null || distance <= site.radiusMeters
+            val resolvedCompanyId = secureVault.getSnapshot().verifiedCompanyId ?: admin.companyId
             val ping = LocationPingEntity(
+                companyId = resolvedCompanyId,
                 employeeId = admin.id,
                 employeeCode = admin.employeeCode,
                 sessionId = null,
@@ -741,7 +1146,9 @@ class OfficeOsRepository(
         endedAt: Long
     ): CallDurationEntity = withContext(Dispatchers.IO) {
         val activeSession = dao.getActiveSession(employee.id)
+        val resolvedCompanyId = secureVault.getSnapshot().verifiedCompanyId ?: employee.companyId
         val entry = CallDurationEntity(
+            companyId = resolvedCompanyId,
             employeeId = employee.id,
             employeeCode = employee.employeeCode,
             sessionId = activeSession?.id,
@@ -791,6 +1198,7 @@ class OfficeOsRepository(
         val prefs = secureVault.getSnapshot()
         val device = ManagedDeviceEntity(
             id = "dev-${employee.id}",
+            companyId = prefs.verifiedCompanyId ?: employee.companyId,
             employeeId = employee.id,
             employeeCode = employee.employeeCode,
             deviceModel = posture.deviceModel,
@@ -898,7 +1306,7 @@ class OfficeOsRepository(
         if (admin.role != UserRole.ADMIN || !admin.isActive) {
             return@withContext Result.failure(SecurityException("Only an active Administrator can perform Emergency Unlock."))
         }
-        if (admin.passwordHash != secureVault.hashPassword(adminPassword)) {
+        if (!secureVault.verifyPasswordHash(adminPassword, admin.passwordHash)) {
             dao.insertAuditLog(
                 SecurityAuditEntity(
                     actorCode = adminIdentifier.trim(),
@@ -924,7 +1332,7 @@ class OfficeOsRepository(
         Result.success("Emergency Admin Unlock authorized by ${admin.employeeCode}.")
     }
 
-    // Admin: Supervisor Shift Deployment CRUD
+    // Admin: Supervisor Shift Deployment & Shift Mobile CRUD
     suspend fun saveSupervisor(
         adminCode: String,
         existingId: String?,
@@ -933,30 +1341,53 @@ class OfficeOsRepository(
         department: String,
         phoneNumber: String,
         shiftType: String,
-        shiftWindow: String
+        shiftWindow: String,
+        contactType: String = ShiftContactType.SUPERVISOR,
+        supervisorGender: String = StaffGender.MALE,
+        shiftName: String = "Morning Shift"
     ): Result<SupervisorDeploymentEntity> = withContext(Dispatchers.IO) {
         if (fullName.isBlank() || phoneNumber.filter { it.isDigit() }.length < 5) {
             return@withContext Result.failure(
-                IllegalArgumentException("Enter supervisor name and a valid direct phone number.")
+                IllegalArgumentException("Enter contact name and a valid direct phone number.")
             )
         }
+        val normalizedContactType = if (contactType == ShiftContactType.SHIFT_MOBILE) {
+            ShiftContactType.SHIFT_MOBILE
+        } else {
+            ShiftContactType.SUPERVISOR
+        }
+        val normalizedGender = if (normalizedContactType == ShiftContactType.SHIFT_MOBILE) {
+            StaffGender.ALL
+        } else {
+            StaffGender.normalize(supervisorGender).let { if (it == StaffGender.ALL) StaffGender.MALE else it }
+        }
+        val cleanShiftName = shiftName.trim().ifBlank { "Morning Shift" }
         val entity = SupervisorDeploymentEntity(
             id = existingId ?: UUID.randomUUID().toString(),
             fullName = fullName.trim(),
-            roleTitle = roleTitle.trim().ifBlank { "Shift Supervisor" },
+            roleTitle = roleTitle.trim().ifBlank {
+                if (normalizedContactType == ShiftContactType.SHIFT_MOBILE) {
+                    "Current Shift Mobile"
+                } else {
+                    "On-Duty ${StaffGender.supervisorGroupLabel(normalizedGender)}"
+                }
+            },
             department = department.trim().ifBlank { "Operations" },
             phoneNumber = phoneNumber.trim(),
             shiftType = shiftType,
             shiftWindow = shiftWindow.trim().ifBlank { "08:00 – 16:00" },
             isActive = true,
-            updatedAt = System.currentTimeMillis()
+            updatedAt = System.currentTimeMillis(),
+            contactType = normalizedContactType,
+            supervisorGender = normalizedGender,
+            shiftName = cleanShiftName
         )
         dao.upsertSupervisor(entity)
         dao.insertAuditLog(
             SecurityAuditEntity(
                 actorCode = adminCode,
                 action = "SUPERVISOR_DEPLOYED",
-                detail = "Assigned ${entity.fullName} to ${entity.shiftType} (${entity.shiftWindow}).",
+                detail = "Saved $normalizedContactType (${StaffGender.supervisorGroupLabel(normalizedGender)}) ${entity.fullName} for $cleanShiftName (${entity.shiftWindow}).",
                 severity = "INFO"
             )
         )
@@ -976,7 +1407,7 @@ class OfficeOsRepository(
             )
         }
 
-    // Admin: Staff Directory
+    // Admin: Staff Directory (new staff default to initial password KVWork@2026 + mandatory password change)
     suspend fun enrollEmployee(
         adminCode: String,
         employeeCode: String,
@@ -986,12 +1417,17 @@ class OfficeOsRepository(
         shiftName: String,
         shiftStartHour: Int,
         shiftEndHour: Int,
-        initialPassword: String
+        initialPassword: String = DEFAULT_STAFF_INITIAL_PASSWORD,
+        gender: String = StaffGender.MALE,
+        companyId: String? = null,
+        companyName: String? = null,
+        contactNumber: String = "+91 9876500000"
     ): Result<EmployeeEntity> = withContext(Dispatchers.IO) {
         val cleanCode = employeeCode.trim().uppercase()
-        if (cleanCode.isBlank() || fullName.isBlank() || initialPassword.length < 6) {
+        val effectiveInitialPwd = initialPassword.ifBlank { DEFAULT_STAFF_INITIAL_PASSWORD }
+        if (cleanCode.isBlank() || fullName.isBlank() || effectiveInitialPwd.length < 6) {
             return@withContext Result.failure(
-                IllegalArgumentException("Provide Employee ID, Full Name, and password (min 6 chars).")
+                IllegalArgumentException("Provide Employee ID, Full Name, and initial password (min 6 chars).")
             )
         }
         if (dao.findEmployeeByCode(cleanCode) != null) {
@@ -999,6 +1435,10 @@ class OfficeOsRepository(
                 IllegalStateException("Employee ID '$cleanCode' already exists.")
             )
         }
+        val normalizedGender = StaffGender.normalize(gender).let { if (it == StaffGender.ALL) StaffGender.MALE else it }
+        val prefs = secureVault.getSnapshot()
+        val resolvedCompanyId = companyId?.takeIf { it.isNotBlank() } ?: prefs.verifiedCompanyId ?: "comp-carelon"
+        val resolvedCompanyName = companyName?.takeIf { it.isNotBlank() } ?: prefs.verifiedCompanyName ?: "Carelon"
         val entity = EmployeeEntity(
             employeeCode = cleanCode,
             fullName = fullName.trim(),
@@ -1009,18 +1449,24 @@ class OfficeOsRepository(
             shiftStartMinute = 0,
             shiftEndHour = shiftEndHour.coerceIn(0, 23),
             shiftEndMinute = 0,
-            passwordHash = secureVault.hashPassword(initialPassword),
+            passwordHash = secureVault.hashPassword(effectiveInitialPwd),
             role = UserRole.EMPLOYEE,
             isActive = true,
             workProfileRequired = true,
-            syncStatus = SyncState.PENDING
+            syncStatus = SyncState.PENDING,
+            companyId = resolvedCompanyId,
+            companyName = resolvedCompanyName,
+            contactNumber = contactNumber.trim(),
+            gender = normalizedGender,
+            mustChangePassword = true,
+            initialPasswordActive = true
         )
         dao.upsertEmployee(entity)
         dao.insertAuditLog(
             SecurityAuditEntity(
                 actorCode = adminCode,
                 action = "EMPLOYEE_ENROLLED",
-                detail = "Issued credentials for $cleanCode ($fullName) in ${entity.department}.",
+                detail = "Issued first-time staff credentials for $cleanCode ($fullName • ${StaffGender.staffGroupLabel(normalizedGender)}) in $resolvedCompanyName (mandatory password change enabled).",
                 severity = "INFO"
             )
         )

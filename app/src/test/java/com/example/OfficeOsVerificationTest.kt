@@ -26,10 +26,19 @@ import com.example.device.KvDevicePolicyController
 import com.example.device.LocationEngine
 import com.example.device.WorkAppLauncher
 import com.example.device.WorkProfileInspector
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.ViewModelStore
 import com.example.ui.viewmodel.OfficeOsViewModel
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
+import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.setMain
+import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -86,6 +95,11 @@ class OfficeOsVerificationTest {
         runBlocking {
             vault.clearSession()
             vault.clearEnrolledStaffCredentials()
+            vault.saveVerifiedCompany(
+                companyId = "comp-carelon",
+                companyCode = "CARELONDTSS",
+                companyName = "Carelon"
+            )
             repository.ensureBootstrapData()
             housekeepingRepository.ensureBootstrapHousekeepingData()
         }
@@ -119,15 +133,32 @@ class OfficeOsVerificationTest {
         assertNotNull(db.officeOsDao().getActiveSession(appLoginResult.employee.id))
 
         // Verify OfficeOsViewModel never emits a transient (isLoading = false, currentUser = null) frame
-        val vm = OfficeOsViewModel(repository, CallDurationMonitor(context))
-        val firstResolved = vm.uiState.first { !it.isLoading }
-        assertNotNull("First non-loading state must resolve currentUser synchronously without flicker", firstResolved.currentUser)
-        assertEquals("EMP007", firstResolved.currentUser?.employeeCode)
-        assertNotNull(firstResolved.activeSession)
+        @OptIn(ExperimentalCoroutinesApi::class)
+        val mainDispatcher = UnconfinedTestDispatcher()
+        @OptIn(ExperimentalCoroutinesApi::class)
+        Dispatchers.setMain(mainDispatcher)
+        val vmStore = ViewModelStore()
+        try {
+            val factory = object : ViewModelProvider.Factory {
+                @Suppress("UNCHECKED_CAST")
+                override fun <T : ViewModel> create(modelClass: Class<T>): T {
+                    return OfficeOsViewModel(repository, CallDurationMonitor(context)) as T
+                }
+            }
+            val vm = ViewModelProvider(vmStore, factory)[OfficeOsViewModel::class.java]
+            val firstResolved = withTimeout(10_000L) { vm.uiState.first { !it.isLoading } }
+            assertNotNull("First non-loading state must resolve currentUser synchronously without flicker", firstResolved.currentUser)
+            assertEquals("EMP007", firstResolved.currentUser?.employeeCode)
+            assertNotNull(firstResolved.activeSession)
 
-        // Ensure uiState stays stable without spurious mutations
-        delay(200L)
-        assertEquals(firstResolved.currentUser?.id, vm.uiState.value.currentUser?.id)
+            // Ensure uiState stays stable without spurious mutations
+            delay(200L)
+            assertEquals(firstResolved.currentUser?.id, vm.uiState.value.currentUser?.id)
+        } finally {
+            vmStore.clear()
+            @OptIn(ExperimentalCoroutinesApi::class)
+            Dispatchers.resetMain()
+        }
     }
 
     @Test

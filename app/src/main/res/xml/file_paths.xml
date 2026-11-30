@@ -4,4 +4,8 @@
     <cache-path name="camera_captures" path="camera_captures/" />
     <files-path name="exported_reports" path="reports/" />
     <files-path name="housekeeping_photos" path="housekeeping_photos/" />
+    <files-path name="duty_photos" path="duty_photos/" />
+    <files-path name="backups" path="backups/" />
+    <files-path name="employee_photos" path="employee_photos/" />
+    <files-path name="company_logos" path="company_logos/" />
 </paths>

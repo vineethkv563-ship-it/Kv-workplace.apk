@@ -99,6 +99,11 @@ import java.util.Locale
 fun AdminWorkforceTab(
     uiState: OfficeOsUiState,
     profileState: ProfileUiState,
+    selectedCompanyFilter: String = "ALL",
+    globalSupervisorDutyPhotoAccess: Boolean = false,
+    onOpenMasterExcel: () -> Unit,
+    onUpdateSupervisorBuildings: (EmployeeEntity, String) -> Unit,
+    onToggleSupervisorPhotoPermission: (EmployeeEntity, Boolean) -> Unit,
     onToggleAllowedApp: (AllowedAppEntity, Boolean) -> Unit,
     onAddAllowedApp: (
         displayName: String,
@@ -205,82 +210,114 @@ fun AdminWorkforceTab(
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        // SECTION 0: Android Enterprise Device Policy Controller (DPC) Enforcement Panel
-        item(key = "dpc_panel") {
+        // SECTION 0: Master Staff Sheet — Centralized Excel Template, Export, Preview & Import
+        item(key = "master_staff_excel_panel") {
             OfficeCard {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = "DEVICE POLICY CONTROLLER (DPC)",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = CobaltPrimary
-                        )
-                        Spacer(modifier = Modifier.height(2.dp))
-                        Text(
-                            text = "Home Screen & App Lockdown Engine",
-                            style = MaterialTheme.typography.titleMedium,
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
-                    }
-                    StatusPill(
-                        label = dpcState.dpcModeLabel,
-                        containerColor = if (dpcState.hasFullKioskAuthority) EmeraldSoft else AmberSoft,
-                        contentColor = if (dpcState.hasFullKioskAuthority) EmeraldLive else AmberShift,
-                        leadingDot = dpcState.hasFullKioskAuthority
-                    )
-                }
-
-                Spacer(modifier = Modifier.height(10.dp))
-
                 Text(
-                    text = "Lock Task Allowlist (${dpcState.resolvedApprovedPackages.size} pkgs): ${dpcState.resolvedApprovedPackages.joinToString(", ")}",
-                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                    text = "Master Staff Sheet (Excel Import & Export)",
+                    style = MaterialTheme.typography.titleMedium
                 )
-
-                Spacer(modifier = Modifier.height(6.dp))
-
+                Spacer(modifier = Modifier.height(4.dp))
                 Text(
-                    text = "BYOD mode uses Android Default Home Role (ROLE_HOME) so pressing Home from Camera/Gallery returns to Office OS. Full OS Recent-Apps & package suspension activates automatically on Company-Managed Device Owner phones (${dpcState.blockedPackagesCount} consumer packages blocked).",
+                    text = "Download the 10-column Excel template, export existing staff, preview edits with duplicate/mobile validation, and sync across all portals without deleting unlisted staff.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
-
-                Spacer(modifier = Modifier.height(12.dp))
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                Spacer(modifier = Modifier.height(10.dp))
+                Button(
+                    onClick = onOpenMasterExcel,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("open_master_staff_excel_button")
                 ) {
-                    if (!dpcState.isDeviceAdminActive) {
-                        Button(
-                            onClick = {
-                                val intent = KvDevicePolicyController.createActivateDeviceAdminIntent(context)
-                                runCatching { deviceAdminLauncher.launch(intent) }
-                            },
-                            shape = RoundedCornerShape(10.dp),
-                            colors = ButtonDefaults.buttonColors(containerColor = CobaltPrimary),
-                            modifier = Modifier
-                                .weight(1f)
-                                .testTag("admin_activate_dpc_button")
-                        ) {
-                            Text("Enable DPC Admin")
+                    Icon(Icons.Outlined.UploadFile, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Open Master Staff Excel Manager")
+                }
+            }
+        }
+
+        // SECTION 0B: Supervisor Authorized Locations & Duty Photos Access
+        item(key = "supervisor_permissions_panel") {
+            val supervisorAccounts = remember(uiState.allEmployees, selectedCompanyFilter) {
+                uiState.allEmployees.filter {
+                    it.role == UserRole.SUPERVISOR &&
+                        (selectedCompanyFilter == "ALL" || it.companyName.equals(selectedCompanyFilter, ignoreCase = true))
+                }
+            }
+            if (supervisorAccounts.isNotEmpty()) {
+                OfficeCard {
+                    Text(
+                        text = "Supervisor Permissions & Authorized Locations",
+                        style = MaterialTheme.typography.titleMedium
+                    )
+                    Text(
+                        text = "Control each supervisor's Duty Photos access and authorized buildings.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        supervisorAccounts.forEach { sup ->
+                            var buildingsDraft by remember(sup.id, sup.authorizedBuildings) {
+                                mutableStateOf(sup.authorizedBuildings)
+                            }
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = "${sup.fullName} (${sup.employeeCode})",
+                                            style = MaterialTheme.typography.titleSmall
+                                        )
+                                        Text(
+                                            text = "${sup.contactNumber} • ${sup.companyName}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Text(
+                                            text = "Duty Photos",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Switch(
+                                            checked = globalSupervisorDutyPhotoAccess || sup.canAccessDutyPhotos,
+                                            enabled = !globalSupervisorDutyPhotoAccess,
+                                            onCheckedChange = { granted ->
+                                                onToggleSupervisorPhotoPermission(sup, granted)
+                                            }
+                                        )
+                                    }
+                                }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    OutlinedTextField(
+                                        value = buildingsDraft,
+                                        onValueChange = { buildingsDraft = it },
+                                        label = { Text("Authorized Buildings (comma separated)") },
+                                        singleLine = true,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    OutlinedButton(
+                                        onClick = { onUpdateSupervisorBuildings(sup, buildingsDraft) },
+                                        modifier = Modifier.height(48.dp)
+                                    ) {
+                                        Text("Save")
+                                    }
+                                }
+                            }
                         }
-                    }
-                    OutlinedButton(
-                        onClick = {
-                            clipboard.setText(AnnotatedString(dpcState.provisioningCommand))
-                        },
-                        shape = RoundedCornerShape(10.dp),
-                        modifier = Modifier
-                            .weight(1f)
-                            .testTag("copy_dpc_provision_cmd_button")
-                    ) {
-                        Text("Copy Device Owner Cmd")
                     }
                 }
             }

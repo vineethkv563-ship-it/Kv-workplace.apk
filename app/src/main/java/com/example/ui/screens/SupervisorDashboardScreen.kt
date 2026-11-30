@@ -31,8 +31,10 @@ import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.FactCheck
 import androidx.compose.material.icons.outlined.Groups
+import androidx.compose.material.icons.outlined.PhotoCamera
 import androidx.compose.material.icons.outlined.PhotoLibrary
 import androidx.compose.material.icons.outlined.ReportProblem
+import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.outlined.Send
 import androidx.compose.material.icons.outlined.SwapHoriz
 import androidx.compose.material.icons.outlined.Verified
@@ -46,9 +48,9 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.ScrollableTabRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Tab
-import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -68,6 +70,8 @@ import androidx.core.content.ContextCompat
 import com.example.data.local.CleaningComplaintEntity
 import com.example.data.local.ComplaintPriority
 import com.example.data.local.ComplaintStatus
+import com.example.data.local.DailyShiftRosterEntity
+import com.example.data.local.DutyPhotoEntity
 import com.example.data.local.EmployeeEntity
 import com.example.data.local.HousekeepingCatalog
 import com.example.data.local.HousekeepingZoneEntity
@@ -90,16 +94,40 @@ import com.example.ui.theme.CrimsonSoft
 import com.example.ui.theme.EmeraldLive
 import com.example.ui.theme.EmeraldSoft
 import com.example.ui.theme.JetBrainsMonoFontFamily
+import androidx.compose.material.icons.outlined.CalendarMonth
+import com.example.ui.viewmodel.EnterprisePortalUiState
+import com.example.ui.viewmodel.EnterprisePortalViewModel
 import com.example.ui.viewmodel.HousekeepingUiState
+import com.example.ui.viewmodel.MasterOpsUiState
+import com.example.ui.viewmodel.MasterOpsViewModel
 import com.example.ui.viewmodel.OfficeOsUiState
+import com.example.ui.viewmodel.WorkplaceModeUiState
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+
+import androidx.compose.material.icons.outlined.BatteryAlert
+import androidx.compose.material.icons.outlined.DirectionsWalk
+import androidx.compose.runtime.LaunchedEffect
+import com.example.data.local.BatteryAlertStatus
+import com.example.data.local.MovementAlertStatus
+import com.example.device.WorkAppLauncher
+import com.example.ui.viewmodel.BatteryMonitoringUiState
+import com.example.ui.viewmodel.BatteryMonitoringViewModel
 
 @Composable
 fun SupervisorDashboardScreen(
     officeState: OfficeOsUiState,
     hkState: HousekeepingUiState,
+    masterState: MasterOpsUiState,
+    masterOpsViewModel: MasterOpsViewModel,
+    modeState: WorkplaceModeUiState,
+    enterpriseState: EnterprisePortalUiState = EnterprisePortalUiState(),
+    enterpriseViewModel: EnterprisePortalViewModel? = null,
+    batteryState: BatteryMonitoringUiState = BatteryMonitoringUiState(),
+    batteryViewModel: BatteryMonitoringViewModel? = null,
+    onDownloadDutyPhoto: (DutyPhotoEntity, Uri) -> Unit,
+    onShareDutyPhoto: (DutyPhotoEntity) -> Unit,
     onSubmitComplaint: (
         zoneId: String,
         category: String,
@@ -114,24 +142,265 @@ fun SupervisorDashboardScreen(
     onShowMessage: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val context = LocalContext.current
     val supervisor = officeState.currentUser ?: return
-    var selectedTab by rememberSaveable { mutableIntStateOf(0) }
-    val staffPool = remember(officeState.allEmployees) {
-        officeState.allEmployees.filter { it.role == UserRole.EMPLOYEE && it.isActive }
+    var selectedTab by rememberSaveable { mutableIntStateOf(1) }
+    var highlightedMovementStaffId by rememberSaveable { mutableStateOf<String?>(null) }
+    var focusedFloorName by rememberSaveable { mutableStateOf<String?>(null) }
+    var focusedStaffId by rememberSaveable { mutableStateOf<String?>(null) }
+    var includeInactiveStaff by rememberSaveable { mutableStateOf(false) }
+
+    val staffPool = remember(officeState.allEmployees, supervisor) {
+        officeState.allEmployees.filter {
+            it.role == UserRole.EMPLOYEE &&
+                it.isActive &&
+                it.companyName.equals(supervisor.companyName, ignoreCase = true)
+        }
+    }
+
+    val buildings = remember(officeState.allEmployees, hkState.zones, masterState.dailyShiftRosters) {
+        buildList {
+            add("All Buildings")
+            addAll(
+                (officeState.allEmployees.map { it.buildingName } +
+                    hkState.zones.map { it.building } +
+                    masterState.dailyShiftRosters.map { it.buildingName } +
+                    HousekeepingCatalog.buildings)
+                    .map { it.trim() }
+                    .filter { it.isNotBlank() }
+                    .distinct()
+            )
+        }
+    }
+    var selectedBuilding by rememberSaveable(buildings) { mutableStateOf(buildings.first()) }
+
+    val floorGroups = remember(
+        masterState.floors,
+        masterState.areas,
+        officeState.allEmployees,
+        hkState.assignments,
+        officeState.allAttendance,
+        masterState.movementAlerts,
+        masterState.dailyShiftRosters,
+        selectedBuilding,
+        supervisor.companyName,
+        includeInactiveStaff,
+        officeState.nowMillis / 60_000L
+    ) {
+        masterOpsViewModel.repository.buildFloorStaffGroups(
+            floors = masterState.floors,
+            areas = masterState.areas,
+            employees = officeState.allEmployees,
+            assignments = hkState.assignments,
+            attendanceSessions = officeState.allAttendance,
+            movementAlerts = masterState.movementAlerts,
+            nowMillis = officeState.nowMillis,
+            buildingFilter = selectedBuilding.takeUnless { it == "All Buildings" },
+            companyFilter = supervisor.companyName,
+            dailyRosters = masterState.dailyShiftRosters,
+            includeInactive = includeInactiveStaff
+        )
+    }
+
+    val activeMovementAlerts = remember(masterState.movementAlerts) {
+        masterState.movementAlerts.filter {
+            it.status in setOf(
+                MovementAlertStatus.MOVEMENT_ALERT,
+                MovementAlertStatus.ACKNOWLEDGED,
+                MovementAlertStatus.ESCALATED
+            )
+        }
+    }
+    val earlyLogoutNotifications = remember(masterState.notifications) {
+        masterState.notifications.filter {
+            it.targetRole == UserRole.SUPERVISOR &&
+                (it.title.contains("Early", ignoreCase = true) || it.message.contains("9h", ignoreCase = true))
+        }
+    }
+
+    // Battery alerts strictly scoped to this Supervisor's company and authorized staff
+    val supervisorBatteryAlerts = remember(batteryState.alerts, supervisor, staffPool) {
+        val authorizedStaffIds = staffPool.map { it.id }.toSet()
+        batteryState.alerts.filter { alert ->
+            val sameCompany = alert.companyId == supervisor.companyId ||
+                alert.companyName.equals(supervisor.companyName, ignoreCase = true)
+            val assignedMatch = alert.supervisorCode.isBlank() ||
+                alert.supervisorCode.equals(supervisor.employeeCode, ignoreCase = true) ||
+                alert.employeeId in authorizedStaffIds
+            sameCompany && assignedMatch
+        }
+    }
+    val activeBatteryAlerts = remember(supervisorBatteryAlerts) {
+        supervisorBatteryAlerts.filter { it.status == BatteryAlertStatus.ACTIVE }
+    }
+
+    // Handle notification tap deep-link directly to Staff Movement Alerts / corresponding staff details
+    LaunchedEffect(masterState.deepLinkMovementStaffId) {
+        val staffId = masterState.deepLinkMovementStaffId
+        if (!staffId.isNullOrBlank()) {
+            highlightedMovementStaffId = staffId
+            selectedTab = 2
+            masterOpsViewModel.clearDeepLinks()
+        }
     }
 
     Column(modifier = modifier.fillMaxSize()) {
-        TabRow(selectedTabIndex = selectedTab) {
+        // Dashboard-level active Movement Alert banner (visible across all tabs whenever an alert is active)
+        if (activeMovementAlerts.isNotEmpty() && selectedTab != 2) {
+            val topAlert = activeMovementAlerts.first()
+            Surface(
+                color = CrimsonSoft,
+                border = BorderStroke(1.dp, CrimsonAlert.copy(alpha = 0.55f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 6.dp)
+                    .testTag("supervisor_dashboard_movement_alert_banner"),
+                shape = RoundedCornerShape(12.dp)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.WarningAmber,
+                            contentDescription = "Active movement alert",
+                            tint = CrimsonAlert,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Column {
+                            Text(
+                                text = "STAFF MOVEMENT ALERT (${activeMovementAlerts.size})",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = CrimsonAlert
+                            )
+                            Text(
+                                text = "${topAlert.employeeName} (${topAlert.employeeCode}) • ${topAlert.floorName} ${topAlert.areaName} • ${topAlert.inactivityMinutes}m",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                    }
+                    TextButton(
+                        onClick = {
+                            highlightedMovementStaffId = topAlert.employeeId
+                            selectedTab = 2
+                        },
+                        modifier = Modifier.testTag("supervisor_banner_open_alerts_button")
+                    ) {
+                        Text("Review", color = CrimsonAlert, fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+        }
+
+        // Dashboard-level active Battery Alert banner for Supervisor
+        if (activeBatteryAlerts.isNotEmpty() && selectedTab != 7) {
+            val topBat = activeBatteryAlerts.first()
+            Surface(
+                color = AmberSoft,
+                border = BorderStroke(1.dp, AmberShift.copy(alpha = 0.6f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 4.dp)
+                    .testTag("supervisor_dashboard_battery_alert_banner"),
+                shape = RoundedCornerShape(12.dp)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.BatteryAlert,
+                            contentDescription = "Active battery alert",
+                            tint = CrimsonAlert,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Column {
+                            Text(
+                                text = "UNAUTHORIZED APP BATTERY ALERT (${activeBatteryAlerts.size})",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = CrimsonAlert
+                            )
+                            Text(
+                                text = "${topBat.employeeName} (${topBat.employeeCode}) • ${topBat.appName} • ${topBat.displayBatteryValue} (${topBat.foregroundMinutes}m)",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                    }
+                    TextButton(
+                        onClick = { selectedTab = 7 },
+                        modifier = Modifier.testTag("supervisor_banner_open_battery_alerts")
+                    ) {
+                        Text("Review", color = CrimsonAlert, fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+        }
+
+        ScrollableTabRow(
+            selectedTabIndex = selectedTab,
+            edgePadding = 8.dp
+        ) {
             Tab(
                 selected = selectedTab == 0,
                 onClick = { selectedTab = 0 },
+                text = { Text("Shift Roster") },
+                icon = { Icon(Icons.Outlined.Schedule, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                modifier = Modifier.testTag("supervisor_tab_roster")
+            )
+            Tab(
+                selected = selectedTab == 1,
+                onClick = { selectedTab = 1 },
+                text = { Text("Floor Staff Details") },
+                icon = { Icon(Icons.Outlined.Groups, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                modifier = Modifier.testTag("supervisor_tab_floor_staff_details")
+            )
+            Tab(
+                selected = selectedTab == 2,
+                onClick = { selectedTab = 2 },
+                text = {
+                    val badgeCount = activeMovementAlerts.size
+                    Text(if (badgeCount > 0) "Movement Alerts ($badgeCount)" else "Movement Alerts")
+                },
+                icon = { Icon(Icons.Outlined.DirectionsWalk, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                modifier = Modifier.testTag("supervisor_tab_movement_alerts")
+            )
+            Tab(
+                selected = selectedTab == 3,
+                onClick = { selectedTab = 3 },
+                text = { Text("Duty Photos") },
+                icon = { Icon(Icons.Outlined.PhotoCamera, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                modifier = Modifier.testTag("supervisor_tab_duty_photos")
+            )
+            Tab(
+                selected = selectedTab == 4,
+                onClick = { selectedTab = 4 },
                 text = { Text("Walkthrough") },
                 icon = { Icon(Icons.Outlined.ReportProblem, contentDescription = null, modifier = Modifier.size(18.dp)) },
                 modifier = Modifier.testTag("supervisor_tab_walkthrough")
             )
             Tab(
-                selected = selectedTab == 1,
-                onClick = { selectedTab = 1 },
+                selected = selectedTab == 5,
+                onClick = { selectedTab = 5 },
                 text = {
                     val verifyCount = hkState.complaints.count {
                         it.status == ComplaintStatus.VERIFICATION_PENDING || it.status == ComplaintStatus.COMPLETED
@@ -141,17 +410,107 @@ fun SupervisorDashboardScreen(
                 icon = { Icon(Icons.Outlined.FactCheck, contentDescription = null, modifier = Modifier.size(18.dp)) },
                 modifier = Modifier.testTag("supervisor_tab_verify")
             )
+            if (enterpriseViewModel != null) {
+                Tab(
+                    selected = selectedTab == 6,
+                    onClick = { selectedTab = 6 },
+                    text = { Text("Weekly Roster") },
+                    icon = { Icon(Icons.Outlined.CalendarMonth, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                    modifier = Modifier.testTag("supervisor_tab_weekly_roster")
+                )
+            }
             Tab(
-                selected = selectedTab == 2,
-                onClick = { selectedTab = 2 },
-                text = { Text("Floor Staff") },
-                icon = { Icon(Icons.Outlined.Groups, contentDescription = null, modifier = Modifier.size(18.dp)) },
-                modifier = Modifier.testTag("supervisor_tab_attendance")
+                selected = selectedTab == 7,
+                onClick = { selectedTab = 7 },
+                text = {
+                    val batCount = activeBatteryAlerts.size
+                    Text(if (batCount > 0) "Battery Alerts ($batCount)" else "Battery Alerts")
+                },
+                icon = { Icon(Icons.Outlined.BatteryAlert, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                modifier = Modifier.testTag("supervisor_tab_battery_alerts")
             )
         }
 
         when (selectedTab) {
-            0 -> SupervisorWalkthroughReportTab(
+            7 -> SupervisorBatteryAlertsTab(
+                supervisor = supervisor,
+                alerts = supervisorBatteryAlerts,
+                onAcknowledge = { alertId ->
+                    batteryViewModel?.updateAlertStatus(supervisor, alertId, BatteryAlertStatus.ACKNOWLEDGED)
+                },
+                onResolve = { alertId ->
+                    batteryViewModel?.updateAlertStatus(supervisor, alertId, BatteryAlertStatus.RESOLVED)
+                }
+            )
+
+            6 -> if (enterpriseViewModel != null) {
+                SupervisorWeeklyRosterScreen(
+                    actor = supervisor,
+                    officeState = officeState,
+                    enterpriseState = enterpriseState,
+                    enterpriseViewModel = enterpriseViewModel
+                )
+            }
+
+            0 -> SupervisorShiftRosterScreen(
+                supervisor = supervisor,
+                officeState = officeState,
+                masterState = masterState,
+                masterOpsViewModel = masterOpsViewModel
+            )
+
+            1 -> SupervisorFloorStaffDetailsScreen(
+                floorGroups = floorGroups,
+                buildings = buildings,
+                selectedBuilding = selectedBuilding,
+                onSelectBuilding = { selectedBuilding = it },
+                includeInactive = includeInactiveStaff,
+                onToggleIncludeInactive = { includeInactiveStaff = it },
+                focusedFloorName = focusedFloorName,
+                focusedStaffId = focusedStaffId,
+                onClearFocus = {
+                    focusedFloorName = null
+                    focusedStaffId = null
+                },
+                onInspectAlertStaff = { empId ->
+                    highlightedMovementStaffId = empId
+                    selectedTab = 2
+                },
+                onCallStaff = { phone, name ->
+                    val res = WorkAppLauncher.openPhoneDialer(context, phone, name)
+                    onShowMessage(
+                        res.fold(
+                            onSuccess = { "Opening dialer for $name ($phone)..." },
+                            onFailure = { it.message ?: "Unable to open phone dialer." }
+                        )
+                    )
+                }
+            )
+
+            2 -> SupervisorMovementAlertsScreen(
+                alerts = masterState.movementAlerts,
+                earlyLogoutNotifications = earlyLogoutNotifications,
+                highlightedStaffId = highlightedMovementStaffId,
+                onActOnAlert = { alertId, newStatus, remarks ->
+                    masterOpsViewModel.actOnMovementAlert(supervisor, alertId, newStatus, remarks)
+                },
+                onOpenStaffFloorDetails = { floorName, empId ->
+                    focusedFloorName = floorName
+                    focusedStaffId = empId
+                    selectedTab = 1
+                }
+            )
+
+            3 -> DutyPhotosPanel(
+                currentUser = supervisor,
+                modeConfig = modeState.modeConfig,
+                dutyPhotos = modeState.dutyPhotos,
+                allEmployees = officeState.allEmployees,
+                onDownloadPhotoToUri = onDownloadDutyPhoto,
+                onSharePhoto = onShareDutyPhoto
+            )
+
+            4 -> SupervisorWalkthroughReportTab(
                 supervisor = supervisor,
                 hkState = hkState,
                 staffPool = staffPool,
@@ -160,17 +519,12 @@ fun SupervisorDashboardScreen(
                 onShowMessage = onShowMessage
             )
 
-            1 -> SupervisorVerifyComplaintsTab(
+            else -> SupervisorVerifyComplaintsTab(
                 hkState = hkState,
                 staffPool = staffPool,
                 nowMillis = officeState.nowMillis,
                 onReviewComplaint = onReviewComplaint,
                 onReassignComplaint = onReassignComplaint
-            )
-
-            else -> SupervisorFloorAttendanceTab(
-                hkState = hkState,
-                onVerifyStaffPresence = onVerifyStaffPresence
             )
         }
     }
@@ -968,3 +1322,138 @@ fun ComplaintStatusBadge(status: String) {
     }
     StatusPill(label = ComplaintStatus.displayLabel(status).uppercase(), containerColor = bg, contentColor = fg)
 }
+
+@Composable
+private fun SupervisorBatteryAlertsTab(
+    supervisor: EmployeeEntity,
+    alerts: List<com.example.data.local.BatteryAlertEntity>,
+    onAcknowledge: (String) -> Unit,
+    onResolve: (String) -> Unit
+) {
+    val active = alerts.filter { it.status == BatteryAlertStatus.ACTIVE }
+    val history = alerts.filter { it.status != BatteryAlertStatus.ACTIVE }
+    val timeFmt = remember { SimpleDateFormat("dd MMM, hh:mm a", Locale.US) }
+
+    LazyColumn(
+        modifier = Modifier
+            .fillMaxSize()
+            .testTag("supervisor_battery_alerts_tab"),
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        item {
+            SectionHeader(
+                title = "Duty-Hours Battery Alerts (${active.size} Active)",
+                subtitle = "Scoped strictly to ${supervisor.companyName} authorized staff • Unauthorized apps exceeding thresholds during duty hours"
+            )
+        }
+
+        if (active.isEmpty()) {
+            item {
+                EmptyLedgerCard(
+                    icon = Icons.Outlined.CheckCircle,
+                    title = "No Active Battery Alerts",
+                    description = "You will be notified automatically if an assigned staff member uses an unauthorized app exceeding duty-hours battery or duration limits."
+                )
+            }
+        } else {
+            items(active, key = { "sup_bat_active_${it.id}" }) { alert ->
+                OfficeCard(borderColor = CrimsonAlert.copy(alpha = 0.5f)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "${alert.employeeName} (${alert.employeeCode})",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = "${alert.appName} • ${alert.displayBatteryValue} • Active ${alert.foregroundMinutes} min",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = CrimsonAlert
+                            )
+                        }
+                        StatusPill(
+                            label = "WARNING",
+                            containerColor = CrimsonSoft,
+                            contentColor = CrimsonAlert,
+                            leadingDot = true
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = alert.message,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = "Detected: ${timeFmt.format(Date(alert.createdAt))} • ${alert.buildingName} ${alert.floorName}".trim(),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(
+                            onClick = { onAcknowledge(alert.id) },
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(42.dp)
+                                .testTag("sup_ack_battery_${alert.id}")
+                        ) {
+                            Text("Acknowledge")
+                        }
+                        Button(
+                            onClick = { onResolve(alert.id) },
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(42.dp)
+                                .testTag("sup_resolve_battery_${alert.id}")
+                        ) {
+                            Text("Resolve")
+                        }
+                    }
+                }
+            }
+        }
+
+        if (history.isNotEmpty()) {
+            item {
+                SectionHeader(
+                    title = "Alert History (${history.size})",
+                    subtitle = "Previously acknowledged or resolved duty-hours battery alerts"
+                )
+            }
+            items(history, key = { "sup_bat_hist_${it.id}" }) { alert ->
+                OfficeCard {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "${alert.employeeName} (${alert.employeeCode}) • ${alert.appName}",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                text = "${alert.displayBatteryValue} • ${alert.foregroundMinutes} min • ${timeFmt.format(Date(alert.createdAt))}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        StatusPill(
+                            label = alert.status,
+                            containerColor = if (alert.status == BatteryAlertStatus.RESOLVED) EmeraldSoft else AmberSoft,
+                            contentColor = if (alert.status == BatteryAlertStatus.RESOLVED) EmeraldLive else AmberShift
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+

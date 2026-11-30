@@ -14,6 +14,7 @@ import android.provider.ContactsContract
 import android.provider.MediaStore
 import com.example.WorkLauncherActivity
 import com.example.data.local.AllowedAppEntity
+import com.example.data.local.DutyRestrictionPolicyEntity
 import com.example.data.local.WorkAppKey
 
 data class DpcPolicyState(
@@ -23,16 +24,25 @@ data class DpcPolicyState(
     val isLockTaskPermitted: Boolean = false,
     val isLockTaskActive: Boolean = false,
     val isDefaultHomeLauncher: Boolean = false,
+    val isSamsungDevice: Boolean = false,
+    val isSamsungKnoxFrameworkPresent: Boolean = false,
+    val isStatusBarDisabled: Boolean = false,
+    val isKeyguardNotificationsBlocked: Boolean = false,
+    val isUninstallBlocked: Boolean = false,
+    val isClockTamperProtected: Boolean = false,
+    val activeUserRestrictionsCount: Int = 0,
     val resolvedApprovedPackages: List<String> = emptyList(),
     val blockedPackagesCount: Int = 0,
-    val provisioningCommand: String = ""
+    val provisioningCommand: String = "",
+    val capabilitySummary: String = ""
 ) {
     val dpcModeLabel: String
         get() = when {
-            isDeviceOwner -> "DEVICE OWNER (FULL DPC)"
-            isProfileOwner -> "PROFILE OWNER (WORK DPC)"
-            isDeviceAdminActive -> "DEVICE ADMIN"
-            else -> "BYOD KIOSK FALLBACK"
+            isDeviceOwner && isSamsungKnoxFrameworkPresent -> "DEVICE OWNER + KNOX READY"
+            isDeviceOwner -> "ANDROID ENTERPRISE DEVICE OWNER"
+            isProfileOwner -> "WORK PROFILE OWNER (DPC)"
+            isDeviceAdminActive -> "DEVICE ADMIN (LIMITED)"
+            else -> "PERSONAL BYOD (APP-LEVEL GUARD)"
         }
 
     val hasFullKioskAuthority: Boolean
@@ -40,30 +50,50 @@ data class DpcPolicyState(
 }
 
 /**
- * Real Android Enterprise Device Policy Controller (DPC) enforcement engine for KV Workplace.
+ * Real Android Enterprise Device Policy Controller (DPC) & Samsung Knox-aware enforcement engine
+ * for KV Workplace Duty Hours Phone Restrictions.
  *
- * When provisioned as Device Owner (or Profile Owner), enforces OS-level restrictions:
- *  - Persistent preferred HOME activity bound to WorkLauncherActivity (blocks system home screen)
- *  - Dynamic Lock Task package allowlist (`setLockTaskPackages`) synced to Admin-approved corporate apps
- *  - Active package suspension (`setPackagesSuspended`) blocking YouTube, Instagram, Chrome, social & media apps
- *  - Lock Task features lockdown (`LOCK_TASK_FEATURE_SYSTEM_INFO` only; Home/Recents/Notifications blocked)
- *  - Status bar & quick settings disabled (`setStatusBarDisabled`) during active work session
- *  - Safe boot / add user / physical media restrictions during locked session
+ * When provisioned as Company-Owned Android Enterprise Device Owner (Dedicated Device):
+ *  - Binds WorkLauncherActivity as persistent preferred HOME screen (blocks system home escape)
+ *  - Locks Lock Task features to `LOCK_TASK_FEATURE_SYSTEM_INFO` only (blocks Home, Recents, Notifications, Global Actions)
+ *  - Disables notification panel & Quick Settings shade (`setStatusBarDisabled(true)`)
+ *  - Blocks lock-screen notification shortcuts (`setKeyguardDisabledFeatures(KEYGUARD_DISABLE_UNREDACTED_NOTIFICATIONS)`)
+ *  - Suspends Android Settings, Play Store, browsers, YouTube, Instagram & social/media apps (`setPackagesSuspended`)
+ *  - Prevents uninstalling KV Workplace (`setUninstallBlocked`), clearing app data/cache/force-stop (`DISALLOW_APPS_CONTROL`),
+ *    and system date/time tampering (`DISALLOW_CONFIG_DATE_TIME` + `setAutoTimeEnabled`)
+ *  - Blocks safe boot, adding users, physical USB media, floating windows (`DISALLOW_CREATE_WINDOWS`), and unknown installs
+ *  - Always preserves Android Telecom & Emergency Dialer packages so emergency calls remain accessible
  *
- * On Staff Logout, cleanly unsuspends all personal apps, clears restrictions, and restores the system home screen.
+ * On personal BYOD devices without Device Owner provisioning:
+ *  - Honestly reports personal-device Android OS boundaries (cannot silently block system notification shade,
+ *    uninstall, or system Airplane Mode / Mobile Data without Device Owner or Samsung Knox MDM enrollment)
+ *  - Applies Screen Pinning / Default Home Launcher guard, monotonic clock-tamper detection, and in-app navigation locks.
  */
 object KvDevicePolicyController {
 
     /**
-     * High-risk consumer/social/media packages actively suspended via DPC `setPackagesSuspended`
-     * during staff shifts (Chrome is also suspended unless Admin explicitly enables Browser).
+     * Unauthorized consumer, social, browser, app-store, and settings packages suspended via DPC
+     * `setPackagesSuspended` during Duty Mode (unless explicitly whitelisted by Admin).
      */
     val BLOCKED_CONSUMER_PACKAGES = listOf(
-        "com.google.android.youtube",
-        "com.google.android.apps.youtube.music",
-        "com.instagram.android",
+        // System Settings & App Stores
+        "com.android.settings",
+        "com.samsung.android.settings",
+        "com.android.vending",
+        "com.sec.android.app.samsungapps",
+        // Browsers
         "com.android.chrome",
         "com.chrome.beta",
+        "com.sec.android.app.sbrowser",
+        "org.mozilla.firefox",
+        "com.opera.browser",
+        "com.microsoft.emmx",
+        "com.brave.browser",
+        // Video, Social & Messaging
+        "com.google.android.youtube",
+        "com.google.android.apps.youtube.music",
+        "com.google.android.apps.youtube.kids",
+        "com.instagram.android",
         "com.facebook.katana",
         "com.facebook.orca",
         "com.zhiliaoapp.musically",
@@ -75,13 +105,49 @@ object KvDevicePolicyController {
         "com.netflix.mediaclient",
         "com.reddit.frontpage",
         "com.spotify.music",
-        "com.android.vending"
+        "com.pinterest",
+        "com.discord",
+        "com.linkedin.android"
     )
 
-    private val kioskUserRestrictions = listOf(
+    /**
+     * Essential emergency & telecom packages kept accessible so emergency calling is never disabled.
+     */
+    val EMERGENCY_TELECOM_PACKAGES = listOf(
+        "com.android.phone",
+        "com.android.server.telecom",
+        "com.android.incallui",
+        "com.samsung.android.incallui",
+        "com.android.emergency",
+        "com.google.android.dialer",
+        "com.samsung.android.dialer"
+    )
+
+    private fun buildKioskUserRestrictions(policy: DutyRestrictionPolicyEntity): List<String> {
+        val list = mutableListOf(
+            UserManager.DISALLOW_SAFE_BOOT,
+            UserManager.DISALLOW_ADD_USER,
+            UserManager.DISALLOW_MOUNT_PHYSICAL_MEDIA,
+            UserManager.DISALLOW_APPS_CONTROL,
+            UserManager.DISALLOW_UNINSTALL_APPS,
+            UserManager.DISALLOW_INSTALL_UNKNOWN_SOURCES,
+            UserManager.DISALLOW_CREATE_WINDOWS
+        )
+        if (policy.blockClockTampering) {
+            list.add(UserManager.DISALLOW_CONFIG_DATE_TIME)
+        }
+        return list
+    }
+
+    private val allManagedUserRestrictions = listOf(
         UserManager.DISALLOW_SAFE_BOOT,
         UserManager.DISALLOW_ADD_USER,
-        UserManager.DISALLOW_MOUNT_PHYSICAL_MEDIA
+        UserManager.DISALLOW_MOUNT_PHYSICAL_MEDIA,
+        UserManager.DISALLOW_APPS_CONTROL,
+        UserManager.DISALLOW_UNINSTALL_APPS,
+        UserManager.DISALLOW_INSTALL_UNKNOWN_SOURCES,
+        UserManager.DISALLOW_CREATE_WINDOWS,
+        UserManager.DISALLOW_CONFIG_DATE_TIME
     )
 
     private fun dpm(context: Context): DevicePolicyManager? =
@@ -93,6 +159,18 @@ object KvDevicePolicyController {
     private fun workLauncherComponent(context: Context): ComponentName =
         ComponentName(context.applicationContext, WorkLauncherActivity::class.java)
 
+    fun isSamsungHardware(): Boolean =
+        Build.MANUFACTURER.equals("samsung", ignoreCase = true) ||
+            Build.BRAND.equals("samsung", ignoreCase = true)
+
+    fun isSamsungKnoxFrameworkAvailable(): Boolean {
+        if (!isSamsungHardware()) return false
+        return runCatching {
+            Class.forName("com.samsung.android.knox.EnterpriseDeviceManager")
+            true
+        }.getOrDefault(false)
+    }
+
     fun getProvisioningCommand(context: Context): String {
         val pkg = context.packageName
         val receiver = KvDeviceAdminReceiver::class.java.name
@@ -101,7 +179,8 @@ object KvDevicePolicyController {
 
     fun inspectState(
         context: Context,
-        allowedApps: List<AllowedAppEntity> = emptyList()
+        allowedApps: List<AllowedAppEntity> = emptyList(),
+        policy: DutyRestrictionPolicyEntity = DutyRestrictionPolicyEntity()
     ): DpcPolicyState {
         val manager = dpm(context)
         val admin = adminComponent(context)
@@ -109,8 +188,27 @@ object KvDevicePolicyController {
         val isProfileOwner = runCatching { manager?.isProfileOwnerApp(context.packageName) == true }.getOrDefault(false)
         val isAdminActive = runCatching { manager?.isAdminActive(admin) == true }.getOrDefault(false)
         val isLockTaskPermitted = runCatching { manager?.isLockTaskPermitted(context.packageName) == true }.getOrDefault(false)
-        val approved = resolveApprovedPackages(context, allowedApps)
-        val blocked = computePackagesToSuspend(approved)
+        val isSamsung = isSamsungHardware()
+        val isKnoxPresent = isSamsungKnoxFrameworkAvailable()
+        val approved = resolveApprovedPackages(context, allowedApps, policy)
+        val blocked = computePackagesToSuspend(approved, policy)
+        val uninstallBlocked = if (isDeviceOwner) {
+            runCatching { manager?.isUninstallBlocked(admin, context.packageName) == true }.getOrDefault(false)
+        } else {
+            false
+        }
+        val restrictionsList = buildKioskUserRestrictions(policy)
+
+        val capabilitySummary = when {
+            isDeviceOwner && isKnoxPresent ->
+                "Company-Owned Device Owner + Samsung Knox detected. Full OS lockdown active: notification shade, Quick Settings, Recents, Settings, unauthorized apps, uninstall, clear-data, and clock tampering are enforced at the OS level."
+            isDeviceOwner ->
+                "Android Enterprise Device Owner active. Full OS lockdown active: notification panel, Quick Settings, Recents, Settings, unauthorized apps, uninstall, clear-data, and date/time tampering are blocked."
+            isProfileOwner ->
+                "Work Profile Owner active. Work apps are isolated and Lock Task allowlist is managed; full status-bar and device-wide Quick Settings lockdown requires Dedicated Device Owner provisioning."
+            else ->
+                "Personal BYOD device (non-Device Owner). App-level Duty Mode guard, Screen Pinning, monotonic shift-lock timer, and Essential Phone Controls are active. OS-level notification shade blocking, Settings lockdown, and silent Mobile Data/Airplane Mode control require a company-owned Android Enterprise Device Owner or Samsung Knox enrolled device."
+        }
 
         return DpcPolicyState(
             isDeviceOwner = isDeviceOwner,
@@ -119,9 +217,17 @@ object KvDevicePolicyController {
             isLockTaskPermitted = isLockTaskPermitted,
             isLockTaskActive = KioskLauncherController.isLockTaskActive(context),
             isDefaultHomeLauncher = KioskLauncherController.isDefaultHomeLauncher(context),
+            isSamsungDevice = isSamsung,
+            isSamsungKnoxFrameworkPresent = isKnoxPresent,
+            isStatusBarDisabled = isDeviceOwner && policy.restrictionsEnabled && policy.blockNotificationShade,
+            isKeyguardNotificationsBlocked = isDeviceOwner && policy.restrictionsEnabled && policy.blockNotificationShade,
+            isUninstallBlocked = uninstallBlocked,
+            isClockTamperProtected = policy.blockClockTampering,
+            activeUserRestrictionsCount = if (isDeviceOwner && policy.restrictionsEnabled) restrictionsList.size else 0,
             resolvedApprovedPackages = approved,
             blockedPackagesCount = blocked.size,
-            provisioningCommand = getProvisioningCommand(context)
+            provisioningCommand = getProvisioningCommand(context),
+            capabilitySummary = capabilitySummary
         )
     }
 
@@ -130,20 +236,26 @@ object KvDevicePolicyController {
             putExtra(DevicePolicyManager.EXTRA_DEVICE_ADMIN, adminComponent(context))
             putExtra(
                 DevicePolicyManager.EXTRA_ADD_EXPLANATION,
-                "Enable KV Workplace Device Policy Controller to restrict access to the system home screen and allow only approved corporate apps until staff logout."
+                "Enable KV Workplace Device Policy Controller to enforce Duty Hours phone restrictions and allow only approved work apps until authorized shift logout."
             )
         }
     }
 
     /**
-     * Resolves concrete Android package names for KV Workplace plus every Admin-enabled corporate app.
+     * Resolves concrete Android package names for KV Workplace, every Admin-enabled corporate app,
+     * and emergency telecom packages so emergency calling is never disabled.
      */
     fun resolveApprovedPackages(
         context: Context,
-        allowedApps: List<AllowedAppEntity>
+        allowedApps: List<AllowedAppEntity>,
+        policy: DutyRestrictionPolicyEntity = DutyRestrictionPolicyEntity()
     ): List<String> {
         val pm = context.packageManager
         val packages = linkedSetOf(context.packageName)
+
+        if (policy.allowEmergencyCalls) {
+            packages.addAll(EMERGENCY_TELECOM_PACKAGES)
+        }
 
         allowedApps.filter { it.isEnabled }.forEach { app ->
             if (app.packageName.isNotBlank()) {
@@ -159,27 +271,35 @@ object KvDevicePolicyController {
                     packages.add(pkg)
                 }
             }
-            // When Phone/Call is approved, include Android Telecom in-call UI so calls work inside Lock Task
             if (app.appKey == WorkAppKey.CALL) {
-                packages.add("com.android.server.telecom")
-                packages.add("com.android.incallui")
+                packages.addAll(EMERGENCY_TELECOM_PACKAGES)
             }
         }
         return packages.toList()
     }
 
-    private fun computePackagesToSuspend(approvedPackages: List<String>): List<String> {
+    fun computePackagesToSuspend(
+        approvedPackages: List<String>,
+        policy: DutyRestrictionPolicyEntity = DutyRestrictionPolicyEntity()
+    ): List<String> {
         val allowedSet = approvedPackages.toSet()
-        return BLOCKED_CONSUMER_PACKAGES.filterNot { it in allowedSet }
+        return BLOCKED_CONSUMER_PACKAGES.filter { pkg ->
+            if (pkg in allowedSet) return@filter false
+            if (!policy.blockSettingsApp && (pkg == "com.android.settings" || pkg == "com.samsung.android.settings")) {
+                return@filter false
+            }
+            true
+        }
     }
 
     /**
-     * Updates the OS Lock Task package allowlist and suspended consumer apps immediately
-     * when Admin toggles any app ON/OFF.
+     * Updates the OS Lock Task package allowlist and suspended unauthorized apps immediately
+     * when Admin toggles any app or Duty Restriction policy option.
      */
     fun syncLockTaskAllowlist(
         context: Context,
-        allowedApps: List<AllowedAppEntity>
+        allowedApps: List<AllowedAppEntity>,
+        policy: DutyRestrictionPolicyEntity = DutyRestrictionPolicyEntity()
     ): Boolean {
         val manager = dpm(context) ?: return false
         val admin = adminComponent(context)
@@ -187,9 +307,9 @@ object KvDevicePolicyController {
         val isProfileOwner = runCatching { manager.isProfileOwnerApp(context.packageName) }.getOrDefault(false)
         if (!isDeviceOwner && !isProfileOwner) return false
 
-        val approved = resolveApprovedPackages(context, allowedApps)
-        val toSuspend = computePackagesToSuspend(approved)
-        val toUnsuspend = BLOCKED_CONSUMER_PACKAGES.filter { it in approved }
+        val approved = resolveApprovedPackages(context, allowedApps, policy)
+        val toSuspend = computePackagesToSuspend(approved, policy)
+        val toUnsuspend = BLOCKED_CONSUMER_PACKAGES.filterNot { it in toSuspend }
 
         return runCatching {
             manager.setLockTaskPackages(admin, approved.toTypedArray())
@@ -204,25 +324,51 @@ object KvDevicePolicyController {
     }
 
     /**
-     * Enforces full DPC kiosk lockdown upon Staff Login:
-     * restricts system home screen, suspends YouTube/Instagram/Chrome/social apps,
-     * disables status bar/recents escape, whitelists ONLY approved corporate apps,
-     * and enters Android Lock Task Mode.
+     * Context-only Device Owner enforcement used by BootRecoveryReceiver immediately after reboot
+     * so restrictions are re-applied before the user can interact with the launcher or Settings.
+     */
+    fun reapplyPersistentDeviceOwnerPolicy(
+        context: Context,
+        allowedApps: List<AllowedAppEntity>,
+        policy: DutyRestrictionPolicyEntity
+    ): DpcPolicyState {
+        KioskLauncherController.enableHomeLauncherComponent(context)
+        applyDevicePolicyCore(context, allowedApps, policy)
+        return inspectState(context, allowedApps, policy)
+    }
+
+    /**
+     * Enforces full DPC Duty Mode lockdown upon Staff Login / Duty Mode activation.
      */
     fun enforceKioskPolicy(
         activity: Activity,
-        allowedApps: List<AllowedAppEntity>
+        allowedApps: List<AllowedAppEntity>,
+        policy: DutyRestrictionPolicyEntity = DutyRestrictionPolicyEntity()
     ): DpcPolicyState {
         KioskLauncherController.enableHomeLauncherComponent(activity)
+        applyDevicePolicyCore(activity, allowedApps, policy)
 
         val manager = dpm(activity)
-        val admin = adminComponent(activity)
-        val isDeviceOwner = runCatching { manager?.isDeviceOwnerApp(activity.packageName) == true }.getOrDefault(false)
-        val isProfileOwner = runCatching { manager?.isProfileOwnerApp(activity.packageName) == true }.getOrDefault(false)
+        if (manager != null && runCatching { manager.isLockTaskPermitted(activity.packageName) }.getOrDefault(false)) {
+            KioskLauncherController.startKioskLockTask(activity)
+        }
 
-        if (manager != null && (isDeviceOwner || isProfileOwner)) {
-            val approved = resolveApprovedPackages(activity, allowedApps)
-            val toSuspend = computePackagesToSuspend(approved)
+        return inspectState(activity, allowedApps, policy)
+    }
+
+    private fun applyDevicePolicyCore(
+        context: Context,
+        allowedApps: List<AllowedAppEntity>,
+        policy: DutyRestrictionPolicyEntity
+    ) {
+        val manager = dpm(context) ?: return
+        val admin = adminComponent(context)
+        val isDeviceOwner = runCatching { manager.isDeviceOwnerApp(context.packageName) }.getOrDefault(false)
+        val isProfileOwner = runCatching { manager.isProfileOwnerApp(context.packageName) }.getOrDefault(false)
+
+        if (isDeviceOwner || isProfileOwner) {
+            val approved = resolveApprovedPackages(context, allowedApps, policy)
+            val toSuspend = computePackagesToSuspend(approved, policy)
 
             runCatching {
                 manager.setLockTaskPackages(admin, approved.toTypedArray())
@@ -234,43 +380,61 @@ object KvDevicePolicyController {
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 runCatching {
-                    // Only show basic clock/battery info; block Home, Overview/Recents, Notifications, Global Actions
-                    manager.setLockTaskFeatures(admin, DevicePolicyManager.LOCK_TASK_FEATURE_SYSTEM_INFO)
+                    // System info only: blocks Home, Overview/Recents, Notification panel, and Global Actions
+                    val features = if (policy.blockNotificationShade && policy.blockRecentApps) {
+                        DevicePolicyManager.LOCK_TASK_FEATURE_SYSTEM_INFO
+                    } else if (policy.blockRecentApps) {
+                        DevicePolicyManager.LOCK_TASK_FEATURE_SYSTEM_INFO or
+                            DevicePolicyManager.LOCK_TASK_FEATURE_NOTIFICATIONS
+                    } else {
+                        DevicePolicyManager.LOCK_TASK_FEATURE_SYSTEM_INFO or
+                            DevicePolicyManager.LOCK_TASK_FEATURE_OVERVIEW
+                    }
+                    manager.setLockTaskFeatures(admin, features)
                 }
             }
         }
 
-        if (manager != null && isDeviceOwner) {
-            // Bind WorkLauncherActivity as persistent preferred HOME screen (blocks system home screen)
+        if (isDeviceOwner) {
             val homeFilter = IntentFilter(Intent.ACTION_MAIN).apply {
                 addCategory(Intent.CATEGORY_HOME)
                 addCategory(Intent.CATEGORY_DEFAULT)
             }
             runCatching {
-                manager.addPersistentPreferredActivity(admin, homeFilter, workLauncherComponent(activity))
+                manager.addPersistentPreferredActivity(admin, homeFilter, workLauncherComponent(context))
             }
             runCatching {
-                manager.setStatusBarDisabled(admin, true)
+                manager.setStatusBarDisabled(admin, policy.blockNotificationShade)
             }
-            kioskUserRestrictions.forEach { restriction ->
+            runCatching {
+                // Prevent opening apps through lock-screen notifications during Duty Mode
+                val keyguardFlags = if (policy.blockNotificationShade) {
+                    DevicePolicyManager.KEYGUARD_DISABLE_UNREDACTED_NOTIFICATIONS
+                } else {
+                    DevicePolicyManager.KEYGUARD_DISABLE_FEATURES_NONE
+                }
+                manager.setKeyguardDisabledFeatures(admin, keyguardFlags)
+            }
+            runCatching {
+                manager.setUninstallBlocked(admin, context.packageName, true)
+            }
+            if (policy.blockClockTampering && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                runCatching { manager.setAutoTimeEnabled(admin, true) }
+            }
+            buildKioskUserRestrictions(policy).forEach { restriction ->
                 runCatching { manager.addUserRestriction(admin, restriction) }
             }
         }
-
-        // Engage true OS Lock Task Mode automatically when DPC permits it
-        if (manager != null && runCatching { manager.isLockTaskPermitted(activity.packageName) }.getOrDefault(false)) {
-            KioskLauncherController.startKioskLockTask(activity)
-        }
-
-        return inspectState(activity, allowedApps)
     }
 
     /**
-     * Reverses all DPC kiosk restrictions cleanly upon Staff Logout:
-     * unsuspends personal apps (YouTube, Instagram, Chrome, etc.), unlocks status bar,
-     * clears persistent home binding, exits Lock Task Mode, and restores normal system Home screen.
+     * Reverses all DPC Duty Mode restrictions cleanly upon authorized Shift Logout,
+     * Admin Emergency Unlock (local or remote), or Festival Mode release (with `exitToLogin = false`).
      */
-    fun releaseKioskPolicy(activity: Activity) {
+    fun releaseKioskPolicy(
+        activity: Activity,
+        exitToLogin: Boolean = true
+    ) {
         KioskLauncherController.stopKioskLockTask(activity)
 
         val manager = dpm(activity)
@@ -294,12 +458,20 @@ object KvDevicePolicyController {
             runCatching {
                 manager.setStatusBarDisabled(admin, false)
             }
-            kioskUserRestrictions.forEach { restriction ->
+            runCatching {
+                manager.setKeyguardDisabledFeatures(admin, DevicePolicyManager.KEYGUARD_DISABLE_FEATURES_NONE)
+            }
+            runCatching {
+                manager.setUninstallBlocked(admin, activity.packageName, false)
+            }
+            allManagedUserRestrictions.forEach { restriction ->
                 runCatching { manager.clearUserRestriction(admin, restriction) }
             }
         }
 
-        KioskLauncherController.exitWorkLauncherToLogin(activity)
+        if (exitToLogin) {
+            KioskLauncherController.exitWorkLauncherToLogin(activity)
+        }
     }
 
     private fun probeIntentsForAppKey(appKey: String): List<Intent> = when (appKey) {

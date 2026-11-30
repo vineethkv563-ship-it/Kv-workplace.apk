@@ -10,13 +10,58 @@ import retrofit2.converter.moshi.MoshiConverterFactory
 import retrofit2.http.Body
 import retrofit2.http.GET
 import retrofit2.http.Header
+import retrofit2.http.PATCH
 import retrofit2.http.POST
+import retrofit2.http.Path
+import retrofit2.http.Query
 import java.util.concurrent.TimeUnit
 
 interface OfficeOsApiService {
 
     @GET("api/v1/health")
     suspend fun checkHealth(): Response<HealthResponseDto>
+
+    @POST("api/v1/company/verify")
+    suspend fun verifyCompanyCode(
+        @Body request: CompanyVerifyRequestDto
+    ): Response<CompanyVerifyResponseDto>
+
+    @GET("api/v1/company/status/{companyCode}")
+    suspend fun getCompanyStatus(
+        @Path("companyCode") companyCode: String
+    ): Response<CompanyStatusResponseDto>
+
+    @POST("api/v1/company/device-register")
+    suspend fun registerCompanyDevice(
+        @Body request: CompanyDeviceRegisterRequestDto,
+        @Header("Authorization") bearerToken: String? = null
+    ): Response<CompanyDeviceRegisterResponseDto>
+
+    @GET("api/v1/admin/organizations")
+    suspend fun listAdminOrganizations(
+        @Header("Authorization") bearerToken: String
+    ): Response<AdminOrganizationsListResponseDto>
+
+    @POST("api/v1/admin/organizations")
+    suspend fun createAdminOrganization(
+        @Header("Authorization") bearerToken: String,
+        @Body request: CreateAdminOrganizationRequestDto
+    ): Response<AdminOrganizationMutationResponseDto>
+
+    @PATCH("api/v1/admin/organizations/{companyId}/status")
+    suspend fun toggleAdminOrganizationStatus(
+        @Header("Authorization") bearerToken: String,
+        @Path("companyId") companyId: String,
+        @Body request: ToggleOrganizationStatusRequestDto
+    ): Response<AdminOrganizationMutationResponseDto>
+
+    @GET("api/v1/app/version-check")
+    suspend fun checkAppVersion(
+        @Query("currentVersion") currentVersion: String,
+        @Query("deviceModel") deviceModel: String,
+        @Query("androidVersion") androidVersion: String,
+        @Header("Authorization") bearerToken: String? = null
+    ): Response<AppVersionCheckResponseDto>
 
     @POST("api/v1/auth/login")
     suspend fun login(@Body request: LoginRequestDto): Response<LoginResponseDto>

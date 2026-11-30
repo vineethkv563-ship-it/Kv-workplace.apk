@@ -149,11 +149,78 @@ class HousekeepingViewModel(
         }
     }
 
+    fun assignStaffToFloorArea(
+        actorCode: String,
+        actorRole: String,
+        building: String,
+        floorName: String,
+        areaName: String,
+        employeeId: String,
+        scheduleType: String,
+        shiftName: String,
+        replaceExisting: Boolean,
+        reason: String
+    ) {
+        viewModelScope.launch {
+            val res = repository.assignStaffToDynamicFloorArea(
+                actorCode = actorCode,
+                actorRole = actorRole,
+                building = building,
+                floorName = floorName,
+                areaName = areaName,
+                employeeId = employeeId,
+                scheduleType = scheduleType,
+                shiftName = shiftName,
+                replaceExisting = replaceExisting,
+                reason = reason
+            )
+            transient.value = transient.value.copy(
+                statusBanner = res.fold(
+                    onSuccess = {
+                        "Assigned ${it.employeeCode} (${it.employeeName}) to ${it.floorName} • ${it.areaName}. Synced to Supervisor & Complaints."
+                    },
+                    onFailure = { it.message ?: "Failed to assign staff to floor area." }
+                )
+            )
+        }
+    }
+
+    fun transferFloorAssignment(
+        actorCode: String,
+        actorRole: String,
+        assignment: FloorAssignmentEntity,
+        targetFloorName: String,
+        targetAreaName: String,
+        reason: String
+    ) {
+        viewModelScope.launch {
+            val res = repository.transferStaffFloorAssignment(
+                actorCode = actorCode,
+                actorRole = actorRole,
+                existingAssignment = assignment,
+                targetFloorName = targetFloorName,
+                targetAreaName = targetAreaName,
+                reason = reason
+            )
+            transient.value = transient.value.copy(
+                statusBanner = res.fold(
+                    onSuccess = {
+                        "Transferred ${it.employeeCode} to ${it.floorName} • ${it.areaName}. History recorded."
+                    },
+                    onFailure = { it.message ?: "Floor transfer failed." }
+                )
+            )
+        }
+    }
+
     fun unassign(actorCode: String, actorRole: String, assignment: FloorAssignmentEntity) {
         viewModelScope.launch {
-            repository.unassignFloorAssignment(actorCode, actorRole, assignment)
+            val res = repository.unassignFloorAssignment(actorCode, actorRole, assignment)
             transient.value = transient.value.copy(
-                statusBanner = "Removed ${assignment.employeeCode} from ${assignment.floorName} • ${assignment.areaName}."
+                statusBanner = res.fold(
+                    onSuccess = { "Removed ${assignment.employeeCode} from ${assignment.floorName} • ${assignment.areaName}." },
+                    onFailure = { it.message ?: "Unable to remove assignment." }
+                )
             )
         }
     }
