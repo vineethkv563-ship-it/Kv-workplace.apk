@@ -1,0 +1,375 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // 1. Global Safety Net (Default Deny Everything)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // 2. Reusable Zero-Trust Primitives
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    // Bootstrapped Super Admin (requires verified email claim)
+    function isBootstrappedSuperAdmin() {
+      return isSignedIn() &&
+             ('email' in request.auth.token) &&
+             ('email_verified' in request.auth.token) &&
+             request.auth.token.email == 'vineethkv563@gmail.com' &&
+             request.auth.token.email_verified == true;
+    }
+
+    // Relational Parent-Gate Helpers (used ONLY in get/create/update/delete, NEVER in list)
+    function companyExists(companyId) {
+      return exists(/databases/$(database)/documents/companies/$(companyId));
+    }
+
+    function isCompanyOwner(companyId) {
+      return companyExists(companyId) &&
+             get(/databases/$(database)/documents/companies/$(companyId)).data.ownerUid == request.auth.uid;
+    }
+
+    function isCompanyMember(companyId) {
+      return exists(/databases/$(database)/documents/companies/$(companyId)/members/$(request.auth.uid));
+    }
+
+    function isCompanyAdmin(companyId) {
+      return isBootstrappedSuperAdmin() ||
+             isCompanyOwner(companyId) ||
+             (isCompanyMember(companyId) &&
+              get(/databases/$(database)/documents/companies/$(companyId)/members/$(request.auth.uid)).data.syncRole == 'ADMIN');
+    }
+
+    // 3. Entity Validation Blueprints (Anti-Update-Gap)
+
+    function isValidUserSyncProfile(data, userId) {
+      return data.userId is string && data.userId == userId && isValidId(data.userId) &&
+             data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120 &&
+             data.activeCompanyId is string && isValidId(data.activeCompanyId) &&
+             data.activeCompanyCode is string && data.activeCompanyCode.size() >= 2 && data.activeCompanyCode.size() <= 40 &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidCompanyCodeLookup(data) {
+      return data.companyId is string && isValidId(data.companyId) &&
+             data.companyName is string && data.companyName.size() >= 2 && data.companyName.size() <= 120 &&
+             data.companyStatus is string && data.companyStatus in ['ACTIVE', 'INACTIVE', 'SUSPENDED'] &&
+             data.ownerUid is string && isValidId(data.ownerUid) &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidCompanyWorkspace(data) {
+      return data.companyCode is string && data.companyCode.size() >= 2 && data.companyCode.size() <= 40 &&
+             data.companyName is string && data.companyName.size() >= 2 && data.companyName.size() <= 120 &&
+             data.companyStatus is string && data.companyStatus in ['ACTIVE', 'INACTIVE', 'SUSPENDED'] &&
+             data.ownerUid is string && isValidId(data.ownerUid) &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidCompanyMember(data, companyId, memberUid) {
+      return data.userId is string && data.userId == memberUid && isValidId(data.userId) &&
+             data.companyId is string && data.companyId == companyId && isValidId(data.companyId) &&
+             data.companyCode is string && data.companyCode.size() >= 2 && data.companyCode.size() <= 40 &&
+             data.syncRole is string && data.syncRole in ['MEMBER', 'ADMIN'] &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidSupervisorSyncState(data, companyId) {
+      return data.companyId is string && data.companyId == companyId && isValidId(data.companyId) &&
+             data.records is list && data.records.size() <= 100 &&
+             (data.records.size() == 0 || data.records[0] is map) &&
+             data.revision is int && data.revision >= 1 && data.revision <= 1000000000 &&
+             data.updatedByCode is string && data.updatedByCode.size() >= 1 && data.updatedByCode.size() <= 60 &&
+             data.updatedByUid is string && data.updatedByUid == request.auth.uid && isValidId(data.updatedByUid) &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidWorkplaceThemeSyncState(data, companyId) {
+      return data.companyId is string && data.companyId == companyId && isValidId(data.companyId) &&
+             data.companyName is string && data.companyName.size() >= 1 && data.companyName.size() <= 120 &&
+             data.activeMode is string && data.activeMode in ['DUTY', 'FESTIVAL'] &&
+             data.supervisorDutyPhotoAccess is bool &&
+             data.festivalEventTitle is string && data.festivalEventTitle.size() <= 120 &&
+             data.festivalThemeKey is string && data.festivalThemeKey.size() >= 1 && data.festivalThemeKey.size() <= 60 &&
+             data.updatedByCode is string && data.updatedByCode.size() >= 1 && data.updatedByCode.size() <= 60 &&
+             data.updatedByName is string && data.updatedByName.size() >= 1 && data.updatedByName.size() <= 120 &&
+             data.updatedByUid is string && data.updatedByUid == request.auth.uid && isValidId(data.updatedByUid) &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidGeofenceSyncState(data, companyId) {
+      return data.companyId is string && data.companyId == companyId && isValidId(data.companyId) &&
+             data.siteId is string && isValidId(data.siteId) &&
+             data.name is string && data.name.size() >= 1 && data.name.size() <= 120 &&
+             data.address is string && data.address.size() <= 240 &&
+             data.latitude is number && data.latitude >= -90 && data.latitude <= 90 &&
+             data.longitude is number && data.longitude >= -180 && data.longitude <= 180 &&
+             data.radiusMeters is number && data.radiusMeters >= 20 && data.radiusMeters <= 25000 &&
+             data.active is bool &&
+             data.maxAccuracyMeters is number && data.maxAccuracyMeters >= 10 && data.maxAccuracyMeters <= 500 &&
+             data.blockMockLocations is bool &&
+             data.enforceOnShiftLogin is bool &&
+             data.updatedByCode is string && data.updatedByCode.size() >= 1 && data.updatedByCode.size() <= 60 &&
+             data.updatedByUid is string && data.updatedByUid == request.auth.uid && isValidId(data.updatedByUid) &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidDirectorySyncState(data, companyId) {
+      return data.companyId is string && data.companyId == companyId && isValidId(data.companyId) &&
+             data.records is list && data.records.size() <= 250 &&
+             (data.records.size() == 0 || data.records[0] is map) &&
+             data.revision is int && data.revision >= 1 && data.revision <= 1000000000 &&
+             data.updatedByCode is string && data.updatedByCode.size() >= 1 && data.updatedByCode.size() <= 60 &&
+             data.updatedByUid is string && data.updatedByUid == request.auth.uid && isValidId(data.updatedByUid) &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    // 4. Collection Rules
+
+    // Per-user cloud sync profile (strictly owner-isolated)
+    match /users/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+      allow list: if false;
+
+      allow create: if isSignedIn() &&
+                       isValidId(userId) &&
+                       request.auth.uid == userId &&
+                       incoming().keys().hasAll(['userId', 'displayName', 'activeCompanyId', 'activeCompanyCode', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['userId', 'displayName', 'activeCompanyId', 'activeCompanyCode', 'createdAt', 'updatedAt']) &&
+                       isValidUserSyncProfile(incoming(), userId);
+
+      allow update: if isSignedIn() &&
+                       isValidId(userId) &&
+                       isValidUserSyncProfile(incoming(), userId) &&
+                       request.auth.uid == userId &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'activeCompanyId', 'activeCompanyCode', 'updatedAt']);
+
+      allow delete: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+    }
+
+    // Zero-PII exact company code lookup (no enumeration via list)
+    match /company_codes/{codeKey} {
+      allow get: if isSignedIn() && isValidId(codeKey);
+      allow list: if false;
+
+      allow create: if isSignedIn() &&
+                       isValidId(codeKey) &&
+                       incoming().keys().hasAll(['companyId', 'companyName', 'companyStatus', 'ownerUid', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['companyId', 'companyName', 'companyStatus', 'ownerUid', 'createdAt', 'updatedAt']) &&
+                       isValidCompanyCodeLookup(incoming()) &&
+                       incoming().ownerUid == request.auth.uid;
+
+      allow update: if isSignedIn() &&
+                       isValidId(codeKey) &&
+                       isValidCompanyCodeLookup(incoming()) &&
+                       incoming().ownerUid == existing().ownerUid &&
+                       incoming().companyId == existing().companyId &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['companyName', 'companyStatus', 'updatedAt']) &&
+                       (isBootstrappedSuperAdmin() || existing().ownerUid == request.auth.uid);
+
+      allow delete: if isSignedIn() &&
+                       isValidId(codeKey) &&
+                       (isBootstrappedSuperAdmin() || existing().ownerUid == request.auth.uid);
+    }
+
+    // Company Workspace + Subcollections
+    match /companies/{companyId} {
+      allow get: if isSignedIn() &&
+                    isValidId(companyId) &&
+                    (isBootstrappedSuperAdmin() || existing().ownerUid == request.auth.uid || isCompanyMember(companyId));
+      allow list: if false;
+
+      allow create: if isSignedIn() &&
+                       isValidId(companyId) &&
+                       incoming().keys().hasAll(['companyCode', 'companyName', 'companyStatus', 'ownerUid', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['companyCode', 'companyName', 'companyStatus', 'ownerUid', 'createdAt', 'updatedAt']) &&
+                       isValidCompanyWorkspace(incoming()) &&
+                       incoming().ownerUid == request.auth.uid;
+
+      allow update: if isSignedIn() &&
+                       isValidId(companyId) &&
+                       isValidCompanyWorkspace(incoming()) &&
+                       incoming().ownerUid == existing().ownerUid &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['companyCode', 'companyName', 'companyStatus', 'updatedAt']) &&
+                       (isBootstrappedSuperAdmin() || existing().ownerUid == request.auth.uid);
+
+      allow delete: if isSignedIn() &&
+                       isValidId(companyId) &&
+                       (isBootstrappedSuperAdmin() || existing().ownerUid == request.auth.uid);
+
+      // Verified Company Members (joins require matching parent companyCode; self-assigned ADMIN blocked)
+      match /members/{memberUid} {
+        allow get: if isSignedIn() &&
+                      isValidId(companyId) &&
+                      isValidId(memberUid) &&
+                      (request.auth.uid == memberUid || isBootstrappedSuperAdmin() || isCompanyOwner(companyId));
+        allow list: if false;
+
+        allow create: if isSignedIn() &&
+                         isValidId(companyId) &&
+                         isValidId(memberUid) &&
+                         incoming().keys().hasAll(['userId', 'companyId', 'companyCode', 'syncRole', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['userId', 'companyId', 'companyCode', 'syncRole', 'createdAt', 'updatedAt']) &&
+                         isValidCompanyMember(incoming(), companyId, memberUid) &&
+                         companyExists(companyId) &&
+                         get(/databases/$(database)/documents/companies/$(companyId)).data.companyStatus == 'ACTIVE' &&
+                         get(/databases/$(database)/documents/companies/$(companyId)).data.companyCode == incoming().companyCode &&
+                         (
+                           (request.auth.uid == memberUid && incoming().syncRole == 'MEMBER') ||
+                           (request.auth.uid == memberUid && incoming().syncRole == 'ADMIN' && (isBootstrappedSuperAdmin() || isCompanyOwner(companyId))) ||
+                           (isBootstrappedSuperAdmin() || isCompanyOwner(companyId))
+                         );
+
+        allow update: if isSignedIn() &&
+                         isValidId(companyId) &&
+                         isValidId(memberUid) &&
+                         isValidCompanyMember(incoming(), companyId, memberUid) &&
+                         incoming().userId == existing().userId &&
+                         incoming().companyId == existing().companyId &&
+                         incoming().createdAt == existing().createdAt &&
+                         (
+                           (
+                             (isBootstrappedSuperAdmin() || isCompanyOwner(companyId)) &&
+                             incoming().diff(existing()).affectedKeys().hasOnly(['syncRole', 'companyCode', 'updatedAt'])
+                           )
+                         );
+
+        allow delete: if isSignedIn() &&
+                         isValidId(companyId) &&
+                         isValidId(memberUid) &&
+                         (request.auth.uid == memberUid || isBootstrappedSuperAdmin() || isCompanyOwner(companyId));
+      }
+
+      // Real-Time Sync State: On-Duty Supervisors & Shift Mobile Numbers
+      match /sync_state/supervisors {
+        allow get: if isSignedIn() &&
+                      isValidId(companyId) &&
+                      (isBootstrappedSuperAdmin() || isCompanyOwner(companyId) || isCompanyMember(companyId));
+        allow list: if false;
+
+        allow create: if isSignedIn() &&
+                         isValidId(companyId) &&
+                         incoming().keys().hasAll(['companyId', 'records', 'revision', 'updatedByCode', 'updatedByUid', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['companyId', 'records', 'revision', 'updatedByCode', 'updatedByUid', 'createdAt', 'updatedAt']) &&
+                         isValidSupervisorSyncState(incoming(), companyId) &&
+                         companyExists(companyId) &&
+                         isCompanyAdmin(companyId);
+
+        allow update: if isSignedIn() &&
+                         isValidId(companyId) &&
+                         isValidSupervisorSyncState(incoming(), companyId) &&
+                         incoming().companyId == existing().companyId &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['records', 'revision', 'updatedByCode', 'updatedByUid', 'updatedAt']) &&
+                         isCompanyAdmin(companyId);
+
+        allow delete: if isSignedIn() && isValidId(companyId) && isCompanyAdmin(companyId);
+      }
+
+      // Real-Time Sync State: Company-Isolated Duty/Festival Mode & Theme
+      match /sync_state/theme {
+        allow get: if isSignedIn() &&
+                      isValidId(companyId) &&
+                      (isBootstrappedSuperAdmin() || isCompanyOwner(companyId) || isCompanyMember(companyId));
+        allow list: if false;
+
+        allow create: if isSignedIn() &&
+                         isValidId(companyId) &&
+                         incoming().keys().hasAll(['companyId', 'companyName', 'activeMode', 'supervisorDutyPhotoAccess', 'festivalEventTitle', 'festivalThemeKey', 'updatedByCode', 'updatedByName', 'updatedByUid', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['companyId', 'companyName', 'activeMode', 'supervisorDutyPhotoAccess', 'festivalEventTitle', 'festivalThemeKey', 'updatedByCode', 'updatedByName', 'updatedByUid', 'createdAt', 'updatedAt']) &&
+                         isValidWorkplaceThemeSyncState(incoming(), companyId) &&
+                         companyExists(companyId) &&
+                         isCompanyAdmin(companyId);
+
+        allow update: if isSignedIn() &&
+                         isValidId(companyId) &&
+                         isValidWorkplaceThemeSyncState(incoming(), companyId) &&
+                         incoming().companyId == existing().companyId &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['companyName', 'activeMode', 'supervisorDutyPhotoAccess', 'festivalEventTitle', 'festivalThemeKey', 'updatedByCode', 'updatedByName', 'updatedByUid', 'updatedAt']) &&
+                         isCompanyAdmin(companyId);
+
+        allow delete: if isSignedIn() && isValidId(companyId) && isCompanyAdmin(companyId);
+      }
+
+      // Real-Time Sync State: Company Campus Geofence
+      match /sync_state/geofence {
+        allow get: if isSignedIn() &&
+                      isValidId(companyId) &&
+                      (isBootstrappedSuperAdmin() || isCompanyOwner(companyId) || isCompanyMember(companyId));
+        allow list: if false;
+
+        allow create: if isSignedIn() &&
+                         isValidId(companyId) &&
+                         incoming().keys().hasAll(['companyId', 'siteId', 'name', 'address', 'latitude', 'longitude', 'radiusMeters', 'active', 'maxAccuracyMeters', 'blockMockLocations', 'enforceOnShiftLogin', 'updatedByCode', 'updatedByUid', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['companyId', 'siteId', 'name', 'address', 'latitude', 'longitude', 'radiusMeters', 'active', 'maxAccuracyMeters', 'blockMockLocations', 'enforceOnShiftLogin', 'updatedByCode', 'updatedByUid', 'createdAt', 'updatedAt']) &&
+                         isValidGeofenceSyncState(incoming(), companyId) &&
+                         companyExists(companyId) &&
+                         isCompanyAdmin(companyId);
+
+        allow update: if isSignedIn() &&
+                         isValidId(companyId) &&
+                         isValidGeofenceSyncState(incoming(), companyId) &&
+                         incoming().companyId == existing().companyId &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['siteId', 'name', 'address', 'latitude', 'longitude', 'radiusMeters', 'active', 'maxAccuracyMeters', 'blockMockLocations', 'enforceOnShiftLogin', 'updatedByCode', 'updatedByUid', 'updatedAt']) &&
+                         isCompanyAdmin(companyId);
+
+        allow delete: if isSignedIn() && isValidId(companyId) && isCompanyAdmin(companyId);
+      }
+
+      // Real-Time Sync State: Company Staff & Supervisor Operational Roster
+      match /sync_state/directory {
+        allow get: if isSignedIn() &&
+                      isValidId(companyId) &&
+                      (isBootstrappedSuperAdmin() || isCompanyOwner(companyId) || isCompanyMember(companyId));
+        allow list: if false;
+
+        allow create: if isSignedIn() &&
+                         isValidId(companyId) &&
+                         incoming().keys().hasAll(['companyId', 'records', 'revision', 'updatedByCode', 'updatedByUid', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['companyId', 'records', 'revision', 'updatedByCode', 'updatedByUid', 'createdAt', 'updatedAt']) &&
+                         isValidDirectorySyncState(incoming(), companyId) &&
+                         companyExists(companyId) &&
+                         isCompanyAdmin(companyId);
+
+        allow update: if isSignedIn() &&
+                         isValidId(companyId) &&
+                         isValidDirectorySyncState(incoming(), companyId) &&
+                         incoming().companyId == existing().companyId &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['records', 'revision', 'updatedByCode', 'updatedByUid', 'updatedAt']) &&
+                         isCompanyAdmin(companyId);
+
+        allow delete: if isSignedIn() && isValidId(companyId) && isCompanyAdmin(companyId);
+      }
+    }
+  }
+}

@@ -320,13 +320,34 @@ data class CentralWorkplaceThemeDto(
 )
 
 @JsonClass(generateAdapter = true)
+data class CentralSupervisorDeploymentDto(
+    val id: String,
+    val companyId: String = "comp-carelon",
+    val fullName: String,
+    val roleTitle: String = "Floor Duty Supervisor",
+    val department: String = "Operations",
+    val phoneNumber: String,
+    val shiftType: String = "PRESENT_SHIFT",
+    val shiftWindow: String = "08:00 – 16:00",
+    val isActive: Boolean = true,
+    val updatedAt: Long = 0L,
+    val contactType: String = "SUPERVISOR",
+    val supervisorGender: String = "MALE",
+    val shiftName: String = "Morning Shift",
+    val priorityOrder: Int = 1,
+    val operationalPurpose: String = "Primary Shift Operations"
+)
+
+@JsonClass(generateAdapter = true)
 data class CentralSyncBundleResponseDto(
     val companyId: String,
     val syncedAt: Long,
     val floorStructures: List<CentralFloorStructureDto> = emptyList(),
     val shiftMobiles: List<CentralShiftMobileDto> = emptyList(),
+    val supervisors: List<CentralSupervisorDeploymentDto> = emptyList(),
     val campusGeofence: CentralCampusGeofenceDto? = null,
     val supervisorShiftReports: List<CentralSupervisorShiftReportDto> = emptyList(),
     val workplaceTheme: CentralWorkplaceThemeDto? = null
 )
+
 

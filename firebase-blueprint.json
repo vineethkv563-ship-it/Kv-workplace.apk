@@ -1,0 +1,450 @@
+{
+  "entities": {
+    "UserSyncProfile": {
+      "title": "UserSyncProfile",
+      "description": "Authenticated Google user's active KV Workplace cloud sync binding.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Firebase Auth UID matching the document ID."
+        },
+        "displayName": {
+          "type": "string",
+          "description": "User display name for cloud sync diagnostics."
+        },
+        "activeCompanyId": {
+          "type": "string",
+          "description": "Currently verified company workspace ID."
+        },
+        "activeCompanyCode": {
+          "type": "string",
+          "description": "Normalized uppercase company verification code."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp (FieldValue.serverTimestamp()) when profile was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp (FieldValue.serverTimestamp()) of latest update."
+        }
+      },
+      "required": [
+        "userId",
+        "displayName",
+        "activeCompanyId",
+        "activeCompanyCode",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CompanyCodeLookup": {
+      "title": "CompanyCodeLookup",
+      "description": "Zero-PII mapping from normalized uppercase company code to company workspace ID.",
+      "type": "object",
+      "properties": {
+        "companyId": {
+          "type": "string",
+          "description": "Canonical company workspace ID."
+        },
+        "companyName": {
+          "type": "string",
+          "description": "Display name of the company."
+        },
+        "companyStatus": {
+          "type": "string",
+          "enum": ["ACTIVE", "INACTIVE", "SUSPENDED"],
+          "description": "Operational lifecycle state of the company."
+        },
+        "ownerUid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the company creator."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp (FieldValue.serverTimestamp()) when created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp (FieldValue.serverTimestamp()) when updated."
+        }
+      },
+      "required": [
+        "companyId",
+        "companyName",
+        "companyStatus",
+        "ownerUid",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CompanyWorkspace": {
+      "title": "CompanyWorkspace",
+      "description": "Centralized company tenant workspace coordinating cross-phone synchronization.",
+      "type": "object",
+      "properties": {
+        "companyCode": {
+          "type": "string",
+          "description": "Normalized uppercase company access code."
+        },
+        "companyName": {
+          "type": "string",
+          "description": "Company display name."
+        },
+        "companyStatus": {
+          "type": "string",
+          "enum": ["ACTIVE", "INACTIVE", "SUSPENDED"],
+          "description": "Lifecycle status of the company."
+        },
+        "ownerUid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the workspace creator/owner."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp (FieldValue.serverTimestamp()) when created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp (FieldValue.serverTimestamp()) when updated."
+        }
+      },
+      "required": [
+        "companyCode",
+        "companyName",
+        "companyStatus",
+        "ownerUid",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CompanyMember": {
+      "title": "CompanyMember",
+      "description": "Verified company membership proven via matching company code.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Firebase Auth UID matching memberUid path segment."
+        },
+        "companyId": {
+          "type": "string",
+          "description": "Parent company ID."
+        },
+        "companyCode": {
+          "type": "string",
+          "description": "Normalized uppercase company code verified against parent company."
+        },
+        "syncRole": {
+          "type": "string",
+          "enum": ["MEMBER", "ADMIN"],
+          "description": "Synchronization permission tier within the company."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp (FieldValue.serverTimestamp()) when joined."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp (FieldValue.serverTimestamp()) when updated."
+        }
+      },
+      "required": [
+        "userId",
+        "companyId",
+        "companyCode",
+        "syncRole",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "SupervisorSyncState": {
+      "title": "SupervisorSyncState",
+      "description": "Authoritative real-time list of on-duty supervisor details and shift mobile numbers for a company.",
+      "type": "object",
+      "properties": {
+        "companyId": {
+          "type": "string",
+          "description": "Parent company ID."
+        },
+        "records": {
+          "type": "array",
+          "description": "Bounded list (max 100) of supervisor and shift mobile deployment maps."
+        },
+        "revision": {
+          "type": "integer",
+          "description": "Monotonically increasing sync revision number."
+        },
+        "updatedByCode": {
+          "type": "string",
+          "description": "Employee/Admin code of the actor who saved the change."
+        },
+        "updatedByUid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the actor who published the change."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp (FieldValue.serverTimestamp()) when initialized."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp (FieldValue.serverTimestamp()) of latest mutation."
+        }
+      },
+      "required": [
+        "companyId",
+        "records",
+        "revision",
+        "updatedByCode",
+        "updatedByUid",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "WorkplaceThemeSyncState": {
+      "title": "WorkplaceThemeSyncState",
+      "description": "Company-isolated Duty/Festival Mode and Festival Theme synchronization state.",
+      "type": "object",
+      "properties": {
+        "companyId": {
+          "type": "string",
+          "description": "Parent company ID."
+        },
+        "companyName": {
+          "type": "string",
+          "description": "Company display name."
+        },
+        "activeMode": {
+          "type": "string",
+          "enum": ["DUTY", "FESTIVAL"],
+          "description": "Active workplace mode."
+        },
+        "supervisorDutyPhotoAccess": {
+          "type": "boolean",
+          "description": "Whether supervisors are permitted to view Duty Photos."
+        },
+        "festivalEventTitle": {
+          "type": "string",
+          "description": "Optional festival banner title."
+        },
+        "festivalThemeKey": {
+          "type": "string",
+          "description": "Company festival theme preset key."
+        },
+        "updatedByCode": {
+          "type": "string",
+          "description": "Actor employee/admin code."
+        },
+        "updatedByName": {
+          "type": "string",
+          "description": "Actor full name."
+        },
+        "updatedByUid": {
+          "type": "string",
+          "description": "Firebase Auth UID of publishing actor."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp (FieldValue.serverTimestamp()) when initialized."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp (FieldValue.serverTimestamp()) of latest update."
+        }
+      },
+      "required": [
+        "companyId",
+        "companyName",
+        "activeMode",
+        "supervisorDutyPhotoAccess",
+        "festivalEventTitle",
+        "festivalThemeKey",
+        "updatedByCode",
+        "updatedByName",
+        "updatedByUid",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "GeofenceSyncState": {
+      "title": "GeofenceSyncState",
+      "description": "Company-scoped campus geofence configuration synchronized across devices.",
+      "type": "object",
+      "properties": {
+        "companyId": {
+          "type": "string",
+          "description": "Parent company ID."
+        },
+        "siteId": {
+          "type": "string",
+          "description": "Geofence site identifier."
+        },
+        "name": {
+          "type": "string",
+          "description": "Campus perimeter display name."
+        },
+        "address": {
+          "type": "string",
+          "description": "Campus address or description."
+        },
+        "latitude": {
+          "type": "number",
+          "description": "WGS84 latitude (-90 to 90)."
+        },
+        "longitude": {
+          "type": "number",
+          "description": "WGS84 longitude (-180 to 180)."
+        },
+        "radiusMeters": {
+          "type": "number",
+          "description": "Allowed geofence radius in meters (20 to 25000)."
+        },
+        "active": {
+          "type": "boolean",
+          "description": "Whether the geofence perimeter is active."
+        },
+        "maxAccuracyMeters": {
+          "type": "number",
+          "description": "Maximum allowed GPS accuracy error in meters."
+        },
+        "blockMockLocations": {
+          "type": "boolean",
+          "description": "Reject mock GPS providers."
+        },
+        "enforceOnShiftLogin": {
+          "type": "boolean",
+          "description": "Require inside-campus check on shift login."
+        },
+        "updatedByCode": {
+          "type": "string",
+          "description": "Actor employee/admin code."
+        },
+        "updatedByUid": {
+          "type": "string",
+          "description": "Firebase Auth UID of publishing actor."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp (FieldValue.serverTimestamp()) when created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp (FieldValue.serverTimestamp()) when updated."
+        }
+      },
+      "required": [
+        "companyId",
+        "siteId",
+        "name",
+        "address",
+        "latitude",
+        "longitude",
+        "radiusMeters",
+        "active",
+        "maxAccuracyMeters",
+        "blockMockLocations",
+        "enforceOnShiftLogin",
+        "updatedByCode",
+        "updatedByUid",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "DirectorySyncState": {
+      "title": "DirectorySyncState",
+      "description": "Company staff and supervisor operational roster metadata synced across devices.",
+      "type": "object",
+      "properties": {
+        "companyId": {
+          "type": "string",
+          "description": "Parent company ID."
+        },
+        "records": {
+          "type": "array",
+          "description": "Bounded list (max 250) of non-secret employee shift and floor assignment maps."
+        },
+        "revision": {
+          "type": "integer",
+          "description": "Monotonically increasing sync revision number."
+        },
+        "updatedByCode": {
+          "type": "string",
+          "description": "Actor employee/admin code."
+        },
+        "updatedByUid": {
+          "type": "string",
+          "description": "Firebase Auth UID of publishing actor."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp (FieldValue.serverTimestamp()) when initialized."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp (FieldValue.serverTimestamp()) when updated."
+        }
+      },
+      "required": [
+        "companyId",
+        "records",
+        "revision",
+        "updatedByCode",
+        "updatedByUid",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserSyncProfile" },
+      "description": "Per-user cloud sync session binding scoped strictly to the signed-in Google UID."
+    },
+    "/company_codes/{codeKey}": {
+      "schema": { "$ref": "#/entities/CompanyCodeLookup" },
+      "description": "Direct-lookup company code index (zero PII, no list queries allowed)."
+    },
+    "/companies/{companyId}": {
+      "schema": { "$ref": "#/entities/CompanyWorkspace" },
+      "description": "Centralized company workspace parent record."
+    },
+    "/companies/{companyId}/members/{memberUid}": {
+      "schema": { "$ref": "#/entities/CompanyMember" },
+      "description": "Verified company member registrations validated against the parent company code."
+    },
+    "/companies/{companyId}/sync_state/supervisors": {
+      "schema": { "$ref": "#/entities/SupervisorSyncState" },
+      "description": "Real-time cross-phone sync state for on-duty supervisor details and shift mobile numbers."
+    },
+    "/companies/{companyId}/sync_state/theme": {
+      "schema": { "$ref": "#/entities/WorkplaceThemeSyncState" },
+      "description": "Real-time cross-phone sync state for company-isolated Duty/Festival mode and themes."
+    },
+    "/companies/{companyId}/sync_state/geofence": {
+      "schema": { "$ref": "#/entities/GeofenceSyncState" },
+      "description": "Real-time cross-phone sync state for company campus geofence configuration."
+    },
+    "/companies/{companyId}/sync_state/directory": {
+      "schema": { "$ref": "#/entities/DirectorySyncState" },
+      "description": "Real-time cross-phone sync state for company staff shifts and supervisor roster metadata."
+    }
+  }
+}

@@ -62,13 +62,17 @@ class OfficeOsRepository(
     private val workProfileInspector: WorkProfileInspector,
     private val excelReportExporter: ExcelReportExporter,
     private val workplaceModeDao: WorkplaceModeDao? = null,
-    private val enterpriseDao: com.example.data.local.EnterprisePortalDao? = null
+    private val enterpriseDao: com.example.data.local.EnterprisePortalDao? = null,
+    private val cloudSyncRepository: com.example.data.remote.FirestoreCloudSyncRepository? = null
 ) {
     private val dateKeyFormat = SimpleDateFormat("yyyy-MM-dd", Locale.US)
     private val bootstrapDone = AtomicBoolean(false)
     private val authInFlight = AtomicBoolean(false)
 
     val sessionPreferencesFlow: Flow<SessionPreferences> = secureVault.preferencesFlow
+    val cloudSyncStatusFlow: kotlinx.coroutines.flow.StateFlow<com.example.data.remote.CloudSyncStatusUiState> =
+        cloudSyncRepository?.syncState
+            ?: kotlinx.coroutines.flow.MutableStateFlow(com.example.data.remote.CloudSyncStatusUiState())
     val allEmployeesFlow: Flow<List<EmployeeEntity>> = dao.observeAllEmployees()
     val allSupervisorsFlow: Flow<List<SupervisorDeploymentEntity>> = dao.observeAllSupervisors()
     val allowedWorkAppsFlow: Flow<List<AllowedAppEntity>> = dao.observeAllowedWorkApps()
@@ -79,6 +83,72 @@ class OfficeOsRepository(
     val allDevicesFlow: Flow<List<ManagedDeviceEntity>> = dao.observeAllDevices()
     val auditLogsFlow: Flow<List<SecurityAuditEntity>> = dao.observeAuditLogs()
     val pendingSyncCountFlow: Flow<Int> = dao.observePendingSyncCount()
+
+    fun startLiveCloudSync(companyId: String, companyCode: String, companyName: String) {
+        cloudSyncRepository?.startLiveCompanySync(companyId, companyCode, companyName)
+    }
+
+    fun stopLiveCloudSync() {
+        cloudSyncRepository?.stopLiveSync()
+    }
+
+    fun isCloudSyncConnected(): Boolean = cloudSyncRepository?.isCloudAuthenticated() == true
+
+    suspend fun forceCloudSyncNow(
+        companyIdOverride: String? = null,
+        actorCode: String = "admin",
+        pushLocalFirst: Boolean = false
+    ): Result<String> = withContext(Dispatchers.IO) {
+        val cloud = cloudSyncRepository
+            ?: return@withContext Result.failure(IllegalStateException("Cloud sync not configured."))
+        if (!cloud.isCloudAuthenticated()) {
+            return@withContext Result.failure(IllegalStateException("Sign in with Google to enable live multi-phone sync."))
+        }
+        val (cid, ccode, cname) = resolveCompanySyncTarget(companyIdOverride)
+        cloud.forceFullSync(
+            companyId = cid,
+            companyCode = ccode,
+            companyName = cname,
+            actorCode = actorCode,
+            pushLocalFirst = pushLocalFirst
+        )
+    }
+
+    private suspend fun resolveCompanySyncTarget(companyIdOverride: String? = null): Triple<String, String, String> {
+        val prefs = secureVault.getSnapshot()
+        val cid = companyIdOverride?.takeIf { it.isNotBlank() }
+            ?: prefs.verifiedCompanyId?.takeIf { it.isNotBlank() }
+            ?: "comp-carelon"
+        val companyRow = enterpriseDao?.findCompanyById(cid)
+        val ccode = companyRow?.companyCode?.takeIf { it.isNotBlank() }
+            ?: prefs.verifiedCompanyCode?.takeIf { it.isNotBlank() }
+            ?: "CARELONDTSS"
+        val cname = companyRow?.name?.takeIf { it.isNotBlank() }
+            ?: prefs.verifiedCompanyName?.takeIf { it.isNotBlank() }
+            ?: "Carelon"
+        return Triple(cid, ccode, cname)
+    }
+
+    private suspend fun publishSupervisorsToCloudIfConnected(companyId: String, actorCode: String): Boolean {
+        val cloud = cloudSyncRepository ?: return false
+        if (!cloud.isCloudAuthenticated()) return false
+        val (cid, ccode, cname) = resolveCompanySyncTarget(companyId)
+        return cloud.publishSupervisorsForCompany(cid, ccode, cname, actorCode).isSuccess
+    }
+
+    private suspend fun publishGeofenceToCloudIfConnected(site: GeofenceSiteEntity, actorCode: String): Boolean {
+        val cloud = cloudSyncRepository ?: return false
+        if (!cloud.isCloudAuthenticated()) return false
+        val (cid, ccode, cname) = resolveCompanySyncTarget(site.companyId)
+        return cloud.publishGeofenceForCompany(site.copy(companyId = cid), ccode, cname, actorCode).isSuccess
+    }
+
+    private suspend fun publishDirectoryToCloudIfConnected(companyId: String, actorCode: String): Boolean {
+        val cloud = cloudSyncRepository ?: return false
+        if (!cloud.isCloudAuthenticated()) return false
+        val (cid, ccode, cname) = resolveCompanySyncTarget(companyId)
+        return cloud.publishDirectoryForCompany(cid, ccode, cname, actorCode).isSuccess
+    }
 
     fun observeActiveSession(employeeId: String): Flow<AttendanceSessionEntity?> =
         dao.observeActiveSession(employeeId)
@@ -995,6 +1065,27 @@ class OfficeOsRepository(
                     )
                 )
             }
+            bundle.supervisors.forEach { sup ->
+                dao.upsertSupervisor(
+                    SupervisorDeploymentEntity(
+                        id = sup.id,
+                        companyId = sup.companyId.ifBlank { bundle.companyId },
+                        fullName = sup.fullName,
+                        roleTitle = sup.roleTitle,
+                        department = sup.department,
+                        phoneNumber = sup.phoneNumber,
+                        shiftType = sup.shiftType,
+                        shiftWindow = sup.shiftWindow,
+                        isActive = sup.isActive,
+                        updatedAt = bundle.syncedAt,
+                        contactType = sup.contactType,
+                        supervisorGender = sup.supervisorGender,
+                        shiftName = sup.shiftName,
+                        priorityOrder = sup.priorityOrder,
+                        operationalPurpose = sup.operationalPurpose
+                    )
+                )
+            }
             bundle.workplaceTheme?.let { theme ->
                 val targetThemeCompanyId = theme.companyId.ifBlank { bundle.companyId }
                 val rowId = com.example.data.local.WorkplaceModeConfigEntity.companyRowId(targetThemeCompanyId)
@@ -1017,7 +1108,7 @@ class OfficeOsRepository(
                     )
                 )
             }
-            "Centralized sync complete (${bundle.shiftMobiles.size} shift mobiles, ${bundle.floorStructures.size} areas)."
+            "Centralized sync complete (${bundle.supervisors.size} supervisors, ${bundle.shiftMobiles.size} shift mobiles, ${bundle.floorStructures.size} areas)."
         }
     }
 
@@ -1506,7 +1597,7 @@ class OfficeOsRepository(
         Result.success("Emergency Admin Unlock authorized by ${admin.employeeCode}.")
     }
 
-    // Admin: Supervisor Shift Deployment & Shift Mobile CRUD
+    // Admin: Supervisor Shift Deployment & Shift Mobile CRUD (with live Firestore Cloud Sync)
     suspend fun saveSupervisor(
         adminCode: String,
         existingId: String?,
@@ -1518,7 +1609,8 @@ class OfficeOsRepository(
         shiftWindow: String,
         contactType: String = ShiftContactType.SUPERVISOR,
         supervisorGender: String = StaffGender.MALE,
-        shiftName: String = "Morning Shift"
+        shiftName: String = "Morning Shift",
+        companyId: String? = null
     ): Result<SupervisorDeploymentEntity> = withContext(Dispatchers.IO) {
         if (fullName.isBlank() || phoneNumber.filter { it.isDigit() }.length < 5) {
             return@withContext Result.failure(
@@ -1536,8 +1628,12 @@ class OfficeOsRepository(
             StaffGender.normalize(supervisorGender).let { if (it == StaffGender.ALL) StaffGender.MALE else it }
         }
         val cleanShiftName = shiftName.trim().ifBlank { "Morning Shift" }
+        val resolvedCompanyId = companyId?.takeIf { it.isNotBlank() }
+            ?: secureVault.getSnapshot().verifiedCompanyId?.takeIf { it.isNotBlank() }
+            ?: "comp-carelon"
         val entity = SupervisorDeploymentEntity(
             id = existingId ?: UUID.randomUUID().toString(),
+            companyId = resolvedCompanyId,
             fullName = fullName.trim(),
             roleTitle = roleTitle.trim().ifBlank {
                 if (normalizedContactType == ShiftContactType.SHIFT_MOBILE) {
@@ -1557,6 +1653,7 @@ class OfficeOsRepository(
             shiftName = cleanShiftName
         )
         dao.upsertSupervisor(entity)
+        publishSupervisorsToCloudIfConnected(resolvedCompanyId, adminCode)
         dao.insertAuditLog(
             SecurityAuditEntity(
                 actorCode = adminCode,
@@ -1565,12 +1662,14 @@ class OfficeOsRepository(
                 severity = "INFO"
             )
         )
+        SyncScheduler.triggerImmediateSync(context)
         Result.success(entity)
     }
 
     suspend fun deleteSupervisor(adminCode: String, supervisor: SupervisorDeploymentEntity) =
         withContext(Dispatchers.IO) {
             dao.deleteSupervisorById(supervisor.id)
+            publishSupervisorsToCloudIfConnected(supervisor.companyId, adminCode)
             dao.insertAuditLog(
                 SecurityAuditEntity(
                     actorCode = adminCode,
@@ -1579,6 +1678,7 @@ class OfficeOsRepository(
                     severity = "WARN"
                 )
             )
+            SyncScheduler.triggerImmediateSync(context)
         }
 
     /**
@@ -1620,6 +1720,7 @@ class OfficeOsRepository(
             enforceOnShiftLogin = enforceOnShiftLogin
         )
         dao.upsertGeofenceSite(site)
+        publishGeofenceToCloudIfConnected(site, actorCode)
         dao.insertAuditLog(
             SecurityAuditEntity(
                 actorCode = actorCode,
@@ -1673,6 +1774,7 @@ class OfficeOsRepository(
             operationalPurpose = operationalPurpose.trim().ifBlank { "Shift Control Desk" }
         )
         dao.upsertSupervisor(entity)
+        publishSupervisorsToCloudIfConnected(cleanCompany, actorCode)
         dao.insertAuditLog(
             SecurityAuditEntity(
                 actorCode = actorCode,
@@ -1681,6 +1783,7 @@ class OfficeOsRepository(
                 severity = "INFO"
             )
         )
+        SyncScheduler.triggerImmediateSync(context)
         Result.success(entity)
     }
 
@@ -1688,7 +1791,12 @@ class OfficeOsRepository(
         actorCode: String,
         shiftMobileId: String
     ) = withContext(Dispatchers.IO) {
+        val targetCompanyId = dao.getAllSupervisorsSnapshot()
+            .firstOrNull { it.id == shiftMobileId }?.companyId
+            ?: secureVault.getSnapshot().verifiedCompanyId
+            ?: "comp-carelon"
         dao.deleteSupervisorById(shiftMobileId)
+        publishSupervisorsToCloudIfConnected(targetCompanyId, actorCode)
         dao.insertAuditLog(
             SecurityAuditEntity(
                 actorCode = actorCode,
@@ -1697,6 +1805,7 @@ class OfficeOsRepository(
                 severity = "WARN"
             )
         )
+        SyncScheduler.triggerImmediateSync(context)
     }
 
     // Admin: Staff Directory (new staff default to initial password KVWork@2026 + mandatory password change)
@@ -1754,6 +1863,7 @@ class OfficeOsRepository(
             initialPasswordActive = true
         )
         dao.upsertEmployee(entity)
+        publishDirectoryToCloudIfConnected(resolvedCompanyId, adminCode)
         dao.insertAuditLog(
             SecurityAuditEntity(
                 actorCode = adminCode,
@@ -1769,6 +1879,7 @@ class OfficeOsRepository(
     suspend fun setEmployeeStatus(adminCode: String, employee: EmployeeEntity, isActive: Boolean) =
         withContext(Dispatchers.IO) {
             dao.updateEmployeeActiveStatus(employee.id, isActive)
+            publishDirectoryToCloudIfConnected(employee.companyId, adminCode)
             dao.insertAuditLog(
                 SecurityAuditEntity(
                     actorCode = adminCode,
@@ -1788,6 +1899,7 @@ class OfficeOsRepository(
         longitude: Double,
         radiusMeters: Double
     ) = withContext(Dispatchers.IO) {
+        val resolvedCompanyId = secureVault.getSnapshot().verifiedCompanyId ?: "comp-carelon"
         val site = GeofenceSiteEntity(
             id = existingId ?: UUID.randomUUID().toString(),
             name = name.trim().ifBlank { "KV Workplace HQ" },
@@ -1796,9 +1908,11 @@ class OfficeOsRepository(
             longitude = longitude,
             radiusMeters = radiusMeters.coerceIn(50.0, 25_000.0),
             isActive = true,
-            updatedAt = System.currentTimeMillis()
+            updatedAt = System.currentTimeMillis(),
+            companyId = resolvedCompanyId
         )
         dao.upsertGeofenceSite(site)
+        publishGeofenceToCloudIfConnected(site, adminCode)
         dao.insertAuditLog(
             SecurityAuditEntity(
                 actorCode = adminCode,
@@ -1975,6 +2089,7 @@ class OfficeOsRepository(
             syncStatus = SyncState.PENDING
         )
         dao.upsertEmployee(updated)
+        publishDirectoryToCloudIfConnected(updated.companyId, adminCode)
         dao.insertAuditLog(
             SecurityAuditEntity(
                 actorCode = adminCode,

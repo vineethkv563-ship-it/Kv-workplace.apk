@@ -73,8 +73,12 @@ import com.example.ui.theme.CobaltContainer
 import com.example.ui.theme.CobaltPrimary
 import com.example.ui.theme.EmeraldLive
 import com.example.ui.theme.EmeraldSoft
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.credentials.CredentialManager
 import com.example.data.local.BatteryAlertStatus
 import com.example.data.local.PasswordResetStatus
+import com.example.data.remote.attemptAutoSignIn
+import com.example.data.remote.authStateFlow
 import com.example.ui.viewmodel.BatteryMonitoringViewModel
 import com.example.ui.viewmodel.CompanyVerificationViewModel
 import com.example.ui.viewmodel.EnterprisePortalViewModel
@@ -83,6 +87,8 @@ import com.example.ui.viewmodel.MasterOpsViewModel
 import com.example.ui.viewmodel.OfficeOsViewModel
 import com.example.ui.viewmodel.ProfileViewModel
 import com.example.ui.viewmodel.WorkplaceModeViewModel
+import com.google.firebase.Firebase
+import com.google.firebase.auth.auth
 
 private enum class PreAuthStage {
     SPLASH,
@@ -137,6 +143,22 @@ fun OfficeOsAppShell(
     val snackbarHostState = remember { SnackbarHostState() }
     val context = LocalContext.current
     val activity = context as? Activity
+    val cloudScope = rememberCoroutineScope()
+    val credentialManager = remember(context) { CredentialManager.create(context) }
+    val firebaseAuth = remember { runCatching { Firebase.auth }.getOrNull() }
+    val firebaseUser by remember(firebaseAuth) {
+        firebaseAuth?.authStateFlow() ?: kotlinx.coroutines.flow.flowOf(null)
+    }.collectAsStateWithLifecycle(initialValue = firebaseAuth?.currentUser)
+
+    LaunchedEffect(Unit) {
+        attemptAutoSignIn(
+            context = context,
+            credentialManager = credentialManager,
+            onAuthSuccess = {},
+            onUnauthenticated = {},
+            scope = cloudScope
+        )
+    }
 
     LaunchedEffect(uiState.statusBanner) {
         val message = uiState.statusBanner ?: return@LaunchedEffect
@@ -260,6 +282,37 @@ fun OfficeOsAppShell(
                 companyState.preferences.verifiedCompanyId.orEmpty()
             } ?: companyState.preferences.verifiedCompanyId.orEmpty()
             workplaceModeViewModel.setActiveCompanyScope(scopedCompanyId)
+        }
+    }
+
+    // Bind live real-time Firebase Firestore sync listeners whenever Google Cloud Sync is authenticated
+    val activeCloudCompanyId = remember(
+        currentUser?.companyId,
+        companyState.preferences.verifiedCompanyId
+    ) {
+        currentUser?.companyId?.takeIf { it.isNotBlank() }
+            ?: companyState.preferences.verifiedCompanyId?.takeIf { it.isNotBlank() }
+            ?: "comp-carelon"
+    }
+    val activeCloudCompanyMeta = remember(activeCloudCompanyId, companyState.companies, companyState.preferences) {
+        val matched = companyState.companies.firstOrNull { it.id == activeCloudCompanyId }
+        val code = matched?.companyCode?.takeIf { it.isNotBlank() }
+            ?: companyState.preferences.verifiedCompanyCode?.takeIf { it.isNotBlank() }
+            ?: "CARELONDTSS"
+        val name = matched?.name?.takeIf { it.isNotBlank() }
+            ?: companyState.preferences.verifiedCompanyName?.takeIf { it.isNotBlank() }
+            ?: "Carelon"
+        code to name
+    }
+    LaunchedEffect(firebaseUser?.uid, activeCloudCompanyId, activeCloudCompanyMeta.first, activeCloudCompanyMeta.second) {
+        if (firebaseUser != null) {
+            viewModel.startLiveCloudSync(
+                companyId = activeCloudCompanyId,
+                companyCode = activeCloudCompanyMeta.first,
+                companyName = activeCloudCompanyMeta.second
+            )
+        } else {
+            viewModel.stopLiveCloudSync()
         }
     }
 
@@ -394,6 +447,20 @@ fun OfficeOsAppShell(
                             forgotPasswordEmpDraft = empId
                             enterpriseViewModel.clearForgotPasswordOtp()
                             showForgotPasswordDialog = true
+                        },
+                        onGoogleAuthSuccess = {
+                            viewModel.startLiveCloudSync(
+                                companyId = activeCloudCompanyId,
+                                companyCode = activeCloudCompanyMeta.first,
+                                companyName = activeCloudCompanyMeta.second
+                            )
+                            viewModel.showStatus("Live Multi-Phone Cloud Sync connected!")
+                        },
+                        onGoogleAuthError = viewModel::showStatus,
+                        onForceSyncNow = { viewModel.forceCloudSyncNow(pushLocalFirst = false) },
+                        onDisconnectCloudSync = {
+                            viewModel.stopLiveCloudSync()
+                            viewModel.showStatus("Cloud Sync disconnected.")
                         }
                     )
                     if (showForgotPasswordDialog) {
@@ -1074,7 +1141,26 @@ fun OfficeOsAppShell(
                                 onToggleAllowedApp = viewModel::toggleAllowedApp,
                                 onAddAllowedApp = viewModel::addAllowedApp,
                                 onRemoveAllowedApp = viewModel::removeAllowedApp,
-                                onSaveSupervisor = viewModel::saveSupervisor,
+                                onSaveSupervisor = { existingId, fullName, roleTitle, dept, phone, slot, window, contactType, gender, shiftName ->
+                                    val targetCompId = if (isSuperAdmin) {
+                                        activeScopedCompany?.id ?: activeCloudCompanyId
+                                    } else {
+                                        currentUser.companyId
+                                    }
+                                    viewModel.saveSupervisor(
+                                        existingId = existingId,
+                                        fullName = fullName,
+                                        roleTitle = roleTitle,
+                                        department = dept,
+                                        phoneNumber = phone,
+                                        shiftType = slot,
+                                        shiftWindow = window,
+                                        contactType = contactType,
+                                        supervisorGender = gender,
+                                        shiftName = shiftName,
+                                        companyIdOverride = targetCompId
+                                    )
+                                },
                                 onDeleteSupervisor = viewModel::deleteSupervisor,
                                 onEnrollEmployee = viewModel::enrollEmployee,
                                 onToggleEmployeeStatus = viewModel::toggleEmployeeStatus,
@@ -1098,7 +1184,31 @@ fun OfficeOsAppShell(
                                 onSaveShiftRosterToUri = viewModel::saveShiftRosterToSafUri,
                                 onShareShiftRoster = viewModel::exportAndShareShiftRoster,
                                 onImportShiftRosterFromUri = viewModel::importShiftRosterFromUri,
-                                onUpdateEmployeeShift = viewModel::updateEmployeeShift
+                                onUpdateEmployeeShift = viewModel::updateEmployeeShift,
+                                onGoogleAuthSuccess = {
+                                    val targetCompId = if (isSuperAdmin) {
+                                        activeScopedCompany?.id ?: activeCloudCompanyId
+                                    } else {
+                                        currentUser.companyId
+                                    }
+                                    val targetCompCode = activeScopedCompany?.companyCode ?: activeCloudCompanyMeta.first
+                                    val targetCompName = activeScopedCompany?.name ?: activeCloudCompanyMeta.second
+                                    viewModel.startLiveCloudSync(targetCompId, targetCompCode, targetCompName)
+                                    viewModel.forceCloudSyncNow(pushLocalFirst = true, companyIdOverride = targetCompId)
+                                },
+                                onGoogleAuthError = viewModel::showStatus,
+                                onForceSyncNow = {
+                                    val targetCompId = if (isSuperAdmin) {
+                                        activeScopedCompany?.id ?: activeCloudCompanyId
+                                    } else {
+                                        currentUser.companyId
+                                    }
+                                    viewModel.forceCloudSyncNow(pushLocalFirst = true, companyIdOverride = targetCompId)
+                                },
+                                onDisconnectCloudSync = {
+                                    viewModel.stopLiveCloudSync()
+                                    viewModel.showStatus("Cloud Sync disconnected.")
+                                }
                             )
 
                             else -> AdminComplianceReportsTab(

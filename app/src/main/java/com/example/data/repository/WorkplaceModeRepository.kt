@@ -37,7 +37,9 @@ import java.util.Locale
 class WorkplaceModeRepository(
     private val context: Context,
     private val officeOsDao: OfficeOsDao,
-    private val workplaceModeDao: WorkplaceModeDao
+    private val workplaceModeDao: WorkplaceModeDao,
+    private val enterpriseDao: com.example.data.local.EnterprisePortalDao? = null,
+    private val cloudSyncRepository: com.example.data.remote.FirestoreCloudSyncRepository? = null
 ) {
     private val dateKeyFormat = SimpleDateFormat("yyyy-MM-dd", Locale.US)
 
@@ -281,6 +283,12 @@ class WorkplaceModeRepository(
                 updatedAt = System.currentTimeMillis()
             )
             workplaceModeDao.upsertModeConfig(updated)
+            if (cloudSyncRepository?.isCloudAuthenticated() == true) {
+                val companyCode = enterpriseDao?.findCompanyById(cleanCompanyId)?.companyCode
+                    ?.takeIf { it.isNotBlank() }
+                    ?: "CARELONDTSS"
+                cloudSyncRepository.publishThemeForCompany(updated, companyCode)
+            }
             officeOsDao.insertAuditLog(
                 SecurityAuditEntity(
                     actorCode = admin.employeeCode,

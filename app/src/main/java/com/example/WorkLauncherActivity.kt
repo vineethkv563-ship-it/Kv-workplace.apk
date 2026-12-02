@@ -16,10 +16,16 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.credentials.CredentialManager
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.data.local.AllowedAppEntity
 import com.example.data.local.UserRole
+import com.example.data.remote.attemptAutoSignIn
+import com.example.data.remote.authStateFlow
+import com.google.firebase.Firebase
+import com.google.firebase.auth.auth
 import com.example.device.DpcPolicyState
 import com.example.device.HousekeepingNotificationHelper
 import com.example.device.KioskLauncherController
@@ -114,6 +120,44 @@ class WorkLauncherActivity : ComponentActivity() {
                 val batteryViewModel: BatteryMonitoringViewModel = viewModel(factory = batteryFactory)
                 val uiState by viewModel.uiState.collectAsStateWithLifecycle()
                 val modeState by workplaceModeViewModel.uiState.collectAsStateWithLifecycle()
+                val cloudScope = rememberCoroutineScope()
+                val credentialManager = remember { CredentialManager.create(this@WorkLauncherActivity) }
+                val firebaseAuth = remember { runCatching { Firebase.auth }.getOrNull() }
+                val firebaseUser by remember(firebaseAuth) {
+                    firebaseAuth?.authStateFlow() ?: kotlinx.coroutines.flow.flowOf(null)
+                }.collectAsStateWithLifecycle(initialValue = firebaseAuth?.currentUser)
+
+                LaunchedEffect(Unit) {
+                    attemptAutoSignIn(
+                        context = this@WorkLauncherActivity,
+                        credentialManager = credentialManager,
+                        onAuthSuccess = {},
+                        onUnauthenticated = {},
+                        scope = cloudScope
+                    )
+                }
+
+                LaunchedEffect(
+                    firebaseUser?.uid,
+                    uiState.currentUser?.companyId,
+                    uiState.preferences.verifiedCompanyId,
+                    uiState.preferences.verifiedCompanyCode,
+                    uiState.preferences.verifiedCompanyName
+                ) {
+                    if (firebaseUser != null) {
+                        val cid = uiState.currentUser?.companyId?.takeIf { it.isNotBlank() }
+                            ?: uiState.preferences.verifiedCompanyId?.takeIf { it.isNotBlank() }
+                            ?: "comp-carelon"
+                        val ccode = uiState.preferences.verifiedCompanyCode?.takeIf { it.isNotBlank() }
+                            ?: "CARELONDTSS"
+                        val cname = uiState.currentUser?.companyName?.takeIf { it.isNotBlank() }
+                            ?: uiState.preferences.verifiedCompanyName?.takeIf { it.isNotBlank() }
+                            ?: "Carelon"
+                        viewModel.startLiveCloudSync(cid, ccode, cname)
+                    } else {
+                        viewModel.stopLiveCloudSync()
+                    }
+                }
 
                 LaunchedEffect(pendingComplaintDeepLink) {
                     pendingComplaintDeepLink?.let {

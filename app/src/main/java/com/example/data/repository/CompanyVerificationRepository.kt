@@ -352,7 +352,8 @@ class CompanyVerificationRepository(
     private val secureVault: SecureVault,
     private val connectivityChecker: NetworkConnectivityChecker = AndroidNetworkConnectivityChecker(context),
     private val backendClient: CompanyVerificationBackendClient = RetrofitCompanyVerificationClient(),
-    private val allowLocalDevRegistryFallback: Boolean = true
+    private val allowLocalDevRegistryFallback: Boolean = true,
+    private val cloudSyncRepository: com.example.data.remote.FirestoreCloudSyncRepository? = null
 ) {
     val companyDevicesFlow: Flow<List<CompanyDeviceAssociationEntity>> = enterpriseDao.observeCompanyDevices()
 
@@ -437,6 +438,28 @@ class CompanyVerificationRepository(
                     return@withContext CompanyVerifyOutcome.ConnectionError(
                         "Unable to reach verification server. Check your internet connection and try again."
                     )
+                }
+
+                // Check centralized Firebase Cloud company registry first if authenticated
+                val cloudLookup = if (cloudSyncRepository?.isCloudAuthenticated() == true) {
+                    cloudSyncRepository.lookupCompanyByCode(normalizedCode).getOrNull()
+                } else null
+                if (cloudLookup != null) {
+                    val nowTs = System.currentTimeMillis()
+                    val existingById = enterpriseDao.findCompanyById(cloudLookup.companyId)
+                    val syncedCompany = (existingById ?: CompanyEntity(
+                        id = cloudLookup.companyId,
+                        name = cloudLookup.companyName,
+                        companyCode = cloudLookup.companyCode,
+                        createdAt = nowTs
+                    )).copy(
+                        name = cloudLookup.companyName,
+                        companyCode = cloudLookup.companyCode,
+                        companyStatus = cloudLookup.companyStatus,
+                        isActive = cloudLookup.companyStatus.equals(CompanyStatus.ACTIVE, ignoreCase = true),
+                        updatedAt = nowTs
+                    )
+                    enterpriseDao.upsertCompany(syncedCompany)
                 }
 
                 // Online local development registry lookup (used when default emulator loopback 10.0.2.2:4000 is not running)
@@ -732,6 +755,9 @@ class CompanyVerificationRepository(
                 updatedAt = now
             )
             enterpriseDao.upsertCompany(entity)
+            if (cloudSyncRepository?.isCloudAuthenticated() == true) {
+                cloudSyncRepository.publishCompanyRegistry(entity)
+            }
             logAudit(
                 actor = actor.employeeCode,
                 action = "SUPER_ADMIN_COMPANY_CREATED",
@@ -772,6 +798,9 @@ class CompanyVerificationRepository(
                 updatedAt = System.currentTimeMillis()
             )
             enterpriseDao.upsertCompany(updated)
+            if (cloudSyncRepository?.isCloudAuthenticated() == true) {
+                cloudSyncRepository.publishCompanyRegistry(updated)
+            }
             if (!isActive) {
                 enterpriseDao.suspendAllDevicesForCompany(updated.id)
             } else if (!company.effectiveActive) {

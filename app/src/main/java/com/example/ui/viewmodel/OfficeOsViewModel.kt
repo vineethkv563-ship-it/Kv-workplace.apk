@@ -16,6 +16,7 @@ import com.example.data.local.SecurityAuditEntity
 import com.example.data.local.SessionPreferences
 import com.example.data.local.SupervisorDeploymentEntity
 import com.example.data.local.UserRole
+import com.example.data.remote.CloudSyncStatusUiState
 import com.example.data.repository.AuthResult
 import com.example.data.repository.OfficeOsRepository
 import com.example.device.CallDurationMonitor
@@ -63,7 +64,8 @@ data class OfficeOsUiState(
     val statusBanner: String? = null,
     val backendHealthStatus: String? = null,
     val pendingShareIntent: Intent? = null,
-    val isKeystoreBacked: Boolean = false
+    val isKeystoreBacked: Boolean = false,
+    val cloudSyncStatus: CloudSyncStatusUiState = CloudSyncStatusUiState()
 )
 
 private data class CoreRecordsBundle(
@@ -88,6 +90,13 @@ private data class TransientUiState(
     val activeDialerCallStartMs: Long? = null,
     val activeDialerCategory: String = "CLIENT",
     val activeDialerDirection: String = "OUTBOUND"
+)
+
+private data class AuxUiState(
+    val transient: TransientUiState,
+    val nowMillis: Long,
+    val posture: DevicePostureSnapshot?,
+    val cloudSyncStatus: CloudSyncStatusUiState
 )
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -170,9 +179,10 @@ class OfficeOsViewModel(
     private val auxStateFlow = combine(
         transientState,
         minuteTicker,
-        devicePostureState
-    ) { transient, now, posture ->
-        Triple(transient, now, posture)
+        devicePostureState,
+        repository.cloudSyncStatusFlow
+    ) { transient, now, posture, cloudSync ->
+        AuxUiState(transient, now, posture, cloudSync)
     }
 
     val uiState: StateFlow<OfficeOsUiState> = combine(
@@ -181,7 +191,10 @@ class OfficeOsViewModel(
         coreRecordsFlow,
         callDurationMonitor.state,
         auxStateFlow
-    ) { prefs, personal, core, telephony, (transient, now, posture) ->
+    ) { prefs, personal, core, telephony, aux ->
+        val transient = aux.transient
+        val now = aux.nowMillis
+        val posture = aux.posture
         // Resolve currentUser synchronously in the same combine frame so there is NEVER
         // a transient (isLoading = false, currentUser = null) frame that triggers launcher exit flicker.
         val resolvedUser = prefs.activeUserId?.let { activeId ->
@@ -223,7 +236,8 @@ class OfficeOsViewModel(
             statusBanner = transient.statusBanner,
             backendHealthStatus = transient.backendHealthStatus,
             pendingShareIntent = transient.pendingShareIntent,
-            isKeystoreBacked = keystoreBackedFlag
+            isKeystoreBacked = keystoreBackedFlag,
+            cloudSyncStatus = aux.cloudSyncStatus
         )
     }
         .distinctUntilChanged()
@@ -264,6 +278,39 @@ class OfficeOsViewModel(
 
     fun consumeShareIntent() {
         transientState.value = transientState.value.copy(pendingShareIntent = null)
+    }
+
+    fun startLiveCloudSync(companyId: String, companyCode: String, companyName: String) {
+        repository.startLiveCloudSync(companyId, companyCode, companyName)
+    }
+
+    fun stopLiveCloudSync() {
+        repository.stopLiveCloudSync()
+    }
+
+    fun forceCloudSyncNow(
+        pushLocalFirst: Boolean = false,
+        companyIdOverride: String? = null
+    ) {
+        val currentUser = uiState.value.currentUser
+        val actorCode = currentUser?.employeeCode ?: "DEVICE"
+        val effectiveCompanyId = companyIdOverride?.takeIf { it.isNotBlank() }
+            ?: currentUser?.companyId?.takeIf { it.isNotBlank() }
+            ?: uiState.value.preferences.verifiedCompanyId
+        val shouldPush = pushLocalFirst || currentUser?.role == UserRole.ADMIN
+        viewModelScope.launch {
+            val res = repository.forceCloudSyncNow(
+                companyIdOverride = effectiveCompanyId,
+                actorCode = actorCode,
+                pushLocalFirst = shouldPush
+            )
+            transientState.value = transientState.value.copy(
+                statusBanner = res.fold(
+                    onSuccess = { it },
+                    onFailure = { it.message ?: "Unable to sync with cloud." }
+                )
+            )
+        }
     }
 
     fun signIn(identifier: String, password: String, portalRole: String? = null, rememberMe: Boolean = true) {
@@ -536,9 +583,14 @@ class OfficeOsViewModel(
         shiftWindow: String,
         contactType: String = com.example.data.local.ShiftContactType.SUPERVISOR,
         supervisorGender: String = com.example.data.local.StaffGender.MALE,
-        shiftName: String = "Morning Shift"
+        shiftName: String = "Morning Shift",
+        companyIdOverride: String? = null
     ) {
-        val adminCode = uiState.value.currentUser?.employeeCode ?: "admin"
+        val currentUser = uiState.value.currentUser
+        val adminCode = currentUser?.employeeCode ?: "admin"
+        val targetCompanyId = companyIdOverride?.takeIf { it.isNotBlank() }
+            ?: currentUser?.companyId?.takeIf { it.isNotBlank() }
+            ?: uiState.value.preferences.verifiedCompanyId
         viewModelScope.launch {
             val res = repository.saveSupervisor(
                 adminCode = adminCode,
@@ -551,11 +603,17 @@ class OfficeOsViewModel(
                 shiftWindow = shiftWindow,
                 contactType = contactType,
                 supervisorGender = supervisorGender,
-                shiftName = shiftName
+                shiftName = shiftName,
+                companyId = targetCompanyId
             )
+            val syncSuffix = if (repository.isCloudSyncConnected()) {
+                " Synced live to all company phones."
+            } else {
+                " Saved locally (connect Google Cloud Sync to push to other phones)."
+            }
             transientState.value = transientState.value.copy(
                 statusBanner = res.fold(
-                    onSuccess = { "Updated shift contact deployment for ${it.fullName}." },
+                    onSuccess = { "Updated ${it.fullName}.$syncSuffix" },
                     onFailure = { it.message ?: "Failed to save contact." }
                 )
             )
@@ -566,8 +624,9 @@ class OfficeOsViewModel(
         val adminCode = uiState.value.currentUser?.employeeCode ?: "admin"
         viewModelScope.launch {
             repository.deleteSupervisor(adminCode, supervisor)
+            val syncSuffix = if (repository.isCloudSyncConnected()) " Synced live to all phones." else ""
             transientState.value = transientState.value.copy(
-                statusBanner = "Removed ${supervisor.fullName} from supervisor roster."
+                statusBanner = "Removed ${supervisor.fullName} from roster.$syncSuffix"
             )
         }
     }
@@ -685,11 +744,34 @@ class OfficeOsViewModel(
 
     fun syncNow() {
         repository.triggerImmediateSync()
+        val currentUser = uiState.value.currentUser
+        val actorCode = currentUser?.employeeCode ?: "DEVICE"
+        val effectiveCompanyId = currentUser?.companyId?.takeIf { it.isNotBlank() }
+            ?: uiState.value.preferences.verifiedCompanyId
+        val isAdmin = currentUser?.role == UserRole.ADMIN
         viewModelScope.launch {
-            val centralRes = repository.pullCentralSyncBundle()
-            transientState.value = transientState.value.copy(
-                statusBanner = centralRes.getOrElse { "Triggered WorkManager sync batch." }
-            )
+            if (repository.isCloudSyncConnected()) {
+                val cloudRes = repository.forceCloudSyncNow(
+                    companyIdOverride = effectiveCompanyId,
+                    actorCode = actorCode,
+                    pushLocalFirst = isAdmin
+                )
+                // Also pull optional central REST bundle if configured
+                repository.pullCentralSyncBundle()
+                transientState.value = transientState.value.copy(
+                    statusBanner = cloudRes.fold(
+                        onSuccess = { it },
+                        onFailure = { it.message ?: "Cloud sync encountered an error." }
+                    )
+                )
+            } else {
+                val centralRes = repository.pullCentralSyncBundle()
+                transientState.value = transientState.value.copy(
+                    statusBanner = centralRes.getOrElse {
+                        "Sign in with Google for live multi-phone sync (local WorkManager batch queued)."
+                    }
+                )
+            }
         }
     }
 

@@ -71,10 +71,13 @@ import com.example.data.local.AllowedAppEntity
 import com.example.data.local.EmployeeEntity
 import com.example.data.local.FamilyEmergencyContactEntity
 import com.example.data.local.ProfileChangeHistoryEntity
+import com.example.data.local.ShiftContactType
+import com.example.data.local.StaffGender
 import com.example.data.local.SupervisorDeploymentEntity
 import com.example.data.local.SupervisorShiftSlot
 import com.example.data.local.UserRole
 import com.example.data.local.WorkAppCategory
+import com.example.data.remote.CloudSyncStatusCard
 import com.example.device.KvDevicePolicyController
 import com.example.ui.components.OfficeCard
 import com.example.ui.components.SectionHeader
@@ -120,7 +123,10 @@ fun AdminWorkforceTab(
         department: String,
         phoneNumber: String,
         shiftType: String,
-        shiftWindow: String
+        shiftWindow: String,
+        contactType: String,
+        supervisorGender: String,
+        shiftName: String
     ) -> Unit,
     onDeleteSupervisor: (SupervisorDeploymentEntity) -> Unit,
     onEnrollEmployee: (
@@ -159,6 +165,10 @@ fun AdminWorkforceTab(
         endHour: Int,
         endMinute: Int
     ) -> Unit,
+    onGoogleAuthSuccess: () -> Unit = {},
+    onGoogleAuthError: (String) -> Unit = {},
+    onForceSyncNow: () -> Unit = {},
+    onDisconnectCloudSync: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     var searchQuery by rememberSaveable { mutableStateOf("") }
@@ -433,11 +443,11 @@ fun AdminWorkforceTab(
             }
         }
 
-        // SECTION 2: Supervisor Shift Deployment & Direct-Call Numbers
+        // SECTION 2: Supervisor Shift Deployment & Direct-Call Shift Mobiles (Live Multi-Phone Cloud Sync)
         item(key = "supervisors_header") {
             SectionHeader(
-                title = "Supervisor Shift Deployment (${uiState.supervisors.size})",
-                subtitle = "Shown on Staff Login Sheet for one-tap calling without dialing",
+                title = "Supervisors & Shift Mobiles (${uiState.supervisors.size})",
+                subtitle = "Synced live to all company phones for one-tap calling",
                 trailing = {
                     Button(
                         onClick = {
@@ -456,10 +466,22 @@ fun AdminWorkforceTab(
             )
         }
 
+        item(key = "supervisors_cloud_sync_card") {
+            CloudSyncStatusCard(
+                syncStatus = uiState.cloudSyncStatus,
+                onGoogleAuthSuccess = onGoogleAuthSuccess,
+                onGoogleAuthError = onGoogleAuthError,
+                onForceSyncNow = onForceSyncNow,
+                onDisconnectCloudSync = onDisconnectCloudSync
+            )
+        }
+
         items(uiState.supervisors, key = { it.id }) { sup ->
-            val (slotLabel, bg, fg) = when (sup.shiftType) {
-                SupervisorShiftSlot.PRESENT_SHIFT -> Triple("PRESENT SHIFT", EmeraldSoft, EmeraldLive)
-                SupervisorShiftSlot.STAFF_SHIFT -> Triple("STAFF SHIFT", CobaltContainer, CobaltPrimary)
+            val isShiftMobile = sup.contactType == ShiftContactType.SHIFT_MOBILE
+            val (slotLabel, bg, fg) = when {
+                isShiftMobile -> Triple("SHIFT MOBILE • P${sup.priorityOrder}", CobaltContainer, CobaltPrimary)
+                sup.shiftType == SupervisorShiftSlot.PRESENT_SHIFT -> Triple("PRESENT SHIFT", EmeraldSoft, EmeraldLive)
+                sup.shiftType == SupervisorShiftSlot.STAFF_SHIFT -> Triple("STAFF SHIFT", CobaltContainer, CobaltPrimary)
                 else -> Triple("NEXT SHIFT", AmberSoft, AmberShift)
             }
             OfficeCard {
@@ -767,8 +789,19 @@ fun AdminWorkforceTab(
                 showSupervisorDialog = false
                 editingSupervisor = null
             },
-            onSave = { name, role, dept, phone, slot, window ->
-                onSaveSupervisor(editingSupervisor?.id, name, role, dept, phone, slot, window)
+            onSave = { name, role, dept, phone, slot, window, contactType, gender, shiftName ->
+                onSaveSupervisor(
+                    editingSupervisor?.id,
+                    name,
+                    role,
+                    dept,
+                    phone,
+                    slot,
+                    window,
+                    contactType,
+                    gender,
+                    shiftName
+                )
                 showSupervisorDialog = false
                 editingSupervisor = null
             }
@@ -1116,54 +1149,137 @@ private fun SupervisorEditorDialog(
         department: String,
         phoneNumber: String,
         shiftType: String,
-        shiftWindow: String
+        shiftWindow: String,
+        contactType: String,
+        supervisorGender: String,
+        shiftName: String
     ) -> Unit
 ) {
+    var contactType by rememberSaveable(existing?.id) {
+        mutableStateOf(existing?.contactType ?: ShiftContactType.SUPERVISOR)
+    }
+    var supervisorGender by rememberSaveable(existing?.id) {
+        mutableStateOf(existing?.supervisorGender ?: StaffGender.MALE)
+    }
     var fullName by rememberSaveable(existing?.id) { mutableStateOf(existing?.fullName ?: "") }
-    var roleTitle by rememberSaveable(existing?.id) { mutableStateOf(existing?.roleTitle ?: "Floor Duty Supervisor") }
+    var roleTitle by rememberSaveable(existing?.id) {
+        mutableStateOf(existing?.roleTitle ?: "Floor Duty Supervisor")
+    }
     var department by rememberSaveable(existing?.id) { mutableStateOf(existing?.department ?: "Operations") }
-    var phoneNumber by rememberSaveable(existing?.id) { mutableStateOf(existing?.phoneNumber ?: "+15550101009") }
-    var shiftType by rememberSaveable(existing?.id) { mutableStateOf(existing?.shiftType ?: SupervisorShiftSlot.PRESENT_SHIFT) }
+    var phoneNumber by rememberSaveable(existing?.id) { mutableStateOf(existing?.phoneNumber ?: "") }
+    var shiftType by rememberSaveable(existing?.id) {
+        mutableStateOf(existing?.shiftType ?: SupervisorShiftSlot.PRESENT_SHIFT)
+    }
+    var shiftName by rememberSaveable(existing?.id) {
+        mutableStateOf(existing?.shiftName ?: "Morning Shift")
+    }
     var shiftWindow by rememberSaveable(existing?.id) { mutableStateOf(existing?.shiftWindow ?: "08:00 – 16:00") }
+
+    val isShiftMobile = contactType == ShiftContactType.SHIFT_MOBILE
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text(if (existing == null) "Deploy Shift Supervisor" else "Edit Supervisor Deployment") },
+        title = {
+            Text(
+                when {
+                    existing != null -> "Edit ${if (isShiftMobile) "Shift Mobile" else "Supervisor"}"
+                    isShiftMobile -> "Add Official Shift Mobile"
+                    else -> "Deploy Shift Supervisor"
+                }
+            )
+        },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(text = "Contact Type", style = MaterialTheme.typography.labelMedium)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    FilterChip(
+                        selected = !isShiftMobile,
+                        onClick = {
+                            contactType = ShiftContactType.SUPERVISOR
+                            if (roleTitle == "Official Shift Mobile") roleTitle = "Floor Duty Supervisor"
+                        },
+                        label = { Text("Shift Supervisor") },
+                        modifier = Modifier.testTag("supervisor_type_chip")
+                    )
+                    FilterChip(
+                        selected = isShiftMobile,
+                        onClick = {
+                            contactType = ShiftContactType.SHIFT_MOBILE
+                            if (roleTitle == "Floor Duty Supervisor") roleTitle = "Official Shift Mobile"
+                        },
+                        label = { Text("Shift Mobile") },
+                        modifier = Modifier.testTag("shift_mobile_type_chip")
+                    )
+                }
                 OutlinedTextField(
                     value = fullName,
                     onValueChange = { fullName = it },
-                    label = { Text("Supervisor Name") },
+                    label = { Text(if (isShiftMobile) "Shift Mobile Label" else "Supervisor Name") },
+                    placeholder = { Text(if (isShiftMobile) "e.g. 1st Shift Mobile Desk" else "e.g. Rajesh Kumar") },
                     singleLine = true,
-                    modifier = Modifier.testTag("supervisor_name_input")
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("supervisor_name_input")
                 )
                 OutlinedTextField(
                     value = phoneNumber,
                     onValueChange = { phoneNumber = it },
-                    label = { Text("Direct Call Phone Number (Admin Only)") },
+                    label = { Text("Direct Call Phone Number") },
+                    placeholder = { Text("+91 9876543210") },
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
                     singleLine = true,
-                    modifier = Modifier.testTag("supervisor_phone_input")
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("supervisor_phone_input")
                 )
                 OutlinedTextField(
-                    value = roleTitle,
-                    onValueChange = { roleTitle = it },
-                    label = { Text("Role Title") },
-                    singleLine = true
-                )
-                OutlinedTextField(
-                    value = department,
-                    onValueChange = { department = it },
-                    label = { Text("Department") },
-                    singleLine = true
+                    value = shiftName,
+                    onValueChange = { shiftName = it },
+                    label = { Text("Shift Name") },
+                    placeholder = { Text("Morning Shift / 1st Shift") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
                 )
                 OutlinedTextField(
                     value = shiftWindow,
                     onValueChange = { shiftWindow = it },
                     label = { Text("Shift Timing Window") },
-                    singleLine = true
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
                 )
+                OutlinedTextField(
+                    value = roleTitle,
+                    onValueChange = { roleTitle = it },
+                    label = { Text("Role / Purpose") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = department,
+                    onValueChange = { department = it },
+                    label = { Text("Department") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                if (!isShiftMobile) {
+                    Text(text = "Supervisor Group", style = MaterialTheme.typography.labelMedium)
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf(
+                            StaffGender.MALE to "Male",
+                            StaffGender.FEMALE to "Female"
+                        ).forEach { (g, label) ->
+                            FilterChip(
+                                selected = supervisorGender == g,
+                                onClick = { supervisorGender = g },
+                                label = { Text(label) }
+                            )
+                        }
+                    }
+                }
+                Text(text = "Shift Slot", style = MaterialTheme.typography.labelMedium)
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     listOf(
                         SupervisorShiftSlot.PRESENT_SHIFT to "Present Shift",
@@ -1181,10 +1297,22 @@ private fun SupervisorEditorDialog(
         },
         confirmButton = {
             Button(
-                onClick = { onSave(fullName, roleTitle, department, phoneNumber, shiftType, shiftWindow) },
+                onClick = {
+                    onSave(
+                        fullName,
+                        roleTitle,
+                        department,
+                        phoneNumber,
+                        shiftType,
+                        shiftWindow,
+                        contactType,
+                        if (isShiftMobile) StaffGender.ALL else supervisorGender,
+                        shiftName
+                    )
+                },
                 modifier = Modifier.testTag("confirm_save_supervisor_button")
             ) {
-                Text("Save Deployment")
+                Text("Save & Sync")
             }
         },
         dismissButton = {

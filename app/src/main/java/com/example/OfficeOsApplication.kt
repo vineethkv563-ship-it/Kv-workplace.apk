@@ -65,6 +65,9 @@ class OfficeOsApplication : Application() {
     lateinit var batteryMonitorEngine: BatteryMonitorEngine
         private set
 
+    var cloudSyncRepository: com.example.data.remote.FirestoreCloudSyncRepository? = null
+        private set
+
     lateinit var batteryMonitoringRepository: BatteryMonitoringRepository
         private set
 
@@ -79,6 +82,23 @@ class OfficeOsApplication : Application() {
 
         val locationEngine = LocationEngine(this)
 
+        cloudSyncRepository = runCatching {
+            if (com.google.firebase.FirebaseApp.getApps(this).isEmpty()) {
+                com.google.firebase.FirebaseApp.initializeApp(this)
+            }
+            if (com.google.firebase.FirebaseApp.getApps(this).isNotEmpty()) {
+                com.example.data.remote.FirestoreCloudSyncRepository(
+                    context = this,
+                    officeOsDao = database.officeOsDao(),
+                    workplaceModeDao = database.workplaceModeDao(),
+                    enterpriseDao = database.enterprisePortalDao(),
+                    secureVault = secureVault
+                )
+            } else {
+                null
+            }
+        }.getOrNull()
+
         repository = OfficeOsRepository(
             context = this,
             dao = database.officeOsDao(),
@@ -88,7 +108,8 @@ class OfficeOsApplication : Application() {
             workProfileInspector = WorkProfileInspector(this),
             excelReportExporter = ExcelReportExporter(this),
             workplaceModeDao = database.workplaceModeDao(),
-            enterpriseDao = database.enterprisePortalDao()
+            enterpriseDao = database.enterprisePortalDao(),
+            cloudSyncRepository = cloudSyncRepository
         )
 
         batteryMonitoringRepository = BatteryMonitoringRepository(
@@ -124,7 +145,9 @@ class OfficeOsApplication : Application() {
         workplaceModeRepository = WorkplaceModeRepository(
             context = this,
             officeOsDao = database.officeOsDao(),
-            workplaceModeDao = database.workplaceModeDao()
+            workplaceModeDao = database.workplaceModeDao(),
+            enterpriseDao = database.enterprisePortalDao(),
+            cloudSyncRepository = cloudSyncRepository
         )
 
         enterprisePortalRepository = EnterprisePortalRepository(
@@ -141,7 +164,8 @@ class OfficeOsApplication : Application() {
             context = this,
             officeOsDao = database.officeOsDao(),
             enterpriseDao = database.enterprisePortalDao(),
-            secureVault = secureVault
+            secureVault = secureVault,
+            cloudSyncRepository = cloudSyncRepository
         )
 
         appScope.launch {

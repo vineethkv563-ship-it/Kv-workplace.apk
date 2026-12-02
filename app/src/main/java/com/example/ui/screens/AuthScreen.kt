@@ -70,9 +70,11 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import com.example.R
+import com.example.data.local.ShiftContactType
 import com.example.data.local.SupervisorDeploymentEntity
 import com.example.data.local.SupervisorShiftSlot
 import com.example.data.local.WorkplaceModeConfigEntity
+import com.example.data.remote.CloudSyncStatusCard
 import com.example.device.WorkAppLauncher
 import com.example.ui.components.OfficeCard
 import com.example.ui.components.StatusPill
@@ -112,7 +114,11 @@ fun AuthScreen(
     onSupervisorDirectCallLogged: (SupervisorDeploymentEntity) -> Unit,
     onShowMessage: (String) -> Unit,
     onClearError: () -> Unit,
-    onForgotPasswordClick: (String) -> Unit = {}
+    onForgotPasswordClick: (String) -> Unit = {},
+    onGoogleAuthSuccess: () -> Unit = {},
+    onGoogleAuthError: (String) -> Unit = {},
+    onForceSyncNow: () -> Unit = {},
+    onDisconnectCloudSync: (() -> Unit)? = null
 ) {
     val context = LocalContext.current
     val savedStaff = uiState.savedStaffEmployee
@@ -157,7 +163,19 @@ fun AuthScreen(
         }
     }
 
-    val activeSupervisors = uiState.supervisors.filter { it.isActive }
+    val verifiedCompanyId = uiState.preferences.verifiedCompanyId.orEmpty()
+    val activeSupervisors = remember(uiState.supervisors, verifiedCompanyId) {
+        val companyScoped = uiState.supervisors.filter { sup ->
+            sup.isActive && (verifiedCompanyId.isBlank() || sup.companyId.isBlank() || sup.companyId.equals(verifiedCompanyId, ignoreCase = true))
+        }
+        companyScoped.sortedWith(
+            compareBy<SupervisorDeploymentEntity>(
+                { if (it.contactType == ShiftContactType.SHIFT_MOBILE) 0 else 1 },
+                { it.priorityOrder },
+                { it.fullName }
+            )
+        )
+    }
 
     Box(
         modifier = Modifier
@@ -580,13 +598,20 @@ fun AuthScreen(
                     }
                 }
 
-                // Supervisor Shift Deployment quick-call card
-                if (activeSupervisors.isNotEmpty()) {
-                    SupervisorShiftDeploymentCard(
-                        supervisors = activeSupervisors,
-                        onCallClick = { supervisor -> triggerSupervisorCall(supervisor) }
-                    )
-                }
+                // Live Multi-Phone Cloud Sync status card (Supervisor Details & Shift Mobiles)
+                CloudSyncStatusCard(
+                    syncStatus = uiState.cloudSyncStatus,
+                    onGoogleAuthSuccess = onGoogleAuthSuccess,
+                    onGoogleAuthError = onGoogleAuthError,
+                    onForceSyncNow = onForceSyncNow,
+                    onDisconnectCloudSync = onDisconnectCloudSync
+                )
+
+                // Supervisor Shift Deployment & Shift Mobile quick-call card
+                SupervisorShiftDeploymentCard(
+                    supervisors = activeSupervisors,
+                    onCallClick = { supervisor -> triggerSupervisorCall(supervisor) }
+                )
 
                 if (isDefaultHomeLauncher) {
                     OutlinedButton(
@@ -699,9 +724,11 @@ fun SupervisorDirectCallCard(
     onCallClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val (slotLabel, badgeBg, badgeFg) = when (supervisor.shiftType) {
-        SupervisorShiftSlot.PRESENT_SHIFT -> Triple("PRESENT SHIFT", EmeraldSoft, EmeraldLive)
-        SupervisorShiftSlot.STAFF_SHIFT -> Triple("STAFF SHIFT", CobaltContainer, CobaltPrimary)
+    val isShiftMobile = supervisor.contactType == ShiftContactType.SHIFT_MOBILE
+    val (slotLabel, badgeBg, badgeFg) = when {
+        isShiftMobile -> Triple("SHIFT MOBILE • P${supervisor.priorityOrder}", CobaltContainer, CobaltPrimary)
+        supervisor.shiftType == SupervisorShiftSlot.PRESENT_SHIFT -> Triple("PRESENT SHIFT", EmeraldSoft, EmeraldLive)
+        supervisor.shiftType == SupervisorShiftSlot.STAFF_SHIFT -> Triple("STAFF SHIFT", CobaltContainer, CobaltPrimary)
         else -> Triple("NEXT SHIFT", AmberSoft, AmberShift)
     }
 
@@ -741,9 +768,14 @@ fun SupervisorDirectCallCard(
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 Text(
-                    text = supervisor.shiftWindow,
+                    text = "${supervisor.shiftName.ifBlank { supervisor.shiftWindow }} • ${supervisor.shiftWindow}",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Text(
+                    text = supervisor.phoneNumber,
+                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
+                    color = CobaltPrimary
                 )
             }
 

@@ -1211,7 +1211,7 @@ export class CentralEcosystemController {
     const scopedCompanyId = assertTenantScope(claims, companyId);
     const today = new Date().toISOString().slice(0, 10);
 
-    const [floorsRes, mobilesRes, geoRes, reportsRes, themeRes] = await Promise.all([
+    const [floorsRes, mobilesRes, supervisorsRes, geoRes, reportsRes, themeRes] = await Promise.all([
       pool.query(
         `SELECT id, company_id AS "companyId", floor_name AS "floorName", area_name AS "areaName",
                 area_type AS "areaType", gender_scope AS "genderScope", is_active AS "isActive"
@@ -1228,6 +1228,30 @@ export class CentralEcosystemController {
            FROM company_shift_mobiles
           WHERE company_id = $1 AND is_active = TRUE
           ORDER BY priority_order ASC, created_at ASC`,
+        [scopedCompanyId],
+      ),
+      pool.query(
+        `SELECT id,
+                company_id AS "companyId",
+                full_name AS "fullName",
+                COALESCE(NULLIF(designation, ''), 'Floor Duty Supervisor') AS "roleTitle",
+                COALESCE(NULLIF(department, ''), 'Operations') AS "department",
+                COALESCE(contact_number, '') AS "phoneNumber",
+                'PRESENT_SHIFT' AS "shiftType",
+                COALESCE(NULLIF(shift_name, ''), 'Morning Shift') AS "shiftName",
+                '08:00 – 16:00' AS "shiftWindow",
+                is_active AS "isActive",
+                'SUPERVISOR' AS "contactType",
+                COALESCE(NULLIF(gender, ''), 'MALE') AS "supervisorGender",
+                1 AS "priorityOrder",
+                'On-Duty Floor Supervisor' AS "operationalPurpose",
+                EXTRACT(EPOCH FROM updated_at)::BIGINT * 1000 AS "updatedAt"
+           FROM employees
+          WHERE company_id = $1
+            AND role = 'SUPERVISOR'
+            AND is_active = TRUE
+            AND COALESCE(contact_number, '') <> ''
+          ORDER BY full_name ASC`,
         [scopedCompanyId],
       ),
       pool.query(
@@ -1272,6 +1296,7 @@ export class CentralEcosystemController {
       syncedAt: Date.now(),
       floorStructures: floorsRes.rows,
       shiftMobiles: mobilesRes.rows,
+      supervisors: supervisorsRes.rows,
       campusGeofence: geoRes.rows[0] || null,
       supervisorShiftReports: reportsRes.rows,
       workplaceTheme: themeRes.rows[0] || null,
