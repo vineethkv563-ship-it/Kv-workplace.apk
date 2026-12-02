@@ -10,15 +10,19 @@ import com.example.data.local.DutyRestrictionPolicyEntity
 import com.example.data.local.EmployeeEntity
 import com.example.data.local.WorkplaceModeConfigEntity
 import com.example.data.repository.WorkplaceModeRepository
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
 data class WorkplaceModeUiState(
     val modeConfig: WorkplaceModeConfigEntity = WorkplaceModeConfigEntity(),
+    val allCompanyModeConfigs: Map<String, WorkplaceModeConfigEntity> = emptyMap(),
+    val activeCompanyId: String = "",
     val dutyPolicy: DutyRestrictionPolicyEntity = DutyRestrictionPolicyEntity(),
     val dutyPhotos: List<DutyPhotoEntity> = emptyList(),
     val isBusy: Boolean = false,
@@ -31,18 +35,29 @@ class WorkplaceModeViewModel(
     private val repository: WorkplaceModeRepository
 ) : ViewModel() {
 
+    private val activeCompanyId = MutableStateFlow("")
     private val isBusy = MutableStateFlow(false)
     private val statusBanner = MutableStateFlow<String?>(null)
     private val errorBanner = MutableStateFlow<String?>(null)
     private val pendingShareIntent = MutableStateFlow<Intent?>(null)
 
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private val scopedModeConfigFlow = activeCompanyId.flatMapLatest { companyId ->
+        if (companyId.isBlank()) repository.modeConfigFlow
+        else repository.observeModeConfigForCompany(companyId)
+    }
+
     private val repoDataFlow = combine(
-        repository.modeConfigFlow,
+        scopedModeConfigFlow,
+        repository.allModeConfigsFlow,
+        activeCompanyId,
         repository.dutyRestrictionPolicyFlow,
         repository.allDutyPhotosFlow
-    ) { modeConfig, dutyPolicy, dutyPhotos ->
+    ) { modeConfig, allConfigs, scopedCompanyId, dutyPolicy, dutyPhotos ->
         WorkplaceModeUiState(
             modeConfig = modeConfig,
+            allCompanyModeConfigs = allConfigs.associateBy { it.companyId },
+            activeCompanyId = scopedCompanyId,
             dutyPolicy = dutyPolicy,
             dutyPhotos = dutyPhotos
         )
@@ -101,6 +116,44 @@ class WorkplaceModeViewModel(
         statusBanner.value = null
     }
 
+    fun setActiveCompanyScope(companyId: String) {
+        val clean = companyId.trim()
+        if (activeCompanyId.value != clean) {
+            activeCompanyId.value = clean
+        }
+    }
+
+    fun switchCompanyWorkplaceMode(
+        admin: EmployeeEntity,
+        targetCompanyId: String,
+        targetCompanyName: String,
+        targetMode: String,
+        festivalEventTitle: String = "",
+        festivalThemeKey: String = "DEFAULT"
+    ) {
+        viewModelScope.launch {
+            isBusy.value = true
+            repository.switchCompanyWorkplaceMode(
+                admin = admin,
+                targetCompanyId = targetCompanyId,
+                targetCompanyName = targetCompanyName,
+                targetMode = targetMode,
+                festivalEventTitle = festivalEventTitle,
+                festivalThemeKey = festivalThemeKey
+            ).onSuccess { updated ->
+                statusBanner.value = if (updated.isFestivalMode) {
+                    "Festival Mode activated for ${updated.companyName} ('${updated.festivalEventTitle}'). Synced only to ${updated.companyName} devices."
+                } else {
+                    "Duty Mode activated for ${updated.companyName} (Working Hours)."
+                }
+                errorBanner.value = null
+            }.onFailure {
+                errorBanner.value = it.message ?: "Failed to switch company workplace mode."
+            }
+            isBusy.value = false
+        }
+    }
+
     fun switchWorkplaceMode(
         admin: EmployeeEntity,
         targetMode: String,
@@ -111,7 +164,7 @@ class WorkplaceModeViewModel(
             repository.switchWorkplaceMode(admin, targetMode, festivalEventTitle)
                 .onSuccess { updated ->
                     statusBanner.value = if (updated.isFestivalMode) {
-                        "Festival Mode activated ('${updated.festivalEventTitle}'). Duty photo collection is now disabled across all portals."
+                        "Festival Mode activated ('${updated.festivalEventTitle}'). Duty photo collection is now disabled across authorized portals."
                     } else {
                         "Duty Mode activated (Working Hours). Official work photo capture is now enabled."
                     }

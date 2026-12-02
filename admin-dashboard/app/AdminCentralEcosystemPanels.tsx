@@ -64,6 +64,48 @@ interface FieldAuditRow {
   created_at: string;
 }
 
+interface WorkplaceThemeRow {
+  company_id: string;
+  active_mode: string;
+  festival_event_title: string;
+  festival_theme_key: string;
+  supervisor_duty_photo_access: boolean;
+  updated_by_code?: string;
+  updated_by_name?: string;
+}
+
+interface CompanyAdminRow {
+  id: string;
+  employee_code: string;
+  full_name: string;
+  company_id: string;
+  company_name: string;
+  assigned_site_name: string;
+  is_active: boolean;
+  admin_permissions_csv: string;
+  last_login_at?: string | null;
+}
+
+interface AdminActivityRow {
+  id: string;
+  admin_code: string;
+  action: string;
+  detail: string;
+  actor_code: string;
+  created_at: string;
+}
+
+const ADMIN_PERMISSION_OPTIONS = [
+  'STAFF_MANAGE',
+  'MASTER_EXCEL_MANAGE',
+  'FLOORS_MANAGE',
+  'SHIFTS_MANAGE',
+  'FESTIVAL_THEME_MANAGE',
+  'SUPERVISOR_MANAGE',
+  'REPORTS_VIEW',
+  'AUDIT_VIEW',
+] as const;
+
 interface Props {
   token: string;
   isSuperAdmin: boolean;
@@ -72,7 +114,7 @@ interface Props {
 }
 
 export function AdminCentralEcosystemPanel({ token, isSuperAdmin, apiFetch, onBanner }: Props) {
-  const [subTab, setSubTab] = useState<'STRUCTURES' | 'SHIFT_MOBILES' | 'GEOFENCE' | 'SUPERVISOR_BOARD' | 'AUDITS'>('STRUCTURES');
+  const [subTab, setSubTab] = useState<'STRUCTURES' | 'SHIFT_MOBILES' | 'GEOFENCE' | 'SUPERVISOR_BOARD' | 'THEMES' | 'ADMINS' | 'AUDITS'>('STRUCTURES');
   const [companyId, setCompanyId] = useState('comp-carelon');
 
   const [structures, setStructures] = useState<FloorStructureRow[]>([]);
@@ -95,6 +137,22 @@ export function AdminCentralEcosystemPanel({ token, isSuperAdmin, apiFetch, onBa
     completed: SupervisorShiftReportRow[];
   }>({ onDuty: [], upcomingExpected: [], notReported: [], completed: [] });
   const [audits, setAudits] = useState<FieldAuditRow[]>([]);
+  const [workplaceTheme, setWorkplaceTheme] = useState<WorkplaceThemeRow>({
+    company_id: 'comp-carelon',
+    active_mode: 'DUTY',
+    festival_event_title: '',
+    festival_theme_key: 'DEFAULT',
+    supervisor_duty_photo_access: false,
+  });
+  const [companyAdmins, setCompanyAdmins] = useState<CompanyAdminRow[]>([]);
+  const [selectedAdminActivity, setSelectedAdminActivity] = useState<{ adminCode: string; logs: AdminActivityRow[] } | null>(null);
+
+  // Create Company Admin form (Super Admin only)
+  const [newAdminCode, setNewAdminCode] = useState('');
+  const [newAdminName, setNewAdminName] = useState('');
+  const [newAdminPassword, setNewAdminPassword] = useState('Admin@KV2026');
+  const [newAdminSite, setNewAdminSite] = useState('');
+  const [newAdminPerms, setNewAdminPerms] = useState<string[]>(['ALL']);
 
   // Floor structure form
   const [floorName, setFloorName] = useState('1st Floor');
@@ -121,12 +179,14 @@ export function AdminCentralEcosystemPanel({ token, isSuperAdmin, apiFetch, onBa
     try {
       const q = isSuperAdmin && companyId ? `?companyId=${encodeURIComponent(companyId)}&includeInactive=true` : '?includeInactive=true';
       const qShort = isSuperAdmin && companyId ? `?companyId=${encodeURIComponent(companyId)}` : '';
-      const [strRes, mobRes, geoRes, brdRes, audRes] = await Promise.all([
+      const [strRes, mobRes, geoRes, brdRes, audRes, themeRes, adminsRes] = await Promise.all([
         apiFetch(`/api/v1/central/floor-structures${q}`, token),
         apiFetch(`/api/v1/central/shift-mobiles${q}`, token),
         apiFetch(`/api/v1/central/campus-geofence${qShort}`, token),
         apiFetch(`/api/v1/central/supervisor-shift-board${qShort}`, token),
         apiFetch(`/api/v1/central/activity-audits${qShort}`, token),
+        apiFetch(`/api/v1/central/workplace-theme${qShort}`, token),
+        isSuperAdmin ? apiFetch(`/api/v1/super-admin/company-admins${qShort}`, token) : Promise.resolve({ admins: [] }),
       ]);
       setStructures(strRes.structures || []);
       setShiftMobiles(mobRes.shiftMobiles || []);
@@ -138,6 +198,8 @@ export function AdminCentralEcosystemPanel({ token, isSuperAdmin, apiFetch, onBa
         completed: brdRes.completed || [],
       });
       setAudits(audRes.audits || []);
+      if (themeRes.theme) setWorkplaceTheme(themeRes.theme);
+      if (isSuperAdmin) setCompanyAdmins(adminsRes.admins || []);
     } catch (err) {
       onBanner((err as Error).message);
     }
@@ -318,12 +380,120 @@ export function AdminCentralEcosystemPanel({ token, isSuperAdmin, apiFetch, onBa
     }
   }
 
+  async function handleSaveWorkplaceTheme(e: React.FormEvent) {
+    e.preventDefault();
+    try {
+      await apiFetch('/api/v1/central/workplace-theme', token, {
+        method: 'PUT',
+        body: JSON.stringify({
+          companyId,
+          activeMode: workplaceTheme.active_mode,
+          festivalEventTitle: workplaceTheme.festival_event_title,
+          festivalThemeKey: workplaceTheme.festival_theme_key,
+          supervisorDutyPhotoAccess: workplaceTheme.supervisor_duty_photo_access,
+        }),
+      });
+      onBanner(
+        `Festival Theme & Mode saved for ${workplaceTheme.company_id || companyId}. Synced exclusively to authorized users of that company.`,
+      );
+      await loadAll();
+    } catch (err) {
+      onBanner((err as Error).message);
+    }
+  }
+
+  function toggleNewAdminPerm(perm: string) {
+    if (perm === 'ALL') {
+      setNewAdminPerms(['ALL']);
+      return;
+    }
+    const base = newAdminPerms.filter((p) => p !== 'ALL');
+    const next = base.includes(perm) ? base.filter((p) => p !== perm) : [...base, perm];
+    setNewAdminPerms(next.length > 0 ? next : ['ALL']);
+  }
+
+  async function handleCreateCompanyAdmin(e: React.FormEvent) {
+    e.preventDefault();
+    try {
+      await apiFetch('/api/v1/super-admin/company-admins', token, {
+        method: 'POST',
+        body: JSON.stringify({
+          companyId,
+          loginId: newAdminCode,
+          displayName: newAdminName,
+          password: newAdminPassword,
+          assignedSiteName: newAdminSite,
+          permissionsCsv: newAdminPerms.join(','),
+        }),
+      });
+      setNewAdminCode('');
+      setNewAdminName('');
+      setNewAdminSite('');
+      setNewAdminPerms(['ALL']);
+      onBanner(`Company Admin created and assigned strictly to ${companyId}.`);
+      await loadAll();
+    } catch (err) {
+      onBanner((err as Error).message);
+    }
+  }
+
+  async function handleToggleAdminStatus(admin: CompanyAdminRow) {
+    try {
+      await apiFetch(`/api/v1/super-admin/company-admins/${admin.id}`, token, {
+        method: 'PUT',
+        body: JSON.stringify({
+          loginId: admin.employee_code,
+          displayName: admin.full_name,
+          companyId: admin.company_id,
+          assignedSiteName: admin.assigned_site_name,
+          isActive: !admin.is_active,
+          permissionsCsv: admin.admin_permissions_csv,
+        }),
+      });
+      onBanner(`${admin.employee_code} ${admin.is_active ? 'suspended' : 'reactivated'}.`);
+      await loadAll();
+    } catch (err) {
+      onBanner((err as Error).message);
+    }
+  }
+
+  async function handleRemoveAdmin(admin: CompanyAdminRow) {
+    try {
+      await apiFetch(`/api/v1/super-admin/company-admins/${admin.id}`, token, {
+        method: 'DELETE',
+      });
+      onBanner(`Removed Company Admin ${admin.employee_code}.`);
+      await loadAll();
+    } catch (err) {
+      onBanner((err as Error).message);
+    }
+  }
+
+  async function handleLoadAdminActivity(admin: CompanyAdminRow) {
+    try {
+      const res = await apiFetch(`/api/v1/super-admin/company-admins/${admin.id}/activity`, token);
+      setSelectedAdminActivity({ adminCode: admin.employee_code, logs: res.activity || [] });
+    } catch (err) {
+      onBanner((err as Error).message);
+    }
+  }
+
+  const tabs: Array<[typeof subTab, string]> = [
+    ['STRUCTURES', 'Floors, Zones & Wings'],
+    ['SHIFT_MOBILES', 'Shift Mobile Numbers (Priority 1)'],
+    ['GEOFENCE', 'Campus Geofence'],
+    ['THEMES', 'Company Festival Theme'],
+    ['SUPERVISOR_BOARD', 'Supervisor Shift Report Board'],
+    ...(isSuperAdmin ? ([['ADMINS', 'Admin Account Assignment']] as Array<[typeof subTab, string]>) : []),
+    ['AUDITS', 'Field Activity Audit Log'],
+  ];
+
   return (
     <section className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-4 bg-white border border-slate-200 rounded-2xl p-5">
         <div>
           <p className="text-xs font-mono text-blue-600 uppercase">Centralized Multi-Company Operations</p>
-          <h2 className="text-xl font-bold text-slate-900">Zones, Shift Mobiles, Campus Geofence & Supervisor Duty Board</h2>
+          <h2 className="text-xl font-bold text-slate-900">Zones, Shift Mobiles, Festival Themes, Geofence & RBAC Admin Control</h2>
         </div>
         {isSuperAdmin && (
           <div className="flex items-center gap-2">
@@ -339,15 +509,7 @@ export function AdminCentralEcosystemPanel({ token, isSuperAdmin, apiFetch, onBa
       </div>
 
       <div className="flex flex-wrap gap-2">
-        {(
-          [
-            ['STRUCTURES', 'Floors, Zones & Wings'],
-            ['SHIFT_MOBILES', 'Shift Mobile Numbers (Priority 1)'],
-            ['GEOFENCE', 'Campus Geofence'],
-            ['SUPERVISOR_BOARD', 'Supervisor Shift Report Board'],
-            ['AUDITS', 'Field Activity Audit Log'],
-          ] as const
-        ).map(([id, label]) => (
+        {tabs.map(([id, label]) => (
           <button
             key={id}
             onClick={() => setSubTab(id)}
@@ -548,6 +710,154 @@ export function AdminCentralEcosystemPanel({ token, isSuperAdmin, apiFetch, onBa
             </button>
           )}
         </form>
+      )}
+
+      {subTab === 'THEMES' && (
+        <form onSubmit={handleSaveWorkplaceTheme} className="bg-white border border-slate-200 rounded-2xl p-6 space-y-4 max-w-2xl">
+          <div>
+            <h3 className="font-bold text-slate-900">Company-Isolated Festival Theme & Workplace Mode</h3>
+            <p className="text-xs text-slate-600 mt-1">
+              Changes apply strictly to <span className="font-mono font-semibold">{workplaceTheme.company_id || companyId}</span> (Admin, Supervisors, and Staff). Other companies are completely isolated.
+            </p>
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            <select
+              value={workplaceTheme.active_mode}
+              onChange={(e) => setWorkplaceTheme({ ...workplaceTheme, active_mode: e.target.value })}
+              className="rounded-xl border border-slate-300 px-3 py-2 text-sm"
+            >
+              <option value="DUTY">DUTY MODE (Working Hours)</option>
+              <option value="FESTIVAL">FESTIVAL MODE (Celebration Theme)</option>
+            </select>
+            <select
+              value={workplaceTheme.festival_theme_key}
+              onChange={(e) => setWorkplaceTheme({ ...workplaceTheme, festival_theme_key: e.target.value })}
+              className="rounded-xl border border-slate-300 px-3 py-2 text-sm"
+            >
+              <option value="DEFAULT">Default Workplace Theme</option>
+              <option value="DIWALI">Diwali Festival Gold</option>
+              <option value="PONGAL">Pongal Harvest Theme</option>
+              <option value="HOLI">Holi Colors Theme</option>
+              <option value="CHRISTMAS">Christmas & New Year</option>
+              <option value="EID">Eid Celebration</option>
+              <option value="ANNUAL_DAY">Company Annual Day</option>
+            </select>
+            <input
+              value={workplaceTheme.festival_event_title}
+              onChange={(e) => setWorkplaceTheme({ ...workplaceTheme, festival_event_title: e.target.value })}
+              placeholder="Festival Event Title (e.g., Diwali Celebration 2026)"
+              className="md:col-span-2 rounded-xl border border-slate-300 px-3 py-2 text-sm"
+            />
+          </div>
+          <label className="flex items-center gap-2 text-sm text-slate-700">
+            <input
+              type="checkbox"
+              checked={workplaceTheme.supervisor_duty_photo_access}
+              onChange={(e) => setWorkplaceTheme({ ...workplaceTheme, supervisor_duty_photo_access: e.target.checked })}
+            />
+            Allow Company Supervisors to view Duty Photos
+          </label>
+          <button type="submit" className="rounded-xl bg-blue-600 text-white px-5 py-2.5 text-sm font-semibold hover:bg-blue-500">
+            Save & Sync Company Theme
+          </button>
+        </form>
+      )}
+
+      {subTab === 'ADMINS' && isSuperAdmin && (
+        <div className="space-y-5">
+          <form onSubmit={handleCreateCompanyAdmin} className="bg-white border border-slate-200 rounded-2xl p-5 space-y-4">
+            <h3 className="font-bold text-slate-900">Assign New Company / Site Admin Account</h3>
+            <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
+              <input value={newAdminCode} onChange={(e) => setNewAdminCode(e.target.value)} placeholder="Login ID (e.g. CAR-ADMIN-2)" className="rounded-xl border border-slate-300 px-3 py-2 text-sm" required />
+              <input value={newAdminName} onChange={(e) => setNewAdminName(e.target.value)} placeholder="Display Name" className="rounded-xl border border-slate-300 px-3 py-2 text-sm" required />
+              <input value={newAdminSite} onChange={(e) => setNewAdminSite(e.target.value)} placeholder="Assigned Site (optional)" className="rounded-xl border border-slate-300 px-3 py-2 text-sm" />
+              <input type="password" value={newAdminPassword} onChange={(e) => setNewAdminPassword(e.target.value)} placeholder="Initial Password (8+ chars)" className="rounded-xl border border-slate-300 px-3 py-2 text-sm" required />
+            </div>
+            <div className="flex flex-wrap gap-2 items-center">
+              <span className="text-xs font-semibold text-slate-600">Permissions:</span>
+              <button
+                type="button"
+                onClick={() => toggleNewAdminPerm('ALL')}
+                className={`px-3 py-1 rounded-full text-xs font-semibold border ${newAdminPerms.includes('ALL') ? 'bg-blue-600 text-white border-blue-600' : 'bg-white text-slate-700 border-slate-300'}`}
+              >
+                ALL (Full Company Admin)
+              </button>
+              {ADMIN_PERMISSION_OPTIONS.map((perm) => (
+                <button
+                  key={perm}
+                  type="button"
+                  onClick={() => toggleNewAdminPerm(perm)}
+                  className={`px-3 py-1 rounded-full text-xs font-semibold border ${!newAdminPerms.includes('ALL') && newAdminPerms.includes(perm) ? 'bg-emerald-600 text-white border-emerald-600' : 'bg-white text-slate-700 border-slate-300'}`}
+                >
+                  {perm}
+                </button>
+              ))}
+            </div>
+            <button type="submit" className="rounded-xl bg-blue-600 text-white px-5 py-2 text-sm font-semibold hover:bg-blue-500">
+              Create & Assign Admin
+            </button>
+          </form>
+
+          <div className="bg-white border border-slate-200 rounded-2xl overflow-hidden">
+            <table className="w-full text-sm">
+              <thead className="bg-slate-50 border-b border-slate-200 text-left">
+                <tr>
+                  <th className="p-3">Login ID</th>
+                  <th className="p-3">Name</th>
+                  <th className="p-3">Company / Site</th>
+                  <th className="p-3">Permissions</th>
+                  <th className="p-3">Status</th>
+                  <th className="p-3">Actions</th>
+                </tr>
+              </thead>
+              <tbody>
+                {companyAdmins.map((admin) => (
+                  <tr key={admin.id} className="border-b border-slate-100">
+                    <td className="p-3 font-mono font-semibold">{admin.employee_code}</td>
+                    <td className="p-3">{admin.full_name}</td>
+                    <td className="p-3">{admin.company_name} • {admin.assigned_site_name || 'All Sites'}</td>
+                    <td className="p-3 font-mono text-xs">{admin.admin_permissions_csv}</td>
+                    <td className="p-3">
+                      <span className={`px-2 py-0.5 rounded-full text-xs font-semibold ${admin.is_active ? 'bg-emerald-100 text-emerald-700' : 'bg-rose-100 text-rose-700'}`}>
+                        {admin.is_active ? 'ACTIVE' : 'SUSPENDED'}
+                      </span>
+                    </td>
+                    <td className="p-3 flex gap-3">
+                      <button onClick={() => handleToggleAdminStatus(admin)} className="text-xs font-semibold text-amber-600 hover:underline">
+                        {admin.is_active ? 'Suspend' : 'Activate'}
+                      </button>
+                      <button onClick={() => handleLoadAdminActivity(admin)} className="text-xs font-semibold text-blue-600 hover:underline">
+                        Activity
+                      </button>
+                      <button onClick={() => handleRemoveAdmin(admin)} className="text-xs font-semibold text-rose-600 hover:underline">
+                        Remove
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+
+          {selectedAdminActivity && (
+            <div className="bg-white border border-slate-200 rounded-2xl p-5 space-y-2">
+              <div className="flex items-center justify-between">
+                <h4 className="font-bold text-slate-900">Login & Activity History — {selectedAdminActivity.adminCode}</h4>
+                <button onClick={() => setSelectedAdminActivity(null)} className="text-xs text-slate-500 hover:underline">Close</button>
+              </div>
+              {selectedAdminActivity.logs.length === 0 ? (
+                <p className="text-xs text-slate-500">No activity recorded yet.</p>
+              ) : (
+                selectedAdminActivity.logs.map((entry) => (
+                  <div key={entry.id} className="flex items-center justify-between border-b border-slate-100 py-1.5 text-xs">
+                    <span><strong className="font-mono">{entry.action}</strong> — {entry.detail} (by {entry.actor_code})</span>
+                    <span className="font-mono text-slate-500">{new Date(entry.created_at).toLocaleString()}</span>
+                  </div>
+                ))
+              )}
+            </div>
+          )}
+        </div>
       )}
 
       {subTab === 'SUPERVISOR_BOARD' && (

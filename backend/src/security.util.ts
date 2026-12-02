@@ -78,6 +78,26 @@ export function hashSessionToken(token: string): string {
   return crypto.createHash('sha256').update(token).digest('hex');
 }
 
+export const ADMIN_PERMISSION_KEYS = [
+  'ALL',
+  'STAFF_MANAGE',
+  'MASTER_EXCEL_MANAGE',
+  'FLOORS_MANAGE',
+  'SHIFTS_MANAGE',
+  'FESTIVAL_THEME_MANAGE',
+  'SUPERVISOR_MANAGE',
+  'REPORTS_VIEW',
+  'AUDIT_VIEW',
+] as const;
+
+export function parsePermissionsCsv(csv?: string | null): string[] {
+  const tokens = String(csv || 'ALL')
+    .split(',')
+    .map((p) => p.trim().toUpperCase())
+    .filter(Boolean);
+  return tokens.length > 0 ? Array.from(new Set(tokens)) : ['ALL'];
+}
+
 export interface SessionClaims {
   sub: string;
   role: string;
@@ -86,6 +106,8 @@ export interface SessionClaims {
   companyId?: string;
   companyCode?: string;
   isSuperAdmin?: boolean;
+  assignedSite?: string;
+  permissions?: string[];
 }
 
 export function signSessionJwt(claims: SessionClaims): string {
@@ -116,7 +138,7 @@ export function requireRoles(claims: SessionClaims, allowedRoles: string[]): voi
 export function requireSuperAdminClaim(claims: SessionClaims): void {
   if (claims.role !== 'ADMIN' || !claims.isSuperAdmin) {
     throw new HttpException(
-      'Forbidden: Super Admin access is required for company management.',
+      'Forbidden: Super Admin access is required for global platform management.',
       HttpStatus.FORBIDDEN,
     );
   }
@@ -136,6 +158,65 @@ export function assertTenantScope(
     );
   }
   return targetCompanyId || claims.companyId || '';
+}
+
+export function assertSiteScope(
+  claims: SessionClaims,
+  targetSite?: string | null,
+): void {
+  if (claims.isSuperAdmin) return;
+  const boundSite = (claims.assignedSite || '').trim();
+  const requestedSite = (targetSite || '').trim();
+  if (boundSite && requestedSite && boundSite.toLowerCase() !== requestedSite.toLowerCase()) {
+    throw new HttpException(
+      `Forbidden: account is restricted to assigned site '${boundSite}'.`,
+      HttpStatus.FORBIDDEN,
+    );
+  }
+}
+
+export function assertPermission(
+  claims: SessionClaims,
+  requiredPermission?: string | null,
+): void {
+  if (!requiredPermission) return;
+  if (claims.isSuperAdmin) return;
+  if (claims.role !== 'ADMIN') return;
+  const granted = (claims.permissions && claims.permissions.length > 0
+    ? claims.permissions
+    : ['ALL']
+  ).map((p) => p.toUpperCase());
+  const normalized = requiredPermission.trim().toUpperCase();
+  if (!granted.includes('ALL') && !granted.includes(normalized)) {
+    throw new HttpException(
+      `Forbidden: Admin account lacks required permission '${normalized}'.`,
+      HttpStatus.FORBIDDEN,
+    );
+  }
+}
+
+/**
+ * Unified 5-point server-side access control validator (Section 8):
+ * 1. User authentication (already verified via verifyBearerToken)
+ * 2. Company ID tenant isolation
+ * 3. Assigned site / location confinement
+ * 4. User role verification
+ * 5. Specific operation permission enforcement
+ */
+export function assertFivePointAccess(
+  claims: SessionClaims,
+  options: {
+    allowedRoles: string[];
+    targetCompanyId?: string | null;
+    targetSite?: string | null;
+    requiredPermission?: string | null;
+  },
+): string {
+  requireRoles(claims, options.allowedRoles);
+  const scopedCompanyId = assertTenantScope(claims, options.targetCompanyId);
+  assertSiteScope(claims, options.targetSite);
+  assertPermission(claims, options.requiredPermission);
+  return scopedCompanyId;
 }
 
 /**

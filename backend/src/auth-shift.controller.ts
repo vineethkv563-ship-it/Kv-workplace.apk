@@ -21,6 +21,7 @@ import {
   hashPasswordScrypt,
   hashSessionToken,
   normalizePhoneDigits,
+  parsePermissionsCsv,
   phonesMatch,
   requireRoles,
   signSessionJwt,
@@ -128,7 +129,9 @@ export class AuthAndShiftController {
     }
 
     const otpRes = await pool.query(
-      `SELECT ov.*, e.is_active, e.role, e.full_name, e.assigned_floor_name, e.assigned_area_name, e.contact_number
+      `SELECT ov.*, e.is_active, e.role, e.full_name, e.company_id, e.company_name,
+              COALESCE(e.assigned_site_name, '') AS assigned_site_name,
+              e.assigned_floor_name, e.assigned_area_name, e.contact_number
          FROM otp_verifications ov
          JOIN employees e ON e.id = ov.employee_id
         WHERE ov.phone_number = $1
@@ -170,6 +173,10 @@ export class AuthAndShiftController {
       role: challenge.role,
       code: challenge.employee_code,
       sid: sessionId,
+      companyId: challenge.company_id || '',
+      isSuperAdmin: false,
+      assignedSite: String(challenge.assigned_site_name || '').trim(),
+      permissions: [],
     });
 
     await pool.query(
@@ -335,19 +342,48 @@ export class AuthAndShiftController {
       await pool.query(`UPDATE employees SET last_login_at = NOW() WHERE id = $1`, [admin.id]);
     }
 
+    const isSuperAdmin =
+      Boolean(admin.is_super_admin) || String(admin.employee_code || '').toLowerCase() === 'admin';
+    const assignedSite = String(admin.assigned_site_name || '').trim();
+    const permissions = isSuperAdmin ? ['ALL'] : parsePermissionsCsv(admin.admin_permissions_csv);
+
     const accessToken = signSessionJwt({
       sub: admin.id,
       role: 'ADMIN',
       code: admin.employee_code,
+      companyId: admin.company_id || '',
+      isSuperAdmin,
+      assignedSite,
+      permissions,
     });
+
+    await pool
+      .query(
+        `INSERT INTO admin_activity_logs (admin_id, admin_code, company_id, assigned_site_name, event_type, detail, actor_code)
+         VALUES ($1, $2, $3, $4, 'LOGIN', $5, $2)`,
+        [
+          admin.id,
+          admin.employee_code,
+          admin.company_id || '',
+          assignedSite,
+          `Admin portal login (${isSuperAdmin ? 'Super Admin' : admin.company_name || 'Company Admin'}).`,
+        ],
+      )
+      .catch(() => undefined);
 
     return {
       accessToken,
+      isSuperAdmin,
       user: {
         id: admin.id,
         employeeCode: admin.employee_code,
         fullName: admin.full_name,
         role: admin.role,
+        isSuperAdmin,
+        companyId: admin.company_id || '',
+        companyName: admin.company_name || '',
+        assignedSiteName: assignedSite,
+        permissions,
       },
       serverTimestampMs: Date.now(),
     };

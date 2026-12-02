@@ -14,6 +14,8 @@ import {
 } from '@nestjs/common';
 import { Pool } from 'pg';
 import {
+  assertFivePointAccess,
+  assertPermission,
   assertTenantScope,
   requireRoles,
   requireSuperAdminClaim,
@@ -460,8 +462,11 @@ export class CentralEcosystemController {
     },
   ) {
     const claims = verifyBearerToken(authHeader);
-    requireRoles(claims, ['ADMIN']);
-    const scopedCompanyId = assertTenantScope(claims, body.companyId);
+    const scopedCompanyId = assertFivePointAccess(claims, {
+      allowedRoles: ['ADMIN'],
+      targetCompanyId: body.companyId,
+      requiredPermission: 'SHIFTS_MANAGE',
+    });
 
     const label = (body.label || '').trim();
     const phoneNumber = (body.phoneNumber || '').trim();
@@ -548,8 +553,11 @@ export class CentralEcosystemController {
     @Query('companyId') companyId?: string,
   ) {
     const claims = verifyBearerToken(authHeader);
-    requireRoles(claims, ['ADMIN']);
-    const scopedCompanyId = assertTenantScope(claims, companyId);
+    const scopedCompanyId = assertFivePointAccess(claims, {
+      allowedRoles: ['ADMIN'],
+      targetCompanyId: companyId,
+      requiredPermission: 'SHIFTS_MANAGE',
+    });
 
     const prevRes = await pool.query(
       `SELECT * FROM company_shift_mobiles WHERE id = $1 AND company_id = $2`,
@@ -981,8 +989,218 @@ export class CentralEcosystemController {
   }
 
   // =========================================================================
-  // 5. ANDROID ZERO-APK CENTRALIZED SYNC BUNDLE & FIELD ACTIVITY AUDIT LOGS
+  // 5. ANDROID ZERO-APK CENTRALIZED SYNC BUNDLE, COMPANY THEMES & RBAC MATRIX
   // =========================================================================
+
+  @Get('workplace-theme')
+  async getCompanyWorkplaceTheme(
+    @Headers('authorization') authHeader: string | undefined,
+    @Query('companyId') companyId?: string,
+  ) {
+    const claims = verifyBearerToken(authHeader);
+    const scopedCompanyId = assertTenantScope(claims, companyId);
+    const res = await pool.query(
+      `SELECT company_id AS "companyId", company_name AS "companyName", active_mode AS "activeMode",
+              festival_event_title AS "festivalEventTitle", festival_theme_key AS "festivalThemeKey",
+              supervisor_duty_photo_access AS "supervisorDutyPhotoAccess",
+              updated_by_code AS "updatedByCode", updated_by_name AS "updatedByName",
+              EXTRACT(EPOCH FROM updated_at)::BIGINT * 1000 AS "updatedAt"
+         FROM company_workplace_themes
+        WHERE company_id = $1
+        LIMIT 1`,
+      [scopedCompanyId],
+    );
+    return {
+      companyId: scopedCompanyId,
+      theme: res.rows[0] || {
+        companyId: scopedCompanyId,
+        companyName: '',
+        activeMode: 'DUTY',
+        festivalEventTitle: '',
+        festivalThemeKey: 'DEFAULT',
+        supervisorDutyPhotoAccess: false,
+        updatedByCode: 'SYSTEM',
+        updatedByName: 'KV Workplace System',
+        updatedAt: Date.now(),
+      },
+    };
+  }
+
+  @Put('workplace-theme')
+  async updateCompanyWorkplaceTheme(
+    @Headers('authorization') authHeader: string | undefined,
+    @Body()
+    body: {
+      companyId?: string;
+      companyName?: string;
+      activeMode: 'DUTY' | 'FESTIVAL';
+      festivalEventTitle?: string;
+      festivalThemeKey?: string;
+      supervisorDutyPhotoAccess?: boolean;
+    },
+  ) {
+    const claims = verifyBearerToken(authHeader);
+    // Strict 5-point check: Admin role + Tenant Company Scope + FESTIVAL_THEME_MANAGE permission
+    const scopedCompanyId = assertFivePointAccess(claims, {
+      allowedRoles: ['ADMIN'],
+      targetCompanyId: body.companyId,
+      requiredPermission: 'FESTIVAL_THEME_MANAGE',
+    });
+
+    const nextMode = String(body.activeMode || 'DUTY').toUpperCase() === 'FESTIVAL' ? 'FESTIVAL' : 'DUTY';
+    const themeKey = (body.festivalThemeKey || (nextMode === 'FESTIVAL' ? 'FESTIVAL_GOLD' : 'DEFAULT')).trim().toUpperCase();
+    const title =
+      nextMode === 'FESTIVAL'
+        ? (body.festivalEventTitle || 'Company Festival Celebration').trim()
+        : '';
+
+    const compRes = await pool.query(`SELECT name FROM companies WHERE id = $1 LIMIT 1`, [scopedCompanyId]);
+    const companyName = compRes.rows[0]?.name || (body.companyName || scopedCompanyId).trim();
+
+    const saved = await pool.query(
+      `INSERT INTO company_workplace_themes
+         (company_id, company_name, active_mode, festival_event_title, festival_theme_key,
+          supervisor_duty_photo_access, updated_by_code, updated_by_name, updated_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW())
+       ON CONFLICT (company_id)
+       DO UPDATE SET
+         company_name = EXCLUDED.company_name,
+         active_mode = EXCLUDED.active_mode,
+         festival_event_title = EXCLUDED.festival_event_title,
+         festival_theme_key = EXCLUDED.festival_theme_key,
+         supervisor_duty_photo_access = COALESCE($6, company_workplace_themes.supervisor_duty_photo_access),
+         updated_by_code = EXCLUDED.updated_by_code,
+         updated_by_name = EXCLUDED.updated_by_name,
+         updated_at = NOW()
+       RETURNING company_id AS "companyId", company_name AS "companyName", active_mode AS "activeMode",
+                 festival_event_title AS "festivalEventTitle", festival_theme_key AS "festivalThemeKey",
+                 supervisor_duty_photo_access AS "supervisorDutyPhotoAccess",
+                 updated_by_code AS "updatedByCode", updated_by_name AS "updatedByName",
+                 EXTRACT(EPOCH FROM updated_at)::BIGINT * 1000 AS "updatedAt"`,
+      [
+        scopedCompanyId,
+        companyName,
+        nextMode,
+        title,
+        themeKey,
+        body.supervisorDutyPhotoAccess ?? false,
+        claims.code,
+        claims.code,
+      ],
+    );
+
+    await logFieldAudit(
+      claims,
+      scopedCompanyId,
+      'COMPANY_WORKPLACE_THEME',
+      scopedCompanyId,
+      'THEME_SYNC_UPDATE',
+      'active_mode',
+      '',
+      `${nextMode} (${themeKey}${title ? `: ${title}` : ''})`,
+    );
+
+    return { theme: saved.rows[0] };
+  }
+
+  @Post('staff/self-profile')
+  async updateStaffSelfPersonalInfo(
+    @Headers('authorization') authHeader: string | undefined,
+    @Body()
+    body: {
+      targetEmployeeId?: string;
+      employeeCode?: string;
+      fullName?: string;
+      designation?: string;
+      companyId?: string;
+      companyName?: string;
+      role?: string;
+      isSuperAdmin?: boolean;
+      emergencyContactName?: string;
+      emergencyContactPhone?: string;
+      emergencyRelation?: string;
+    },
+  ) {
+    const claims = verifyBearerToken(authHeader);
+    // Staff cannot modify another employee's record
+    if (body.targetEmployeeId && body.targetEmployeeId !== claims.sub) {
+      throw new HttpException('Forbidden: employees can only update their own personal details.', HttpStatus.FORBIDDEN);
+    }
+    // Staff cannot modify protected HR master fields or escalate privileges
+    if (
+      body.employeeCode !== undefined ||
+      body.fullName !== undefined ||
+      body.designation !== undefined ||
+      body.companyId !== undefined ||
+      body.companyName !== undefined ||
+      body.role !== undefined ||
+      body.isSuperAdmin !== undefined
+    ) {
+      throw new HttpException(
+        'Forbidden: Employee ID, official name, designation, company details, and role cannot be modified by staff.',
+        HttpStatus.FORBIDDEN,
+      );
+    }
+
+    const contactName = (body.emergencyContactName || '').trim();
+    const contactPhone = (body.emergencyContactPhone || '').trim();
+    const relation = (body.emergencyRelation || 'Emergency Contact').trim();
+    if (!contactName || contactPhone.replace(/\D/g, '').length < 7) {
+      throw new HttpException('Valid emergency contact name and phone number are required.', HttpStatus.BAD_REQUEST);
+    }
+
+    const scopedCompanyId = assertTenantScope(claims);
+    await logFieldAudit(
+      claims,
+      scopedCompanyId || 'PLATFORM',
+      'STAFF_PERSONAL_PROFILE',
+      claims.sub,
+      'SELF_EMERGENCY_CONTACT_UPDATE',
+      'emergency_contact',
+      '',
+      `${contactName} (${relation}) • ${contactPhone}`,
+      'ANDROID_APP',
+    );
+    return {
+      updated: true,
+      employeeId: claims.sub,
+      emergencyContactName: contactName,
+      emergencyContactPhone: contactPhone,
+      emergencyRelation: relation,
+    };
+  }
+
+  @Get('rbac/access-matrix')
+  async getCallerAccessMatrix(@Headers('authorization') authHeader: string | undefined) {
+    const claims = verifyBearerToken(authHeader);
+    const tier =
+      claims.role === 'ADMIN' && claims.isSuperAdmin
+        ? 'SUPER_ADMIN'
+        : claims.role === 'ADMIN'
+          ? 'COMPANY_ADMIN'
+          : claims.role === 'SUPERVISOR'
+            ? 'SUPERVISOR'
+            : 'STAFF';
+    return {
+      userId: claims.sub,
+      code: claims.code,
+      role: claims.role,
+      controlTier: tier,
+      isSuperAdmin: Boolean(claims.isSuperAdmin),
+      companyId: claims.companyId || '',
+      assignedSite: claims.assignedSite || '',
+      permissions: claims.isSuperAdmin ? ['ALL'] : claims.permissions || [],
+      capabilities: {
+        viewAllCompanies: tier === 'SUPER_ADMIN',
+        createCompanies: tier === 'SUPER_ADMIN',
+        globalBackendSettings: tier === 'SUPER_ADMIN',
+        manageCompanyAdmins: tier === 'SUPER_ADMIN',
+        manageOwnCompany: tier === 'SUPER_ADMIN' || tier === 'COMPANY_ADMIN',
+        operationalSupervision: tier === 'SUPER_ADMIN' || tier === 'COMPANY_ADMIN' || tier === 'SUPERVISOR',
+        personalStaffPortal: true,
+      },
+    };
+  }
 
   @Get('sync/bundle')
   async getCentralSyncBundle(
@@ -993,7 +1211,7 @@ export class CentralEcosystemController {
     const scopedCompanyId = assertTenantScope(claims, companyId);
     const today = new Date().toISOString().slice(0, 10);
 
-    const [floorsRes, mobilesRes, geoRes, reportsRes] = await Promise.all([
+    const [floorsRes, mobilesRes, geoRes, reportsRes, themeRes] = await Promise.all([
       pool.query(
         `SELECT id, company_id AS "companyId", floor_name AS "floorName", area_name AS "areaName",
                 area_type AS "areaType", gender_scope AS "genderScope", is_active AS "isActive"
@@ -1036,6 +1254,17 @@ export class CentralEcosystemController {
           ORDER BY reported_at ASC NULLS LAST`,
         [scopedCompanyId, today],
       ),
+      pool.query(
+        `SELECT company_id AS "companyId", company_name AS "companyName", active_mode AS "activeMode",
+                festival_event_title AS "festivalEventTitle", festival_theme_key AS "festivalThemeKey",
+                supervisor_duty_photo_access AS "supervisorDutyPhotoAccess",
+                updated_by_code AS "updatedByCode", updated_by_name AS "updatedByName",
+                EXTRACT(EPOCH FROM updated_at)::BIGINT * 1000 AS "updatedAt"
+           FROM company_workplace_themes
+          WHERE company_id = $1
+          LIMIT 1`,
+        [scopedCompanyId],
+      ),
     ]);
 
     return {
@@ -1045,6 +1274,7 @@ export class CentralEcosystemController {
       shiftMobiles: mobilesRes.rows,
       campusGeofence: geoRes.rows[0] || null,
       supervisorShiftReports: reportsRes.rows,
+      workplaceTheme: themeRes.rows[0] || null,
     };
   }
 
@@ -1056,6 +1286,7 @@ export class CentralEcosystemController {
   ) {
     const claims = verifyBearerToken(authHeader);
     requireRoles(claims, ['ADMIN']);
+    assertPermission(claims, 'AUDIT_VIEW');
     const safeLimit = Math.min(250, Math.max(10, Number(limit) || 100));
 
     if (claims.isSuperAdmin && !companyId) {

@@ -66,7 +66,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         SupervisorShiftReportEntity::class,
         FieldActivityAuditEntity::class
     ],
-    version = 10,
+    version = 11,
     exportSchema = false
 )
 abstract class OfficeOsDatabase : RoomDatabase() {
@@ -321,6 +321,21 @@ abstract class OfficeOsDatabase : RoomDatabase() {
             }
         }
 
+        /**
+         * Strictly non-destructive schema upgrade from version 10 -> 11.
+         * Adds site-scoped Admin/Supervisor assignment (`assignedSiteName`) and
+         * company-isolated Festival Theme columns on `workplace_mode_config`
+         * without altering any existing user, company, or operational records.
+         */
+        val MIGRATION_10_11 = object : Migration(10, 11) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                addColumnIfMissing(db, "employees", "assignedSiteName", "TEXT NOT NULL DEFAULT ''")
+                addColumnIfMissing(db, "workplace_mode_config", "companyId", "TEXT NOT NULL DEFAULT 'default'")
+                addColumnIfMissing(db, "workplace_mode_config", "companyName", "TEXT NOT NULL DEFAULT 'Default'")
+                addColumnIfMissing(db, "workplace_mode_config", "festivalThemeKey", "TEXT NOT NULL DEFAULT 'DEFAULT'")
+            }
+        }
+
         fun getInstance(context: Context): OfficeOsDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -328,7 +343,7 @@ abstract class OfficeOsDatabase : RoomDatabase() {
                     OfficeOsDatabase::class.java,
                     "kv_workplace_enterprise.db"
                 )
-                    .addMigrations(MIGRATION_8_9, MIGRATION_9_10)
+                    .addMigrations(MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11)
                     .build()
                     .also { INSTANCE = it }
             }

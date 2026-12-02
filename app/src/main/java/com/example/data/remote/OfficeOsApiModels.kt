@@ -308,12 +308,25 @@ data class CentralSupervisorShiftReportDto(
 )
 
 @JsonClass(generateAdapter = true)
+data class CentralWorkplaceThemeDto(
+    val companyId: String,
+    val activeMode: String = "DUTY",
+    val festivalEventTitle: String = "",
+    val festivalThemeKey: String = "DEFAULT",
+    val supervisorDutyPhotoAccess: Boolean = false,
+    val updatedByCode: String = "admin",
+    val updatedByName: String = "KV Workplace Administrator",
+    val updatedAt: Long = 0L
+)
+
+@JsonClass(generateAdapter = true)
 data class CentralSyncBundleResponseDto(
     val companyId: String,
     val syncedAt: Long,
     val floorStructures: List<CentralFloorStructureDto> = emptyList(),
     val shiftMobiles: List<CentralShiftMobileDto> = emptyList(),
     val campusGeofence: CentralCampusGeofenceDto? = null,
-    val supervisorShiftReports: List<CentralSupervisorShiftReportDto> = emptyList()
+    val supervisorShiftReports: List<CentralSupervisorShiftReportDto> = emptyList(),
+    val workplaceTheme: CentralWorkplaceThemeDto? = null
 )
 

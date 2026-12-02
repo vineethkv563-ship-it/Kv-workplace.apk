@@ -38,6 +38,9 @@ interface OfficeOsDao {
     @Query("SELECT * FROM employees")
     suspend fun getAllEmployeesSnapshot(): List<EmployeeEntity>
 
+    @Query("DELETE FROM employees WHERE id = :id")
+    suspend fun deleteEmployeeById(id: String)
+
     // Supervisor Shift Deployments
     @Query("SELECT * FROM supervisor_deployments ORDER BY isActive DESC, shiftType ASC, fullName ASC")
     fun observeAllSupervisors(): Flow<List<SupervisorDeploymentEntity>>

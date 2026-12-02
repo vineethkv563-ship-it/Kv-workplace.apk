@@ -713,6 +713,7 @@ class EnterprisePortalViewModel(
         initialPassword: String,
         contactNumber: String = "+91 9000000000",
         permissionsCsv: String = "ALL",
+        assignedSiteName: String = "",
         onCreated: (EmployeeEntity) -> Unit = {}
     ) {
         viewModelScope.launch {
@@ -724,7 +725,8 @@ class EnterprisePortalViewModel(
                 displayName = displayName,
                 initialPassword = initialPassword,
                 contactNumber = contactNumber,
-                permissionsCsv = permissionsCsv
+                permissionsCsv = permissionsCsv,
+                assignedSiteName = assignedSiteName
             ).fold(
                 onSuccess = { created ->
                     transient.value = transient.value.copy(
@@ -748,6 +750,7 @@ class EnterprisePortalViewModel(
         newCompanyId: String,
         isActive: Boolean,
         permissionsCsv: String = "ALL",
+        assignedSiteName: String? = null,
         onUpdated: () -> Unit = {}
     ) {
         viewModelScope.launch {
@@ -759,7 +762,8 @@ class EnterprisePortalViewModel(
                 newDisplayName = newDisplayName,
                 newCompanyId = newCompanyId,
                 isActive = isActive,
-                permissionsCsv = permissionsCsv
+                permissionsCsv = permissionsCsv,
+                assignedSiteName = assignedSiteName
             ).fold(
                 onSuccess = { updated ->
                     transient.value = transient.value.copy(
@@ -767,6 +771,25 @@ class EnterprisePortalViewModel(
                         statusMessage = "Updated Admin ${updated.employeeCode} (${updated.fullName}) under ${updated.companyName}."
                     )
                     onUpdated()
+                },
+                onFailure = { err ->
+                    transient.value = transient.value.copy(isBusy = false, errorMessage = err.message)
+                }
+            )
+        }
+    }
+
+    fun deleteCompanyAdminAccount(
+        superAdmin: EmployeeEntity,
+        adminId: String,
+        onDeleted: () -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            transient.value = transient.value.copy(isBusy = true, errorMessage = null)
+            repository.deleteCompanyAdminAccount(superAdmin, adminId).fold(
+                onSuccess = { msg ->
+                    transient.value = transient.value.copy(isBusy = false, statusMessage = msg)
+                    onDeleted()
                 },
                 onFailure = { err ->
                     transient.value = transient.value.copy(isBusy = false, errorMessage = err.message)

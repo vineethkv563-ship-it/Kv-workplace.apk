@@ -1,6 +1,7 @@
 import {
   Body,
   Controller,
+  Delete,
   Get,
   Headers,
   HttpException,
@@ -20,6 +21,7 @@ import {
   hashPasswordScrypt,
   hashSessionToken,
   normalizePhoneDigits,
+  parsePermissionsCsv,
   phonesMatch,
   requireRoles,
   signSessionJwt,
@@ -101,12 +103,24 @@ export class PlatformUpgradeController {
 
     await pool.query(`UPDATE employees SET last_login_at = NOW() WHERE id = $1`, [user.id]);
 
+    const assignedSite = String(user.assigned_site_name || '').trim();
+    const permissions = superAdmin
+      ? ['ALL']
+      : user.role === 'ADMIN'
+        ? parsePermissionsCsv(user.admin_permissions_csv)
+        : [];
+
     const sessionId = crypto.randomUUID();
     const token = signSessionJwt({
       sub: user.id,
       role: user.role,
       code: user.employee_code,
       sid: sessionId,
+      companyId: user.company_id || '',
+      companyCode: user.company_code || '',
+      isSuperAdmin: superAdmin,
+      assignedSite,
+      permissions,
     });
     const ttlInterval = body.rememberMe === false ? '12 hours' : '30 days';
     await pool.query(
@@ -115,13 +129,32 @@ export class PlatformUpgradeController {
       [sessionId, user.id, user.employee_code, user.role, hashSessionToken(token), 'KV Workplace Unified Login', ttlInterval],
     );
 
+    if (user.role === 'ADMIN') {
+      await pool
+        .query(
+          `INSERT INTO admin_activity_logs (admin_id, admin_code, company_id, assigned_site_name, event_type, detail, actor_code)
+           VALUES ($1, $2, $3, $4, 'LOGIN', $5, $2)`,
+          [
+            user.id,
+            user.employee_code,
+            user.company_id || '',
+            assignedSite,
+            `Authenticated as ${superAdmin ? 'Super Admin' : 'Company Admin'} (${user.company_name || 'Global'}).`,
+          ],
+        )
+        .catch(() => undefined);
+    }
+
     return {
       accessToken: token,
       role: user.role,
       isSuperAdmin: superAdmin,
       mustChangePassword: Boolean(user.must_change_password),
       companyId: user.company_id,
+      companyCode: user.company_code || '',
       companyName: user.company_name,
+      assignedSiteName: assignedSite,
+      permissions,
       employeeCode: user.employee_code,
       fullName: user.full_name,
     };
@@ -246,14 +279,18 @@ export class PlatformUpgradeController {
     }
     const { rows } = companyId
       ? await pool.query(
-          `SELECT id, employee_code, full_name, company_id, company_name, is_active, last_login_at, admin_permissions_csv, created_at
+          `SELECT id, employee_code, full_name, company_id, company_name,
+                  COALESCE(assigned_site_name, '') AS assigned_site_name,
+                  is_active, last_login_at, admin_permissions_csv, created_at
              FROM employees
             WHERE role = 'ADMIN' AND COALESCE(is_super_admin, FALSE) = FALSE AND LOWER(employee_code) <> 'admin' AND company_id = $1
             ORDER BY employee_code ASC`,
           [companyId],
         )
       : await pool.query(
-          `SELECT id, employee_code, full_name, company_id, company_name, is_active, last_login_at, admin_permissions_csv, created_at
+          `SELECT id, employee_code, full_name, company_id, company_name,
+                  COALESCE(assigned_site_name, '') AS assigned_site_name,
+                  is_active, last_login_at, admin_permissions_csv, created_at
              FROM employees
             WHERE role = 'ADMIN' AND COALESCE(is_super_admin, FALSE) = FALSE AND LOWER(employee_code) <> 'admin'
             ORDER BY company_name ASC, employee_code ASC`,
@@ -271,6 +308,7 @@ export class PlatformUpgradeController {
       adminName: string;
       initialPassword: string;
       contactNumber?: string;
+      assignedSiteName?: string;
       permissionsCsv?: string;
     },
   ) {
@@ -281,6 +319,7 @@ export class PlatformUpgradeController {
 
     const cleanLogin = (body.loginId || '').trim();
     const cleanName = (body.adminName || '').trim();
+    const cleanSite = (body.assignedSiteName || '').trim();
     if (!cleanLogin || !cleanName || (body.initialPassword || '').length < 8) {
       throw new HttpException('Login ID, Admin Name, and 8+ character password are required.', HttpStatus.BAD_REQUEST);
     }
@@ -312,28 +351,47 @@ export class PlatformUpgradeController {
       throw new HttpException(`Login ID '${cleanLogin}' is already in use.`, HttpStatus.CONFLICT);
     }
 
+    const normalizedPermissions = parsePermissionsCsv(body.permissionsCsv).join(',');
     const hashed = hashPasswordScrypt(body.initialPassword);
     const inserted = await pool.query(
       `INSERT INTO employees (
           employee_code, full_name, department, designation, role, password_hash,
-          is_active, is_super_admin, company_id, company_name, contact_number, admin_permissions_csv
-       ) VALUES ($1, $2, 'Administration', 'Company Administrator', 'ADMIN', $3, TRUE, FALSE, $4, $5, $6, $7)
-       RETURNING id, employee_code, full_name, company_id, company_name, is_active, admin_permissions_csv`,
+          is_active, is_super_admin, company_id, company_name, assigned_site_name, contact_number, admin_permissions_csv
+       ) VALUES ($1, $2, 'Administration', 'Company Administrator', 'ADMIN', $3, TRUE, FALSE, $4, $5, $6, $7, $8)
+       RETURNING id, employee_code, full_name, company_id, company_name, assigned_site_name, is_active, admin_permissions_csv`,
       [
         cleanLogin,
         cleanName,
         hashed,
         company.id,
         company.name,
+        cleanSite,
         (body.contactNumber || '').trim(),
-        (body.permissionsCsv || 'ALL').trim() || 'ALL',
+        normalizedPermissions,
       ],
     );
 
     await pool.query(
       `INSERT INTO audit_logs (actor, action, detail) VALUES ($1, 'COMPANY_ADMIN_CREATED', $2)`,
-      [actor.employee_code, `Created Company Admin ${cleanLogin} (${cleanName}) for ${company.name}`],
+      [
+        actor.employee_code,
+        `Created Company Admin ${cleanLogin} (${cleanName}) for ${company.name} [site=${cleanSite || 'ALL_SITES'}, permissions=${normalizedPermissions}]`,
+      ],
     );
+    await pool
+      .query(
+        `INSERT INTO admin_activity_logs (admin_id, admin_code, company_id, assigned_site_name, event_type, detail, actor_code)
+         VALUES ($1, $2, $3, $4, 'CREATED', $5, $6)`,
+        [
+          inserted.rows[0].id,
+          cleanLogin,
+          company.id,
+          cleanSite,
+          `Assigned to ${company.name} (${cleanSite || 'All Sites'}) with permissions: ${normalizedPermissions}`,
+          actor.employee_code,
+        ],
+      )
+      .catch(() => undefined);
 
     return { admin: inserted.rows[0] };
   }
@@ -342,11 +400,23 @@ export class PlatformUpgradeController {
   async updateCompanyAdmin(
     @Headers('authorization') authHeader: string,
     @Param('id') adminId: string,
-    @Body() body: { loginId?: string; adminName?: string; companyId?: string; isActive?: boolean; permissionsCsv?: string },
+    @Body()
+    body: {
+      loginId?: string;
+      adminName?: string;
+      companyId?: string;
+      assignedSiteName?: string;
+      isActive?: boolean;
+      permissionsCsv?: string;
+      isSuperAdmin?: boolean;
+    },
   ) {
     const { actor, superAdmin } = await resolveAuthenticatedActor(authHeader);
     if (!superAdmin) {
       throw new HttpException('Super Admin access required.', HttpStatus.FORBIDDEN);
+    }
+    if (body.isSuperAdmin === true) {
+      throw new HttpException('Promoting Company Admin to Super Admin is strictly prohibited.', HttpStatus.FORBIDDEN);
     }
 
     const existingRes = await pool.query(`SELECT * FROM employees WHERE id = $1 LIMIT 1`, [adminId]);
@@ -358,6 +428,10 @@ export class PlatformUpgradeController {
     const nextLogin = (body.loginId || existing.employee_code).trim();
     const nextName = (body.adminName || existing.full_name).trim();
     const nextCompanyId = body.companyId || existing.company_id;
+    const nextSite =
+      body.assignedSiteName !== undefined
+        ? body.assignedSiteName.trim()
+        : String(existing.assigned_site_name || '').trim();
     let nextCompanyName = existing.company_name;
     if (body.companyId && body.companyId !== existing.company_id) {
       const cRes = await pool.query(`SELECT name FROM companies WHERE id = $1 LIMIT 1`, [body.companyId]);
@@ -375,32 +449,107 @@ export class PlatformUpgradeController {
       }
     }
 
+    const nextPermissions = parsePermissionsCsv(body.permissionsCsv || existing.admin_permissions_csv || 'ALL').join(',');
+    const nextActive = body.isActive ?? existing.is_active;
+
     const updated = await pool.query(
       `UPDATE employees
           SET employee_code = $1,
               full_name = $2,
               company_id = $3,
               company_name = $4,
-              is_active = $5,
-              admin_permissions_csv = $6
-        WHERE id = $7
-       RETURNING id, employee_code, full_name, company_id, company_name, is_active, last_login_at, admin_permissions_csv`,
-      [
-        nextLogin,
-        nextName,
-        nextCompanyId,
-        nextCompanyName,
-        body.isActive ?? existing.is_active,
-        (body.permissionsCsv || existing.admin_permissions_csv || 'ALL').trim(),
-        adminId,
-      ],
+              assigned_site_name = $5,
+              is_active = $6,
+              admin_permissions_csv = $7
+        WHERE id = $8
+       RETURNING id, employee_code, full_name, company_id, company_name, assigned_site_name, is_active, last_login_at, admin_permissions_csv`,
+      [nextLogin, nextName, nextCompanyId, nextCompanyName, nextSite, nextActive, nextPermissions, adminId],
     );
+
+    if (!nextActive) {
+      await pool.query(`DELETE FROM user_sessions WHERE employee_id = $1`, [adminId]).catch(() => undefined);
+    }
 
     await pool.query(
       `INSERT INTO audit_logs (actor, action, detail) VALUES ($1, 'COMPANY_ADMIN_UPDATED', $2)`,
-      [actor.employee_code, `Updated Company Admin ${existing.employee_code} -> ${nextLogin} (${nextName})`],
+      [
+        actor.employee_code,
+        `Updated Company Admin ${existing.employee_code} -> ${nextLogin} (${nextName}), company=${nextCompanyName}, site=${nextSite || 'ALL_SITES'}, active=${nextActive}`,
+      ],
     );
+    await pool
+      .query(
+        `INSERT INTO admin_activity_logs (admin_id, admin_code, company_id, assigned_site_name, event_type, detail, actor_code)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+        [
+          adminId,
+          nextLogin,
+          nextCompanyId,
+          nextSite,
+          nextActive ? 'UPDATED' : 'SUSPENDED',
+          `Permissions=${nextPermissions}, site=${nextSite || 'All Sites'}, active=${nextActive}`,
+          actor.employee_code,
+        ],
+      )
+      .catch(() => undefined);
     return { admin: updated.rows[0] };
+  }
+
+  @Delete('super-admin/company-admins/:id')
+  async removeCompanyAdmin(
+    @Headers('authorization') authHeader: string,
+    @Param('id') adminId: string,
+  ) {
+    const { actor, superAdmin } = await resolveAuthenticatedActor(authHeader);
+    if (!superAdmin) {
+      throw new HttpException('Super Admin access required.', HttpStatus.FORBIDDEN);
+    }
+    const existingRes = await pool.query(`SELECT * FROM employees WHERE id = $1 LIMIT 1`, [adminId]);
+    const existing = existingRes.rows[0];
+    if (!existing || existing.role !== 'ADMIN' || isSuperAdminUser(existing)) {
+      throw new HttpException('Company Admin account not found or protected.', HttpStatus.NOT_FOUND);
+    }
+    await pool.query(`DELETE FROM user_sessions WHERE employee_id = $1`, [adminId]).catch(() => undefined);
+    await pool.query(`DELETE FROM employees WHERE id = $1 AND COALESCE(is_super_admin, FALSE) = FALSE`, [adminId]);
+    await pool.query(
+      `INSERT INTO audit_logs (actor, action, detail) VALUES ($1, 'COMPANY_ADMIN_REMOVED', $2)`,
+      [actor.employee_code, `Removed Company Admin ${existing.employee_code} (${existing.full_name}) from ${existing.company_name}`],
+    );
+    await pool
+      .query(
+        `INSERT INTO admin_activity_logs (admin_id, admin_code, company_id, assigned_site_name, event_type, detail, actor_code)
+         VALUES ($1, $2, $3, $4, 'REMOVED', $5, $6)`,
+        [
+          adminId,
+          existing.employee_code,
+          existing.company_id || '',
+          String(existing.assigned_site_name || ''),
+          `Removed by Super Admin ${actor.employee_code}`,
+          actor.employee_code,
+        ],
+      )
+      .catch(() => undefined);
+    return { removed: true, id: adminId };
+  }
+
+  @Get('super-admin/company-admins/:id/activity')
+  async getCompanyAdminActivity(
+    @Headers('authorization') authHeader: string,
+    @Param('id') adminId: string,
+  ) {
+    const { superAdmin } = await resolveAuthenticatedActor(authHeader);
+    if (!superAdmin) {
+      throw new HttpException('Super Admin access required.', HttpStatus.FORBIDDEN);
+    }
+    const { rows } = await pool.query(
+      `SELECT id, admin_id, admin_code, company_id, assigned_site_name, event_type, detail, actor_code, created_at
+         FROM admin_activity_logs
+        WHERE admin_id = $1
+        ORDER BY created_at DESC
+        LIMIT 50`,
+      [adminId],
+    );
+    return { activity: rows };
   }
 
   @Post('super-admin/company-admins/:id/reset-password')

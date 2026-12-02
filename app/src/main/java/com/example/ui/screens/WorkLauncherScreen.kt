@@ -185,6 +185,13 @@ fun LockedWorkLauncherHost(
     val snackbarHostState = remember { SnackbarHostState() }
     val context = LocalContext.current
 
+    LaunchedEffect(uiState.currentUser?.companyId, uiState.preferences.verifiedCompanyId) {
+        val scopedCompanyId = uiState.currentUser?.companyId?.ifBlank {
+            uiState.preferences.verifiedCompanyId.orEmpty()
+        } ?: uiState.preferences.verifiedCompanyId.orEmpty()
+        workplaceModeViewModel.setActiveCompanyScope(scopedCompanyId)
+    }
+
     var activeTab by rememberSaveable { mutableStateOf(LauncherDockTab.HOME_APPS) }
     var showEmergencyUnlockDialog by rememberSaveable { mutableStateOf(false) }
     var showAppLogoutOtpDialog by rememberSaveable { mutableStateOf(false) }

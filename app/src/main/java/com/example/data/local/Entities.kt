@@ -123,7 +123,8 @@ data class EmployeeEntity(
     val employeeCategory: String = "Permanent",
     val passwordUpdatedAt: Long = 0L,
     val lastLoginAt: Long = 0L,
-    val adminPermissionsCsv: String = "ALL"
+    val adminPermissionsCsv: String = "ALL",
+    val assignedSiteName: String = ""
 ) {
     // Convenience aliases for unified UI access (non-persisted getters)
     val building: String get() = buildingName

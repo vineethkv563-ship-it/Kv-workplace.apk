@@ -19,9 +19,12 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.AdminPanelSettings
 import androidx.compose.material.icons.outlined.CheckCircle
+import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.Key
 import androidx.compose.material.icons.outlined.Lock
@@ -60,6 +63,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
+import com.example.data.local.AdminPermission
 import com.example.data.local.CompanyEntity
 import com.example.data.local.EmployeeEntity
 import com.example.data.local.PasswordAuditEntity
@@ -153,6 +157,7 @@ fun SuperAdminAdminAccountsScreen(
     var showLimitDialog by rememberSaveable { mutableStateOf(false) }
     var editingAdmin by remember { mutableStateOf<EmployeeEntity?>(null) }
     var resetPasswordAdmin by remember { mutableStateOf<EmployeeEntity?>(null) }
+    var deletingAdmin by remember { mutableStateOf<EmployeeEntity?>(null) }
 
     val timeFmt = remember { SimpleDateFormat("dd MMM yyyy, hh:mm a", Locale.US) }
 
@@ -329,6 +334,11 @@ fun SuperAdminAdminAccountsScreen(
                                 color = CobaltPrimary
                             )
                             Text(
+                                text = "Site Scope: ${admin.assignedSiteName.ifBlank { "All Company Sites" }}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Text(
                                 text = if (admin.lastLoginAt > 0L) {
                                     "Last Login: ${timeFmt.format(Date(admin.lastLoginAt))}"
                                 } else {
@@ -396,13 +406,29 @@ fun SuperAdminAdminAccountsScreen(
                             ),
                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                             modifier = Modifier
-                                .height(44.dp)
+                                .height(48.dp)
                                 .testTag("toggle_admin_${admin.employeeCode}")
                         ) {
                             Icon(
                                 imageVector = if (admin.isActive) Icons.Outlined.PowerSettingsNew else Icons.Outlined.CheckCircle,
                                 contentDescription = if (admin.isActive) "Deactivate Admin" else "Activate Admin",
                                 tint = if (admin.isActive) CrimsonAlert else EmeraldLive,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = { deletingAdmin = admin },
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, CrimsonAlert.copy(alpha = 0.5f)),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                            modifier = Modifier
+                                .height(48.dp)
+                                .testTag("delete_admin_${admin.employeeCode}")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.DeleteOutline,
+                                contentDescription = "Remove Admin Account",
+                                tint = CrimsonAlert,
                                 modifier = Modifier.size(16.dp)
                             )
                         }
@@ -463,7 +489,7 @@ fun SuperAdminAdminAccountsScreen(
             company = selectedCompany,
             suggestedLoginId = suggestedLoginId,
             onDismiss = { showCreateDialog = false },
-            onCreate = { loginId, displayName, initialPassword, mobile, permissions ->
+            onCreate = { loginId, displayName, initialPassword, mobile, siteName, permissions ->
                 enterpriseViewModel.createCompanyAdminAccount(
                     superAdmin = actor,
                     companyId = selectedCompany.id,
@@ -471,7 +497,8 @@ fun SuperAdminAdminAccountsScreen(
                     displayName = displayName,
                     initialPassword = initialPassword,
                     contactNumber = mobile.ifBlank { "+91 9000000000" },
-                    permissionsCsv = permissions
+                    permissionsCsv = permissions,
+                    assignedSiteName = siteName
                 ) {
                     showCreateDialog = false
                 }
@@ -485,7 +512,7 @@ fun SuperAdminAdminAccountsScreen(
             admin = target,
             companies = companies,
             onDismiss = { editingAdmin = null },
-            onSave = { newLoginId, newName, newCompanyId, isActive, permissions ->
+            onSave = { newLoginId, newName, newCompanyId, siteName, isActive, permissions ->
                 enterpriseViewModel.updateCompanyAdminAccount(
                     superAdmin = actor,
                     adminId = target.id,
@@ -493,10 +520,41 @@ fun SuperAdminAdminAccountsScreen(
                     newDisplayName = newName,
                     newCompanyId = newCompanyId,
                     isActive = isActive,
-                    permissionsCsv = permissions
+                    permissionsCsv = permissions,
+                    assignedSiteName = siteName
                 ) {
                     editingAdmin = null
                 }
+            }
+        )
+    }
+
+    // Remove Company Admin Confirmation Dialog
+    deletingAdmin?.let { target ->
+        AlertDialog(
+            onDismissRequest = { deletingAdmin = null },
+            title = { Text("Remove Admin Account?") },
+            text = {
+                Text(
+                    "Remove ${target.employeeCode} (${target.fullName}) from ${target.companyName}? " +
+                        "All company records and audit logs remain preserved."
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        enterpriseViewModel.deleteCompanyAdminAccount(actor, target.id) {
+                            deletingAdmin = null
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = CrimsonAlert),
+                    modifier = Modifier.testTag("confirm_delete_admin_button")
+                ) {
+                    Text("Remove Admin")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { deletingAdmin = null }) { Text("Cancel") }
             }
         )
     }
@@ -535,26 +593,68 @@ fun SuperAdminAdminAccountsScreen(
 }
 
 @Composable
+private fun AdminPermissionSelector(
+    selectedCsv: String,
+    onCsvChanged: (String) -> Unit
+) {
+    val activeSet = remember(selectedCsv) { AdminPermission.parseCsv(selectedCsv) }
+    val isAll = AdminPermission.ALL in activeSet
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text("Granular Permissions", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            item(key = "perm_ALL") {
+                FilterChip(
+                    selected = isAll,
+                    onClick = { onCsvChanged(AdminPermission.ALL) },
+                    label = { Text("Full Company Admin") }
+                )
+            }
+            items(AdminPermission.granularPermissions, key = { "perm_${it.first}" }) { (key, label) ->
+                val checked = !isAll && key in activeSet
+                FilterChip(
+                    selected = checked,
+                    onClick = {
+                        val next = if (isAll) {
+                            setOf(key)
+                        } else if (key in activeSet) {
+                            activeSet - key
+                        } else {
+                            activeSet + key
+                        }
+                        onCsvChanged(if (next.isEmpty()) AdminPermission.ALL else next.sorted().joinToString(","))
+                    },
+                    label = { Text(label) }
+                )
+            }
+        }
+    }
+}
+
+@Composable
 private fun CreateAdminAccountDialog(
     company: CompanyEntity,
     suggestedLoginId: String,
     onDismiss: () -> Unit,
-    onCreate: (loginId: String, displayName: String, initialPassword: String, mobile: String, permissions: String) -> Unit
+    onCreate: (loginId: String, displayName: String, initialPassword: String, mobile: String, siteName: String, permissions: String) -> Unit
 ) {
     var loginId by rememberSaveable { mutableStateOf(suggestedLoginId) }
     var displayName by rememberSaveable { mutableStateOf("") }
     var initialPassword by rememberSaveable { mutableStateOf("Admin@KV2026") }
     var mobile by rememberSaveable { mutableStateOf("") }
-    var permissions by rememberSaveable { mutableStateOf("ALL") }
+    var siteName by rememberSaveable { mutableStateOf("") }
+    var permissions by rememberSaveable { mutableStateOf(AdminPermission.ALL) }
     var showPassword by rememberSaveable { mutableStateOf(true) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("Create Admin • ${company.name}") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
                 Text(
-                    text = "Each Admin gets a unique Login ID scoped strictly to ${company.name}. Existing Admin credentials remain untouched.",
+                    text = "Each Admin gets a unique Login ID scoped strictly to ${company.name} (and optional site). Existing Admin credentials remain untouched.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -591,6 +691,14 @@ private fun CreateAdminAccountDialog(
                     modifier = Modifier.fillMaxWidth().testTag("create_admin_password")
                 )
                 OutlinedTextField(
+                    value = siteName,
+                    onValueChange = { siteName = it },
+                    label = { Text("Assigned Site / Building (optional)") },
+                    placeholder = { Text("Leave blank for all company sites") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth().testTag("create_admin_site")
+                )
+                OutlinedTextField(
                     value = mobile,
                     onValueChange = { mobile = it },
                     label = { Text("Contact Mobile (optional)") },
@@ -598,19 +706,15 @@ private fun CreateAdminAccountDialog(
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
-                OutlinedTextField(
-                    value = permissions,
-                    onValueChange = { permissions = it },
-                    label = { Text("Permissions Scope") },
-                    placeholder = { Text("ALL or STAFF,ATTENDANCE,REPORTS,BATTERY") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
+                AdminPermissionSelector(
+                    selectedCsv = permissions,
+                    onCsvChanged = { permissions = it }
                 )
             }
         },
         confirmButton = {
             Button(
-                onClick = { onCreate(loginId, displayName, initialPassword, mobile, permissions) },
+                onClick = { onCreate(loginId, displayName, initialPassword, mobile, siteName, permissions) },
                 enabled = loginId.isNotBlank() && displayName.isNotBlank() && initialPassword.length >= 8,
                 modifier = Modifier.testTag("create_admin_confirm_button")
             ) {
@@ -628,21 +732,25 @@ private fun EditAdminAccountDialog(
     admin: EmployeeEntity,
     companies: List<CompanyEntity>,
     onDismiss: () -> Unit,
-    onSave: (newLoginId: String, newName: String, newCompanyId: String, isActive: Boolean, permissions: String) -> Unit
+    onSave: (newLoginId: String, newName: String, newCompanyId: String, siteName: String, isActive: Boolean, permissions: String) -> Unit
 ) {
     var loginId by rememberSaveable { mutableStateOf(admin.employeeCode) }
     var displayName by rememberSaveable { mutableStateOf(admin.fullName) }
     var companyId by rememberSaveable { mutableStateOf(admin.companyId) }
+    var siteName by rememberSaveable { mutableStateOf(admin.assignedSiteName) }
     var isActive by rememberSaveable { mutableStateOf(admin.isActive) }
-    var permissions by rememberSaveable { mutableStateOf(admin.adminPermissionsCsv.ifBlank { "ALL" }) }
+    var permissions by rememberSaveable { mutableStateOf(admin.adminPermissionsCsv.ifBlank { AdminPermission.ALL }) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("Edit Admin Account") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
                 Text(
-                    text = "Updating Display Name or Login ID preserves all company records and reports.",
+                    text = "Updating Display Name, Site, or Permissions preserves all company records and reports.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -671,11 +779,16 @@ private fun EditAdminAccountDialog(
                     }
                 }
                 OutlinedTextField(
-                    value = permissions,
-                    onValueChange = { permissions = it },
-                    label = { Text("Assigned Permissions") },
+                    value = siteName,
+                    onValueChange = { siteName = it },
+                    label = { Text("Assigned Site / Building (optional)") },
+                    placeholder = { Text("Leave blank for all company sites") },
                     singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier.fillMaxWidth().testTag("edit_admin_site")
+                )
+                AdminPermissionSelector(
+                    selectedCsv = permissions,
+                    onCsvChanged = { permissions = it }
                 )
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -689,7 +802,7 @@ private fun EditAdminAccountDialog(
         },
         confirmButton = {
             Button(
-                onClick = { onSave(loginId, displayName, companyId, isActive, permissions) },
+                onClick = { onSave(loginId, displayName, companyId, siteName, isActive, permissions) },
                 enabled = loginId.isNotBlank() && displayName.isNotBlank(),
                 modifier = Modifier.testTag("edit_admin_confirm_button")
             ) {

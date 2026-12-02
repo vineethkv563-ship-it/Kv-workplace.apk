@@ -9,12 +9,21 @@ import kotlinx.coroutines.flow.Flow
 @Dao
 interface WorkplaceModeDao {
 
-    // Duty / Festival Mode Config
+    // Duty / Festival Mode Config (Global legacy + Per-Company isolated themes)
     @Query("SELECT * FROM workplace_mode_config WHERE id = 'default' LIMIT 1")
     fun observeModeConfig(): Flow<WorkplaceModeConfigEntity?>
 
     @Query("SELECT * FROM workplace_mode_config WHERE id = 'default' LIMIT 1")
     suspend fun getModeConfig(): WorkplaceModeConfigEntity?
+
+    @Query("SELECT * FROM workplace_mode_config")
+    fun observeAllModeConfigs(): Flow<List<WorkplaceModeConfigEntity>>
+
+    @Query("SELECT * FROM workplace_mode_config WHERE id = :id LIMIT 1")
+    fun observeModeConfigById(id: String): Flow<WorkplaceModeConfigEntity?>
+
+    @Query("SELECT * FROM workplace_mode_config WHERE id = :id LIMIT 1")
+    suspend fun getModeConfigById(id: String): WorkplaceModeConfigEntity?
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertModeConfig(config: WorkplaceModeConfigEntity)

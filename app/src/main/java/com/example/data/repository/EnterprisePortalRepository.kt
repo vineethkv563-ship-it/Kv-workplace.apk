@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.Intent
 import androidx.core.content.FileProvider
 import com.example.data.local.AdminChatMessageEntity
+import com.example.data.local.AdminPermission
 import com.example.data.local.BuildingEntity
 import com.example.data.local.CompanyEntity
 import com.example.data.local.DataResetHistoryEntity
@@ -21,6 +22,7 @@ import com.example.data.local.OrgFloorEntity
 import com.example.data.local.PasswordAuditEntity
 import com.example.data.local.PasswordResetRequestEntity
 import com.example.data.local.PasswordResetStatus
+import com.example.data.local.RolePermissionGuard
 import com.example.data.local.RosterImportHistoryEntity
 import com.example.data.local.SecureVault
 import com.example.data.local.SecurityAuditEntity
@@ -362,7 +364,7 @@ class EnterprisePortalRepository(
     suspend fun setCompanyActive(actor: EmployeeEntity, company: CompanyEntity, isActive: Boolean): Result<Unit> =
         withContext(Dispatchers.IO) {
             runCatching {
-                requireAdmin(actor)
+                requireSuperAdmin(actor)
                 enterpriseDao.upsertCompany(company.copy(isActive = isActive, updatedAt = System.currentTimeMillis()))
                 logAudit(actor.employeeCode, "COMPANY_STATUS", "${if (isActive) "Activated" else "Deactivated"} company ${company.name}.")
             }
@@ -371,7 +373,7 @@ class EnterprisePortalRepository(
     suspend fun deleteOrDeactivateCompany(actor: EmployeeEntity, company: CompanyEntity): Result<String> =
         withContext(Dispatchers.IO) {
             runCatching {
-                requireAdmin(actor)
+                requireSuperAdmin(actor)
                 val linkedBuildings = enterpriseDao.getBuildingsSnapshot().any { it.companyId == company.id }
                 val linkedEmployees = officeOsDao.getAllEmployeesSnapshot().any { it.companyName.equals(company.name, ignoreCase = true) }
                 if (linkedBuildings || linkedEmployees) {
@@ -395,7 +397,14 @@ class EnterprisePortalRepository(
         address: String
     ): Result<BuildingEntity> = withContext(Dispatchers.IO) {
         runCatching {
-            requireAdmin(actor)
+            RolePermissionGuard.assertFivePointAccess(
+                actor = actor,
+                allowedRoles = setOf(UserRole.ADMIN),
+                targetCompanyId = company.id,
+                targetCompanyName = company.name,
+                targetSiteName = name,
+                requiredPermission = AdminPermission.FLOORS_MANAGE
+            )
             val cleanName = name.trim()
             val cleanCode = code.trim().uppercase(Locale.US).ifBlank {
                 cleanName.filter { it.isLetterOrDigit() }.take(8).uppercase(Locale.US)
@@ -610,7 +619,19 @@ class EnterprisePortalRepository(
         employeeCategory: String = "Permanent"
     ): Result<EmployeeEntity> = withContext(Dispatchers.IO) {
         runCatching {
-            requireAdmin(actor)
+            val matchedCompany = enterpriseDao.getCompaniesSnapshot().firstOrNull {
+                it.name.equals(companyName.trim(), ignoreCase = true)
+            }
+            val resolvedCompanyId = matchedCompany?.id ?: actor.companyId
+            val resolvedCompanyName = matchedCompany?.name ?: companyName.trim().ifBlank { actor.companyName }
+            RolePermissionGuard.assertFivePointAccess(
+                actor = actor,
+                allowedRoles = setOf(UserRole.ADMIN),
+                targetCompanyId = resolvedCompanyId,
+                targetCompanyName = resolvedCompanyName,
+                targetSiteName = buildingName,
+                requiredPermission = AdminPermission.STAFF_MANAGE
+            )
             val cleanCode = employeeCode.trim().uppercase(Locale.US)
             val cleanName = fullName.trim()
             val mobileDigits = mobileNumber.filter { it.isDigit() }
@@ -622,8 +643,8 @@ class EnterprisePortalRepository(
                 UserRole.SUPERVISOR -> UserRole.SUPERVISOR
                 else -> UserRole.EMPLOYEE
             }
-            val matchedCompany = enterpriseDao.getCompaniesSnapshot().firstOrNull {
-                it.name.equals(companyName.trim(), ignoreCase = true)
+            if (normalizedRole == UserRole.ADMIN && !isSuperAdmin(actor)) {
+                throw SecurityException("Only Super Admin can create Company Admin accounts.")
             }
             val initialSecret = if (normalizedRole == UserRole.EMPLOYEE) {
                 OfficeOsRepository.DEFAULT_STAFF_INITIAL_PASSWORD
@@ -690,7 +711,17 @@ class EnterprisePortalRepository(
         transferReason: String = ""
     ): Result<EmployeeEntity> = withContext(Dispatchers.IO) {
         runCatching {
-            requireAdmin(actor)
+            RolePermissionGuard.assertFivePointAccess(
+                actor = actor,
+                allowedRoles = setOf(UserRole.ADMIN),
+                targetCompanyId = existing.companyId,
+                targetCompanyName = existing.companyName,
+                targetSiteName = existing.buildingName,
+                requiredPermission = AdminPermission.STAFF_MANAGE
+            )
+            if (companyName.isNotBlank()) {
+                RolePermissionGuard.assertCompanyScope(actor, existing.companyId, companyName.trim())
+            }
             val mobileDigits = mobileNumber.filter { it.isDigit() }
             require(fullName.trim().isNotBlank()) { "Employee name cannot be blank." }
             require(mobileDigits.length in 10..15) { "Enter a valid 10–15 digit registered mobile number." }
@@ -1705,12 +1736,20 @@ class EnterprisePortalRepository(
         displayName: String,
         initialPassword: String,
         contactNumber: String = "+91 9000000000",
-        permissionsCsv: String = "ALL"
+        permissionsCsv: String = "ALL",
+        assignedSiteName: String = ""
     ): Result<EmployeeEntity> = withContext(Dispatchers.IO) {
         runCatching {
             requireSuperAdmin(superAdmin)
+            RolePermissionGuard.assertNoPrivilegeEscalation(
+                actor = superAdmin,
+                targetWillBeSuperAdmin = false,
+                requestedPermissionsCsv = permissionsCsv
+            )
             val cleanLoginId = loginId.trim()
             val cleanName = displayName.trim()
+            val cleanSite = assignedSiteName.trim()
+            val normalizedPerms = AdminPermission.normalizeCsv(permissionsCsv)
             require(cleanLoginId.length >= 3) { "Admin Login ID must be at least 3 characters (e.g., Admin-1)." }
             require(cleanName.length >= 2) { "Admin display name is required." }
             require(initialPassword.length >= 8) { "Initial password must be at least 8 characters." }
@@ -1757,7 +1796,8 @@ class EnterprisePortalRepository(
                 mustChangePassword = false,
                 initialPasswordActive = false,
                 passwordUpdatedAt = System.currentTimeMillis(),
-                adminPermissionsCsv = permissionsCsv.trim().ifBlank { "ALL" }
+                adminPermissionsCsv = normalizedPerms,
+                assignedSiteName = cleanSite
             )
             officeOsDao.upsertEmployee(adminEntity)
             enterpriseDao.insertPasswordAudit(
@@ -1765,20 +1805,20 @@ class EnterprisePortalRepository(
                     employeeCode = adminEntity.employeeCode,
                     actorCode = superAdmin.employeeCode,
                     action = "COMPANY_ADMIN_CREATED",
-                    detail = "Super Admin created Company Admin '$cleanLoginId' ($cleanName) for ${company.name} (${existingCompanyAdmins.size + 1}/$limit)."
+                    detail = "Super Admin created Company Admin '$cleanLoginId' ($cleanName) for ${company.name} [Site: ${cleanSite.ifBlank { "All Sites" }}, Perms: $normalizedPerms] (${existingCompanyAdmins.size + 1}/$limit)."
                 )
             )
             logAudit(
                 superAdmin.employeeCode,
                 "COMPANY_ADMIN_CREATED",
-                "Created Company Admin $cleanLoginId ($cleanName) assigned to ${company.name}."
+                "Created Company Admin $cleanLoginId ($cleanName) assigned to ${company.name} (Site: ${cleanSite.ifBlank { "All Sites" }}, Perms: $normalizedPerms)."
             )
             adminEntity
         }
     }
 
     /**
-     * Updates a Company Admin's Login ID, display name, assigned company, active status, or permissions.
+     * Updates a Company Admin's Login ID, display name, assigned company, assigned site, active status, or permissions.
      * Preserves the stable primary key `id` so existing company records, attendance, and reports are unaffected.
      */
     suspend fun updateCompanyAdminAccount(
@@ -1788,7 +1828,8 @@ class EnterprisePortalRepository(
         newDisplayName: String,
         newCompanyId: String,
         isActive: Boolean,
-        permissionsCsv: String = "ALL"
+        permissionsCsv: String = "ALL",
+        assignedSiteName: String? = null
     ): Result<EmployeeEntity> = withContext(Dispatchers.IO) {
         runCatching {
             requireSuperAdmin(superAdmin)
@@ -1801,6 +1842,8 @@ class EnterprisePortalRepository(
 
             val cleanLoginId = newLoginId.trim()
             val cleanName = newDisplayName.trim()
+            val resolvedSite = assignedSiteName?.trim() ?: existing.assignedSiteName
+            val normalizedPerms = AdminPermission.normalizeCsv(permissionsCsv.ifBlank { existing.adminPermissionsCsv })
             require(cleanLoginId.length >= 3) { "Admin Login ID must be at least 3 characters." }
             require(cleanName.length >= 2) { "Admin display name must be at least 2 characters." }
 
@@ -1829,7 +1872,8 @@ class EnterprisePortalRepository(
                 companyId = targetCompany.id,
                 companyName = targetCompany.name,
                 isActive = isActive,
-                adminPermissionsCsv = permissionsCsv.trim().ifBlank { existing.adminPermissionsCsv },
+                adminPermissionsCsv = normalizedPerms,
+                assignedSiteName = resolvedSite,
                 syncStatus = SyncState.PENDING
             )
             officeOsDao.upsertEmployee(updated)
@@ -1838,15 +1882,49 @@ class EnterprisePortalRepository(
                     employeeCode = updated.employeeCode,
                     actorCode = superAdmin.employeeCode,
                     action = if (isActive) "COMPANY_ADMIN_UPDATED" else "COMPANY_ADMIN_DEACTIVATED",
-                    detail = "Super Admin updated Admin '${existing.employeeCode}' -> '${updated.employeeCode}' (${updated.fullName}), company=${targetCompany.name}, active=$isActive."
+                    detail = "Super Admin updated Admin '${existing.employeeCode}' -> '${updated.employeeCode}' (${updated.fullName}), company=${targetCompany.name}, site=${resolvedSite.ifBlank { "All Sites" }}, perms=$normalizedPerms, active=$isActive."
                 )
             )
             logAudit(
                 superAdmin.employeeCode,
                 if (isActive) "COMPANY_ADMIN_UPDATED" else "COMPANY_ADMIN_DEACTIVATED",
-                "Updated Admin account ${existing.employeeCode} -> ${updated.employeeCode} (${updated.fullName}) under ${targetCompany.name}, active=$isActive."
+                "Updated Admin account ${existing.employeeCode} -> ${updated.employeeCode} (${updated.fullName}) under ${targetCompany.name}, site=${resolvedSite.ifBlank { "All Sites" }}, active=$isActive."
             )
             updated
+        }
+    }
+
+    /**
+     * Super Admin removal of a Company Admin account.
+     * Super Admin accounts are strictly protected from deletion.
+     */
+    suspend fun deleteCompanyAdminAccount(
+        superAdmin: EmployeeEntity,
+        adminId: String
+    ): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            requireSuperAdmin(superAdmin)
+            val existing = officeOsDao.findEmployeeById(adminId)
+                ?: error("Admin account not found.")
+            require(existing.role == UserRole.ADMIN) { "Target account is not a Company Admin account." }
+            if (existing.isSuperAdmin || existing.employeeCode.equals("admin", ignoreCase = true)) {
+                throw SecurityException("Super Admin accounts cannot be deleted.")
+            }
+            officeOsDao.deleteEmployeeById(existing.id)
+            enterpriseDao.insertPasswordAudit(
+                PasswordAuditEntity(
+                    employeeCode = existing.employeeCode,
+                    actorCode = superAdmin.employeeCode,
+                    action = "COMPANY_ADMIN_REMOVED",
+                    detail = "Super Admin permanently removed Company Admin '${existing.employeeCode}' (${existing.fullName}) from ${existing.companyName}."
+                )
+            )
+            logAudit(
+                superAdmin.employeeCode,
+                "COMPANY_ADMIN_REMOVED",
+                "Removed Company Admin ${existing.employeeCode} (${existing.fullName}) from ${existing.companyName}."
+            )
+            "Removed Company Admin ${existing.employeeCode} (${existing.fullName})."
         }
     }
 
@@ -1908,7 +1986,8 @@ class EnterprisePortalRepository(
             newDisplayName = existing.fullName,
             newCompanyId = existing.companyId,
             isActive = isActive,
-            permissionsCsv = existing.adminPermissionsCsv
+            permissionsCsv = existing.adminPermissionsCsv,
+            assignedSiteName = existing.assignedSiteName
         )
     }
 

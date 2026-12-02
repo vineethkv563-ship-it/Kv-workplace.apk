@@ -3,10 +3,12 @@ package com.example.data.repository
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import com.example.data.local.AdminPermission
 import com.example.data.local.DutyPhotoEntity
 import com.example.data.local.DutyRestrictionPolicyEntity
 import com.example.data.local.EmployeeEntity
 import com.example.data.local.OfficeOsDao
+import com.example.data.local.RolePermissionGuard
 import com.example.data.local.SecurityAuditEntity
 import com.example.data.local.UserRole
 import com.example.data.local.WorkplaceMode
@@ -15,6 +17,7 @@ import com.example.data.local.WorkplaceModeDao
 import com.example.device.PhotoStorageManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -40,6 +43,60 @@ class WorkplaceModeRepository(
 
     val modeConfigFlow: Flow<WorkplaceModeConfigEntity> =
         workplaceModeDao.observeModeConfig().map { it ?: WorkplaceModeConfigEntity() }
+
+    val allModeConfigsFlow: Flow<List<WorkplaceModeConfigEntity>> =
+        workplaceModeDao.observeAllModeConfigs()
+
+    /**
+     * Observes the workplace mode & Festival Theme isolated strictly to [companyId].
+     * A theme change for Carelon propagates to Carelon Admin, Supervisors, and Staff ONLY;
+     * other companies remain unaffected on their own isolated configuration row.
+     */
+    fun observeModeConfigForCompany(companyId: String): Flow<WorkplaceModeConfigEntity> {
+        val cleanCompanyId = companyId.trim()
+        if (cleanCompanyId.isBlank() || cleanCompanyId.equals("default", ignoreCase = true)) {
+            return modeConfigFlow
+        }
+        val rowId = WorkplaceModeConfigEntity.companyRowId(cleanCompanyId)
+        return combine(
+            workplaceModeDao.observeModeConfigById(rowId),
+            workplaceModeDao.observeModeConfig()
+        ) { companyConfig, defaultConfig ->
+            companyConfig ?: WorkplaceModeConfigEntity(
+                id = rowId,
+                activeMode = WorkplaceMode.DUTY,
+                supervisorDutyPhotoAccess = defaultConfig?.supervisorDutyPhotoAccess ?: false,
+                festivalEventTitle = "",
+                companyId = cleanCompanyId,
+                companyName = cleanCompanyId,
+                festivalThemeKey = "DEFAULT"
+            )
+        }
+    }
+
+    suspend fun getModeConfigForCompany(companyId: String): WorkplaceModeConfigEntity =
+        withContext(Dispatchers.IO) {
+            val cleanCompanyId = companyId.trim()
+            if (cleanCompanyId.isBlank() || cleanCompanyId.equals("default", ignoreCase = true)) {
+                return@withContext workplaceModeDao.getModeConfig() ?: WorkplaceModeConfigEntity()
+            }
+            val rowId = WorkplaceModeConfigEntity.companyRowId(cleanCompanyId)
+            val companyConfig = workplaceModeDao.getModeConfigById(rowId)
+            if (companyConfig != null) {
+                companyConfig
+            } else {
+                val defaultConfig = workplaceModeDao.getModeConfig()
+                WorkplaceModeConfigEntity(
+                    id = rowId,
+                    activeMode = WorkplaceMode.DUTY,
+                    supervisorDutyPhotoAccess = defaultConfig?.supervisorDutyPhotoAccess ?: false,
+                    festivalEventTitle = "",
+                    companyId = cleanCompanyId,
+                    companyName = cleanCompanyId,
+                    festivalThemeKey = "DEFAULT"
+                )
+            }
+        }
 
     val dutyRestrictionPolicyFlow: Flow<DutyRestrictionPolicyEntity> =
         workplaceModeDao.observeDutyRestrictionPolicy().map { it ?: DutyRestrictionPolicyEntity() }
@@ -171,8 +228,79 @@ class WorkplaceModeRepository(
     }
 
     /**
+     * Company-isolated Festival Theme & Duty/Festival Mode switch with strict 5-point RBAC:
+     * - Super Admin can update any company's Festival Theme & Mode.
+     * - Company Admin can update ONLY their assigned company AND must hold `FESTIVAL_THEME_MANAGE`.
+     * - Updates propagate exclusively to devices belonging to [targetCompanyId]; other companies are untouched.
+     */
+    suspend fun switchCompanyWorkplaceMode(
+        admin: EmployeeEntity,
+        targetCompanyId: String,
+        targetCompanyName: String,
+        targetMode: String,
+        festivalEventTitle: String = "",
+        festivalThemeKey: String = "DEFAULT"
+    ): Result<WorkplaceModeConfigEntity> = withContext(Dispatchers.IO) {
+        runCatching {
+            val cleanCompanyId = targetCompanyId.trim().ifBlank { admin.companyId.ifBlank { "comp-carelon" } }
+            val cleanCompanyName = targetCompanyName.trim().ifBlank { admin.companyName.ifBlank { cleanCompanyId } }
+            RolePermissionGuard.assertFivePointAccess(
+                actor = admin,
+                allowedRoles = setOf(UserRole.ADMIN),
+                targetCompanyId = cleanCompanyId,
+                targetCompanyName = cleanCompanyName,
+                requiredPermission = AdminPermission.FESTIVAL_THEME_MANAGE
+            )
+            val normalizedMode = if (targetMode.equals(WorkplaceMode.FESTIVAL, ignoreCase = true)) {
+                WorkplaceMode.FESTIVAL
+            } else {
+                WorkplaceMode.DUTY
+            }
+            val cleanThemeKey = if (normalizedMode == WorkplaceMode.FESTIVAL) {
+                festivalThemeKey.trim().uppercase(Locale.US).ifBlank { "FESTIVAL_GOLD" }
+            } else {
+                "DEFAULT"
+            }
+            val rowId = WorkplaceModeConfigEntity.companyRowId(cleanCompanyId)
+            val current = workplaceModeDao.getModeConfigById(rowId)
+                ?: workplaceModeDao.getModeConfig()?.copy(id = rowId, companyId = cleanCompanyId, companyName = cleanCompanyName)
+                ?: WorkplaceModeConfigEntity(id = rowId, companyId = cleanCompanyId, companyName = cleanCompanyName)
+            val updated = current.copy(
+                id = rowId,
+                companyId = cleanCompanyId,
+                companyName = cleanCompanyName,
+                activeMode = normalizedMode,
+                festivalEventTitle = if (normalizedMode == WorkplaceMode.FESTIVAL) {
+                    festivalEventTitle.trim().ifBlank { "$cleanCompanyName Festival & Celebration" }
+                } else {
+                    ""
+                },
+                festivalThemeKey = cleanThemeKey,
+                updatedByCode = admin.employeeCode,
+                updatedByName = admin.fullName,
+                updatedAt = System.currentTimeMillis()
+            )
+            workplaceModeDao.upsertModeConfig(updated)
+            officeOsDao.insertAuditLog(
+                SecurityAuditEntity(
+                    actorCode = admin.employeeCode,
+                    action = "COMPANY_WORKPLACE_MODE_SWITCHED",
+                    detail = if (normalizedMode == WorkplaceMode.FESTIVAL) {
+                        "[$cleanCompanyName] Festival Mode enabled ('${updated.festivalEventTitle}', theme=$cleanThemeKey); isolated strictly to $cleanCompanyId."
+                    } else {
+                        "[$cleanCompanyName] Duty Mode enabled (Working Hours); isolated strictly to $cleanCompanyId."
+                    },
+                    severity = "HIGH"
+                )
+            )
+            updated
+        }
+    }
+
+    /**
      * Admin-only atomic mode switch between DUTY and FESTIVAL.
-     * Enabling one automatically disables the other and updates all portals reactively.
+     * For Company Admins, strictly enforces company scope + `FESTIVAL_THEME_MANAGE` and isolates writes
+     * to their assigned company row. For Super Admin, updates the default row and Super Admin's active company row.
      */
     suspend fun switchWorkplaceMode(
         admin: EmployeeEntity,
@@ -182,6 +310,15 @@ class WorkplaceModeRepository(
         if (admin.role != UserRole.ADMIN) {
             return@withContext Result.failure(
                 SecurityException("Only Administrators can switch Duty Mode and Festival Mode.")
+            )
+        }
+        if (!RolePermissionGuard.isSuperAdmin(admin)) {
+            return@withContext switchCompanyWorkplaceMode(
+                admin = admin,
+                targetCompanyId = admin.companyId,
+                targetCompanyName = admin.companyName,
+                targetMode = targetMode,
+                festivalEventTitle = festivalEventTitle
             )
         }
         val normalizedMode = if (targetMode == WorkplaceMode.FESTIVAL) {
@@ -197,11 +334,22 @@ class WorkplaceModeRepository(
             } else {
                 ""
             },
+            festivalThemeKey = if (normalizedMode == WorkplaceMode.FESTIVAL) "FESTIVAL_GOLD" else "DEFAULT",
             updatedByCode = admin.employeeCode,
             updatedByName = admin.fullName,
             updatedAt = System.currentTimeMillis()
         )
         workplaceModeDao.upsertModeConfig(updated)
+        if (admin.companyId.isNotBlank()) {
+            val companyRowId = WorkplaceModeConfigEntity.companyRowId(admin.companyId)
+            workplaceModeDao.upsertModeConfig(
+                updated.copy(
+                    id = companyRowId,
+                    companyId = admin.companyId,
+                    companyName = admin.companyName.ifBlank { admin.companyId }
+                )
+            )
+        }
         officeOsDao.insertAuditLog(
             SecurityAuditEntity(
                 actorCode = admin.employeeCode,
@@ -307,11 +455,11 @@ class WorkplaceModeRepository(
         activityCategory: String,
         notes: String
     ): Result<DutyPhotoEntity> = withContext(Dispatchers.IO) {
-        val config = workplaceModeDao.getModeConfig() ?: WorkplaceModeConfigEntity()
+        val config = getModeConfigForCompany(employee.companyId)
         if (!config.isDutyMode) {
             return@withContext Result.failure(
                 IllegalStateException(
-                    "Duty photo collection is disabled during Festival Mode. Your personal photos are never collected by KV Workplace."
+                    "Duty photo collection is disabled during Festival Mode for ${employee.companyName}. Your personal photos are never collected by KV Workplace."
                 )
             )
         }

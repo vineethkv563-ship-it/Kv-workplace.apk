@@ -995,6 +995,28 @@ class OfficeOsRepository(
                     )
                 )
             }
+            bundle.workplaceTheme?.let { theme ->
+                val targetThemeCompanyId = theme.companyId.ifBlank { bundle.companyId }
+                val rowId = com.example.data.local.WorkplaceModeConfigEntity.companyRowId(targetThemeCompanyId)
+                workplaceModeDao?.upsertModeConfig(
+                    com.example.data.local.WorkplaceModeConfigEntity(
+                        id = rowId,
+                        activeMode = if (theme.activeMode.equals("FESTIVAL", ignoreCase = true)) {
+                            com.example.data.local.WorkplaceMode.FESTIVAL
+                        } else {
+                            com.example.data.local.WorkplaceMode.DUTY
+                        },
+                        supervisorDutyPhotoAccess = theme.supervisorDutyPhotoAccess,
+                        festivalEventTitle = theme.festivalEventTitle,
+                        updatedByCode = theme.updatedByCode,
+                        updatedByName = theme.updatedByName,
+                        updatedAt = if (theme.updatedAt > 0L) theme.updatedAt else bundle.syncedAt,
+                        companyId = targetThemeCompanyId,
+                        companyName = prefs.verifiedCompanyName ?: targetThemeCompanyId,
+                        festivalThemeKey = theme.festivalThemeKey
+                    )
+                )
+            }
             "Centralized sync complete (${bundle.shiftMobiles.size} shift mobiles, ${bundle.floorStructures.size} areas)."
         }
     }

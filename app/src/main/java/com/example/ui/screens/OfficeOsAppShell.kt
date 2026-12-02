@@ -251,6 +251,18 @@ fun OfficeOsAppShell(
         viewModel.validateCurrentSession(u.id)
     }
 
+    // Bind reactive Workplace Mode & Festival Theme strictly to the user's company (isolated per tenant)
+    LaunchedEffect(currentUser?.companyId, currentUser?.role, companyState.preferences.verifiedCompanyId) {
+        val isSuper = currentUser != null && currentUser.role == UserRole.ADMIN &&
+            (currentUser.isSuperAdmin || currentUser.employeeCode.equals("admin", ignoreCase = true))
+        if (!isSuper) {
+            val scopedCompanyId = currentUser?.companyId?.ifBlank {
+                companyState.preferences.verifiedCompanyId.orEmpty()
+            } ?: companyState.preferences.verifiedCompanyId.orEmpty()
+            workplaceModeViewModel.setActiveCompanyScope(scopedCompanyId)
+        }
+    }
+
     LaunchedEffect(companyState.revalidationRevoked) {
         if (companyState.revalidationRevoked && currentUser == null) {
             preAuthStage = PreAuthStage.COMPANY_VERIFY
@@ -551,6 +563,31 @@ fun OfficeOsAppShell(
     }
     var selectedCompanyFilter by rememberSaveable(currentUser.id, verifiedCompanyName, isSuperAdmin) {
         mutableStateOf(if (isSuperAdmin) "ALL" else verifiedCompanyName)
+    }
+    val activeScopedCompany = remember(selectedCompanyFilter, companyState.companies, currentUser.companyId, isSuperAdmin) {
+        if (isSuperAdmin) {
+            companyState.companies.firstOrNull {
+                it.name.equals(selectedCompanyFilter, ignoreCase = true) ||
+                    it.id.equals(selectedCompanyFilter, ignoreCase = true)
+            } ?: companyState.companies.firstOrNull { it.id == currentUser.companyId }
+                ?: companyState.companies.firstOrNull()
+        } else {
+            companyState.companies.firstOrNull {
+                it.id == currentUser.companyId || it.name.equals(currentUser.companyName, ignoreCase = true)
+            }
+        }
+    }
+    LaunchedEffect(activeScopedCompany?.id, selectedCompanyFilter, isSuperAdmin, currentUser.companyId) {
+        val targetScopeId = if (isSuperAdmin) {
+            if (selectedCompanyFilter == "ALL") {
+                companyState.preferences.verifiedCompanyId ?: activeScopedCompany?.id.orEmpty()
+            } else {
+                activeScopedCompany?.id.orEmpty()
+            }
+        } else {
+            currentUser.companyId.ifBlank { activeScopedCompany?.id.orEmpty() }
+        }
+        workplaceModeViewModel.setActiveCompanyScope(targetScopeId)
     }
     var adminHousekeepingSubTab by rememberSaveable { mutableStateOf(0) }
     var showDeveloperSettings by rememberSaveable { mutableStateOf(false) }
@@ -862,10 +899,23 @@ fun OfficeOsAppShell(
                                 selectedCompany = if (isSuperAdmin) selectedCompanyFilter else verifiedCompanyName,
                                 onSelectCompany = { if (isSuperAdmin) selectedCompanyFilter = it },
                                 onSwitchMode = { targetMode, eventTitle ->
-                                    workplaceModeViewModel.switchWorkplaceMode(
+                                    val targetCompanyId = if (isSuperAdmin) {
+                                        activeScopedCompany?.id ?: companyState.preferences.verifiedCompanyId ?: currentUser.companyId
+                                    } else {
+                                        currentUser.companyId
+                                    }
+                                    val targetCompanyName = if (isSuperAdmin) {
+                                        activeScopedCompany?.name ?: verifiedCompanyName
+                                    } else {
+                                        currentUser.companyName
+                                    }
+                                    workplaceModeViewModel.switchCompanyWorkplaceMode(
                                         admin = currentUser,
+                                        targetCompanyId = targetCompanyId,
+                                        targetCompanyName = targetCompanyName,
                                         targetMode = targetMode,
-                                        festivalEventTitle = eventTitle
+                                        festivalEventTitle = eventTitle,
+                                        festivalThemeKey = if (targetMode == com.example.data.local.WorkplaceMode.FESTIVAL) "FESTIVAL_GOLD" else "DEFAULT"
                                     )
                                 },
                                 onToggleGlobalSupervisorPhotoAccess = { enabled ->

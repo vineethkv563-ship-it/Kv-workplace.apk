@@ -34,10 +34,24 @@ data class WorkplaceModeConfigEntity(
     val festivalEventTitle: String = "",
     val updatedByCode: String = "admin",
     val updatedByName: String = "KV Workplace Administrator",
-    val updatedAt: Long = System.currentTimeMillis()
+    val updatedAt: Long = System.currentTimeMillis(),
+    val companyId: String = "default",
+    val companyName: String = "Default",
+    val festivalThemeKey: String = "DEFAULT"
 ) {
     val isDutyMode: Boolean get() = activeMode == WorkplaceMode.DUTY
     val isFestivalMode: Boolean get() = activeMode == WorkplaceMode.FESTIVAL
+
+    companion object {
+        fun companyRowId(companyId: String): String {
+            val clean = companyId.trim()
+            return if (clean.isBlank() || clean.equals("default", ignoreCase = true)) {
+                "default"
+            } else {
+                "company:${clean.lowercase(java.util.Locale.US)}"
+            }
+        }
+    }
 }
 
 /**

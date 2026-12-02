@@ -17,6 +17,7 @@ import ExcelJS from 'exceljs';
 import type { Response } from 'express';
 import {
   assertTenantScope,
+  parsePermissionsCsv,
   signSessionJwt,
   verifyBearerToken,
   verifyPasswordHash,
@@ -108,6 +109,13 @@ export class OfficeOsController {
       throw new HttpException('Invalid credentials', HttpStatus.UNAUTHORIZED);
     }
 
+    const assignedSite = String(user.assigned_site_name || '').trim();
+    const permissions = isSuperAdmin
+      ? ['ALL']
+      : user.role === 'ADMIN'
+        ? parsePermissionsCsv(user.admin_permissions_csv)
+        : [];
+
     const accessToken = signSessionJwt({
       sub: user.id,
       role: user.role,
@@ -115,6 +123,8 @@ export class OfficeOsController {
       companyId: company.id,
       companyCode: company.company_code,
       isSuperAdmin,
+      assignedSite,
+      permissions,
     });
 
     return {
@@ -126,6 +136,8 @@ export class OfficeOsController {
       companyId: company.id,
       companyCode: company.company_code,
       companyName: company.name,
+      assignedSiteName: assignedSite,
+      permissions,
       isSuperAdmin,
     };
   }
