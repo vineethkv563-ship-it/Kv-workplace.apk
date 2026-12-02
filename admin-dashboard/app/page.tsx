@@ -22,9 +22,11 @@ import {
   AdminPasswordAndDataResetPanel,
 } from './AdminEnterprisePortalPanels';
 import { AdminOrgManagementPanel } from './AdminOrgManagementPanel';
+import { AdminCentralEcosystemPanel } from './AdminCentralEcosystemPanels';
 
 type AdminSection =
   | 'OVERVIEW'
+  | 'CENTRAL_ECOSYSTEM'
   | 'ORGANIZATIONS'
   | 'AI_ASSISTANT'
   | 'ORG_SHIFTS_ROSTER'
@@ -289,6 +291,7 @@ export default function MasterAdminPortalPage() {
   const [dailyRosters, setDailyRosters] = useState<DailyRosterRecord[]>([]);
   const [feedbackList, setFeedbackList] = useState<FeedbackRecord[]>([]);
   const [showDeveloperNav, setShowDeveloperNav] = useState(false);
+  const [isSuperAdmin, setIsSuperAdmin] = useState(false);
 
   // Form states
   const [newStaffCode, setNewStaffCode] = useState('');
@@ -411,6 +414,24 @@ export default function MasterAdminPortalPage() {
         return;
       }
       const data = await res.json();
+      let superFlag = Boolean(
+        data?.user?.isSuperAdmin ||
+          data?.employee?.is_super_admin ||
+          data?.isSuperAdmin ||
+          adminId.trim().toLowerCase() === 'admin',
+      );
+      try {
+        const parts = String(data.accessToken || '').split('.');
+        if (parts.length === 3) {
+          const payload = JSON.parse(atob(parts[1].replace(/-/g, '+').replace(/_/g, '/')));
+          if (typeof payload.isSuperAdmin === 'boolean') {
+            superFlag = payload.isSuperAdmin;
+          }
+        }
+      } catch {
+        // Fallback to response metadata
+      }
+      setIsSuperAdmin(superFlag);
       setToken(data.accessToken);
       await refreshAll(data.accessToken);
     } catch {
@@ -683,7 +704,8 @@ export default function MasterAdminPortalPage() {
       title: 'Daily Operations',
       items: [
         { id: 'OVERVIEW', label: 'Simple Dashboard' },
-        { id: 'ORGANIZATIONS', label: 'Organizations (Super Admin)' },
+        { id: 'CENTRAL_ECOSYSTEM', label: 'Zones, Mobiles & Shift Board' },
+        ...(isSuperAdmin ? [{ id: 'ORGANIZATIONS' as AdminSection, label: 'Organizations (Super Admin)' }] : []),
         { id: 'AI_ASSISTANT', label: 'Admin AI Assistant' },
         { id: 'ORG_SHIFTS_ROSTER', label: 'Org, Shifts & Weekly Roster' },
         { id: 'PASSWORDS_RESET', label: 'Passwords & Data Reset' },
@@ -750,31 +772,33 @@ export default function MasterAdminPortalPage() {
             </div>
           ))}
 
-          {/* Restricted Developer / Technical Settings (collapsed by default) */}
-          <div className="pt-3 border-t border-slate-800 space-y-1">
-            <button
-              onClick={() => setShowDeveloperNav((v) => !v)}
-              className="w-full text-left px-3 py-1.5 text-[11px] font-semibold uppercase tracking-wider text-slate-400 hover:text-slate-200 flex items-center justify-between"
-            >
-              <span>Restricted Developer</span>
-              <span>{showDeveloperNav ? '−' : '+'}</span>
-            </button>
-            {showDeveloperNav && (
+          {/* Restricted Developer Settings — STRICTLY SUPER ADMIN ONLY */}
+          {isSuperAdmin && (
+            <div className="pt-3 border-t border-slate-800 space-y-1">
               <button
-                onClick={() => {
-                  setSection('SYSTEM_INFO');
-                  setMobileMenuOpen(false);
-                }}
-                className={`w-full text-left px-3.5 py-2 rounded-xl text-xs font-medium transition ${
-                  section === 'SYSTEM_INFO'
-                    ? 'bg-blue-600 text-white'
-                    : 'text-slate-400 hover:bg-slate-800'
-                }`}
+                onClick={() => setShowDeveloperNav((v) => !v)}
+                className="w-full text-left px-3 py-1.5 text-[11px] font-semibold uppercase tracking-wider text-slate-400 hover:text-slate-200 flex items-center justify-between"
               >
-                API & Technical Info (Admin Only)
+                <span>Super Admin Developer</span>
+                <span>{showDeveloperNav ? '−' : '+'}</span>
               </button>
-            )}
-          </div>
+              {showDeveloperNav && (
+                <button
+                  onClick={() => {
+                    setSection('SYSTEM_INFO');
+                    setMobileMenuOpen(false);
+                  }}
+                  className={`w-full text-left px-3.5 py-2 rounded-xl text-xs font-medium transition ${
+                    section === 'SYSTEM_INFO'
+                      ? 'bg-blue-600 text-white'
+                      : 'text-slate-400 hover:bg-slate-800'
+                  }`}
+                >
+                  Developer Settings (Super Admin Only)
+                </button>
+              )}
+            </div>
+          )}
 
           <div className="pt-3 border-t border-slate-800 space-y-2">
             <button
@@ -2013,7 +2037,16 @@ export default function MasterAdminPortalPage() {
           />
         )}
 
-        {section === 'ORGANIZATIONS' && token && (
+        {section === 'CENTRAL_ECOSYSTEM' && token && (
+          <AdminCentralEcosystemPanel
+            token={token}
+            isSuperAdmin={isSuperAdmin}
+            apiFetch={apiFetch}
+            onBanner={setBanner}
+          />
+        )}
+
+        {section === 'ORGANIZATIONS' && token && isSuperAdmin && (
           <AdminOrgManagementPanel
             token={token}
             apiBaseUrl={API_URL}
@@ -2034,8 +2067,8 @@ export default function MasterAdminPortalPage() {
           <AdminPasswordAndDataResetPanel token={token} apiFetch={apiFetch} onBanner={setBanner} />
         )}
 
-        {/* 9. PROTECTED SYSTEM INFORMATION & API MANAGEMENT */}
-        {section === 'SYSTEM_INFO' && token && (
+        {/* 9. PROTECTED DEVELOPER SETTINGS & SYSTEM INFO — STRICTLY SUPER ADMIN ONLY */}
+        {section === 'SYSTEM_INFO' && token && isSuperAdmin && (
           <AdminSystemInfoPanel
             systemInfo={systemInfo}
             onRefreshSystemInfo={async () => {

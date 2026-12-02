@@ -253,7 +253,7 @@ class PlatformUpgradeSuiteTest {
         assertEquals(UserRole.EMPLOYEE, (staffAuth as AuthResult.Success).employee.role)
 
         // 2. Supervisor
-        val supAuth = officeRepo.authenticate("SUP-101", "Super@KV2026", portalRole = null)
+        val supAuth = officeRepo.authenticate("SUP-101", "KVSup@2026", portalRole = null)
         assertTrue(supAuth is AuthResult.Success)
         assertEquals(UserRole.SUPERVISOR, (supAuth as AuthResult.Success).employee.role)
 

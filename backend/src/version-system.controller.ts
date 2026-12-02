@@ -11,7 +11,7 @@ import {
   Query,
 } from '@nestjs/common';
 import { Pool } from 'pg';
-import { requireRoles, verifyBearerToken } from './security.util';
+import { requireRoles, requireSuperAdminClaim, verifyBearerToken } from './security.util';
 
 const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
@@ -19,7 +19,7 @@ const pool = new Pool({
 
 const BACKEND_API_VERSION = process.env.BACKEND_API_VERSION || '1.0.0';
 const ADMIN_PORTAL_VERSION = process.env.ADMIN_PORTAL_VERSION || '1.0.0';
-const DB_SCHEMA_VERSION = '005';
+const DB_SCHEMA_VERSION = '011';
 const DEFAULT_PLAY_STORE_URL =
   'https://play.google.com/store/apps/details?id=com.aistudio.kvworkplace.mrxqzt';
 
@@ -429,7 +429,7 @@ export class VersionAndSystemController {
   @Get('admin/system-info')
   async getProtectedSystemInfo(@Headers('authorization') authHeader?: string) {
     const claims = verifyBearerToken(authHeader);
-    requireRoles(claims, ['ADMIN']);
+    requireSuperAdminClaim(claims);
 
     await this.recordAudit(
       claims.code,
@@ -509,7 +509,7 @@ export class VersionAndSystemController {
     },
   ) {
     const claims = verifyBearerToken(authHeader);
-    requireRoles(claims, ['ADMIN']);
+    requireSuperAdminClaim(claims);
 
     const component = body.component;
     if (!['BACKEND_API', 'ADMIN_PORTAL', 'DATABASE_SCHEMA'].includes(component)) {
@@ -569,7 +569,7 @@ export class VersionAndSystemController {
     @Body() body: { reason?: string },
   ) {
     const claims = verifyBearerToken(authHeader);
-    requireRoles(claims, ['ADMIN']);
+    requireSuperAdminClaim(claims);
 
     const targetRes = await pool.query(`SELECT * FROM system_deployments WHERE id = $1`, [id]);
     if (targetRes.rows.length === 0) {

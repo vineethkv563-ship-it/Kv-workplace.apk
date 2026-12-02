@@ -63,11 +63,25 @@ import com.example.ui.viewmodel.OfficeOsUiState
 @Composable
 fun AdminDeveloperSettingsDialog(
     uiState: OfficeOsUiState,
+    isSuperAdmin: Boolean = false,
     onUpdateServerUrl: (String) -> Unit,
     onTestConnection: () -> Unit,
     onSyncNow: () -> Unit,
     onDismiss: () -> Unit
 ) {
+    if (!isSuperAdmin) {
+        AlertDialog(
+            onDismissRequest = onDismiss,
+            title = { Text("Access Denied") },
+            text = {
+                Text("Developer Settings are restricted strictly to Super Admin accounts.")
+            },
+            confirmButton = {
+                TextButton(onClick = onDismiss) { Text("Close") }
+            }
+        )
+        return
+    }
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
     var serverUrlDraft by rememberSaveable(uiState.preferences.serverBaseUrl) {
@@ -92,7 +106,7 @@ fun AdminDeveloperSettingsDialog(
             ) {
                 Icon(Icons.Outlined.DeveloperMode, contentDescription = null, tint = CobaltPrimary)
                 Text(
-                    text = "Admin / Developer Settings",
+                    text = "Super Admin Developer Settings",
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.SemiBold
                 )
@@ -104,7 +118,7 @@ fun AdminDeveloperSettingsDialog(
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 Text(
-                    text = "Restricted technical configuration hidden from Staff and Supervisors.",
+                    text = "Restricted technical configuration visible ONLY to Super Admin.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

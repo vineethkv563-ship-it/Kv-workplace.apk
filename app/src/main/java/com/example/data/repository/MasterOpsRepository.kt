@@ -37,8 +37,10 @@ import com.example.data.local.SecureVault
 import com.example.data.local.SecurityAuditEntity
 import com.example.data.local.ShiftContactType
 import com.example.data.local.ShiftStatus
+import com.example.data.local.FieldActivityAuditEntity
 import com.example.data.local.StaffGender
 import com.example.data.local.SupervisorDeploymentEntity
+import com.example.data.local.SupervisorShiftReportEntity
 import com.example.data.local.SupervisorShiftSlot
 import com.example.data.local.SyncState
 import com.example.data.local.UserRole
@@ -153,6 +155,8 @@ class MasterOpsRepository(
     val movementAlertsFlow: Flow<List<MovementAlertEntity>> = masterOpsDao.observeMovementAlerts()
     val notificationsFlow: Flow<List<AppNotificationEntity>> = masterOpsDao.observeNotifications()
     val appReleasesFlow: Flow<List<AppUpdateReleaseEntity>> = masterOpsDao.observeAllAppReleases()
+    val supervisorShiftReportsFlow: Flow<List<SupervisorShiftReportEntity>> = masterOpsDao.observeSupervisorShiftReports()
+    val fieldActivityAuditsFlow: Flow<List<FieldActivityAuditEntity>> = masterOpsDao.observeFieldActivityAudits()
 
     suspend fun ensureMasterBootstrapData() = withContext(Dispatchers.IO) {
         // Assign distinct registered mobile numbers & accurate gender metadata to seeded staff & supervisors
@@ -336,7 +340,8 @@ class MasterOpsRepository(
             ).forEach { officeOsDao.upsertSupervisor(it) }
         }
 
-        // Seed initial dynamic floors (Ground Floor -> 7th Floor) if none exist
+        // Seed Carelon initial dynamic floor, Workstation Zones (A-D), Pantry Wings (North/South),
+        // and Restroom Wings (East/West with Male, Female, Inclusive) if none exist
         if (masterOpsDao.countFloors() == 0) {
             val initialFloors = listOf(
                 "Ground Floor",
@@ -348,33 +353,143 @@ class MasterOpsRepository(
                 "6th Floor",
                 "7th Floor"
             )
+            data class AreaSeed(
+                val name: String,
+                val areaType: String,
+                val genderScope: String,
+                val locations: List<Pair<String, String>>
+            )
+            val areaSeeds = listOf(
+                AreaSeed(
+                    name = "Zone A",
+                    areaType = com.example.data.local.AreaStructureType.WORKSTATION_ZONE,
+                    genderScope = com.example.data.local.RestroomGenderScope.ALL,
+                    locations = listOf(
+                        "Zone A Workstations" to com.example.data.local.RestroomGenderScope.ALL,
+                        "Zone A Meeting Rooms" to com.example.data.local.RestroomGenderScope.ALL
+                    )
+                ),
+                AreaSeed(
+                    name = "Zone B",
+                    areaType = com.example.data.local.AreaStructureType.WORKSTATION_ZONE,
+                    genderScope = com.example.data.local.RestroomGenderScope.ALL,
+                    locations = listOf(
+                        "Zone B Workstations" to com.example.data.local.RestroomGenderScope.ALL,
+                        "Zone B Collaboration Bay" to com.example.data.local.RestroomGenderScope.ALL
+                    )
+                ),
+                AreaSeed(
+                    name = "Zone C",
+                    areaType = com.example.data.local.AreaStructureType.WORKSTATION_ZONE,
+                    genderScope = com.example.data.local.RestroomGenderScope.ALL,
+                    locations = listOf(
+                        "Zone C Workstations" to com.example.data.local.RestroomGenderScope.ALL,
+                        "Zone C Corridor" to com.example.data.local.RestroomGenderScope.ALL
+                    )
+                ),
+                AreaSeed(
+                    name = "Zone D",
+                    areaType = com.example.data.local.AreaStructureType.WORKSTATION_ZONE,
+                    genderScope = com.example.data.local.RestroomGenderScope.ALL,
+                    locations = listOf(
+                        "Zone D Workstations" to com.example.data.local.RestroomGenderScope.ALL,
+                        "Zone D Focus Pods" to com.example.data.local.RestroomGenderScope.ALL
+                    )
+                ),
+                AreaSeed(
+                    name = "North Wing Pantry",
+                    areaType = com.example.data.local.AreaStructureType.PANTRY_WING,
+                    genderScope = com.example.data.local.RestroomGenderScope.ALL,
+                    locations = listOf(
+                        "North Wing Pantry Counter" to com.example.data.local.RestroomGenderScope.ALL,
+                        "North Wing Beverage Station" to com.example.data.local.RestroomGenderScope.ALL
+                    )
+                ),
+                AreaSeed(
+                    name = "South Wing Pantry",
+                    areaType = com.example.data.local.AreaStructureType.PANTRY_WING,
+                    genderScope = com.example.data.local.RestroomGenderScope.ALL,
+                    locations = listOf(
+                        "South Wing Pantry Counter" to com.example.data.local.RestroomGenderScope.ALL,
+                        "South Wing Dining Bay" to com.example.data.local.RestroomGenderScope.ALL
+                    )
+                ),
+                AreaSeed(
+                    name = "East Wing Restroom",
+                    areaType = com.example.data.local.AreaStructureType.RESTROOM_WING,
+                    genderScope = com.example.data.local.RestroomGenderScope.ALL,
+                    locations = listOf(
+                        "East Wing Male Restroom" to com.example.data.local.RestroomGenderScope.MALE,
+                        "East Wing Female Restroom" to com.example.data.local.RestroomGenderScope.FEMALE,
+                        "East Wing Inclusive Restroom" to com.example.data.local.RestroomGenderScope.INCLUSIVE
+                    )
+                ),
+                AreaSeed(
+                    name = "West Wing Restroom",
+                    areaType = com.example.data.local.AreaStructureType.RESTROOM_WING,
+                    genderScope = com.example.data.local.RestroomGenderScope.ALL,
+                    locations = listOf(
+                        "West Wing Male Restroom" to com.example.data.local.RestroomGenderScope.MALE,
+                        "West Wing Female Restroom" to com.example.data.local.RestroomGenderScope.FEMALE,
+                        "West Wing Inclusive Restroom" to com.example.data.local.RestroomGenderScope.INCLUSIVE
+                    )
+                ),
+                // General operational aliases preserved for backward compatibility
+                AreaSeed(
+                    name = "Restroom",
+                    areaType = com.example.data.local.AreaStructureType.RESTROOM_WING,
+                    genderScope = com.example.data.local.RestroomGenderScope.ALL,
+                    locations = listOf(
+                        "Gents Restroom" to com.example.data.local.RestroomGenderScope.MALE,
+                        "Ladies Restroom" to com.example.data.local.RestroomGenderScope.FEMALE,
+                        "Inclusive Restroom" to com.example.data.local.RestroomGenderScope.INCLUSIVE
+                    )
+                ),
+                AreaSeed(
+                    name = "Pantry",
+                    areaType = com.example.data.local.AreaStructureType.PANTRY_WING,
+                    genderScope = com.example.data.local.RestroomGenderScope.ALL,
+                    locations = listOf(
+                        "Main Pantry" to com.example.data.local.RestroomGenderScope.ALL,
+                        "Coffee & Water Station" to com.example.data.local.RestroomGenderScope.ALL
+                    )
+                ),
+                AreaSeed(
+                    name = "Workstation",
+                    areaType = com.example.data.local.AreaStructureType.WORKSTATION_ZONE,
+                    genderScope = com.example.data.local.RestroomGenderScope.ALL,
+                    locations = listOf(
+                        "Bay A Workstations" to com.example.data.local.RestroomGenderScope.ALL,
+                        "Bay B Workstations" to com.example.data.local.RestroomGenderScope.ALL
+                    )
+                )
+            )
             initialFloors.forEachIndexed { floorIdx, floorName ->
-                val floorId = "floor-${floorIdx}"
+                val floorId = "floor-$floorIdx"
                 masterOpsDao.upsertFloor(
                     DynamicFloorEntity(
                         id = floorId,
                         name = floorName,
                         sortOrder = floorIdx,
-                        isActive = true
+                        isActive = true,
+                        companyId = "comp-carelon"
                     )
                 )
-                val areas = listOf(
-                    Triple("Restroom", 0, listOf("Gents Restroom", "Ladies Restroom", "Accessible Restroom")),
-                    Triple("Pantry", 1, listOf("Main Pantry", "Coffee & Water Station")),
-                    Triple("Workstation", 2, listOf("Bay A Workstations", "Bay B Workstations", "Conference Corridor"))
-                )
-                areas.forEach { (areaName, areaIdx, locs) ->
+                areaSeeds.forEachIndexed { areaIdx, seed ->
                     val areaId = "area-$floorIdx-$areaIdx"
                     masterOpsDao.upsertArea(
                         DynamicAreaEntity(
                             id = areaId,
                             floorId = floorId,
-                            name = areaName,
+                            name = seed.name,
                             sortOrder = areaIdx,
-                            isActive = true
+                            isActive = true,
+                            companyId = "comp-carelon",
+                            areaType = seed.areaType,
+                            genderScope = seed.genderScope
                         )
                     )
-                    locs.forEachIndexed { locIdx, locName ->
+                    seed.locations.forEachIndexed { locIdx, (locName, locGender) ->
                         masterOpsDao.upsertLocation(
                             DynamicLocationEntity(
                                 id = "loc-$floorIdx-$areaIdx-$locIdx",
@@ -382,7 +497,9 @@ class MasterOpsRepository(
                                 areaId = areaId,
                                 name = locName,
                                 sortOrder = locIdx,
-                                isActive = true
+                                isActive = true,
+                                companyId = "comp-carelon",
+                                genderScope = locGender
                             )
                         )
                     }
@@ -1977,6 +2094,467 @@ class MasterOpsRepository(
             )
         )
         Result.success(updated)
+    }
+
+    // =========================================================================
+    // PART 2 & 6 & 8 & 11: SUPER ADMIN FLOOR/ZONE/WING MASTER CONFIG + EXCEL,
+    // SUPERVISOR SHIFT REPORTING, STAFF ON-DUTY BOARD & FIELD ACTIVITY AUDITS
+    // =========================================================================
+
+    suspend fun recordFieldActivityAudit(
+        actor: EmployeeEntity,
+        companyId: String,
+        companyName: String,
+        entityType: String,
+        recordKey: String,
+        fieldName: String,
+        previousValue: String,
+        newValue: String,
+        actionPerformed: String
+    ) = withContext(Dispatchers.IO) {
+        masterOpsDao.insertFieldActivityAudit(
+            com.example.data.local.FieldActivityAuditEntity(
+                companyId = companyId,
+                companyName = companyName,
+                actorId = actor.id,
+                actorCode = actor.employeeCode,
+                actorName = actor.fullName,
+                entityType = entityType,
+                recordKey = recordKey,
+                fieldName = fieldName,
+                previousValue = previousValue,
+                newValue = newValue,
+                actionPerformed = actionPerformed
+            )
+        )
+    }
+
+    suspend fun upsertStructuredZoneOrWing(
+        actor: EmployeeEntity,
+        companyId: String,
+        floorId: String,
+        areaName: String,
+        areaType: String,
+        genderScope: String = com.example.data.local.RestroomGenderScope.ALL,
+        existingAreaId: String? = null
+    ): Result<DynamicAreaEntity> = withContext(Dispatchers.IO) {
+        val isSuper = actor.role == UserRole.ADMIN &&
+            (actor.isSuperAdmin || actor.employeeCode.equals("admin", ignoreCase = true))
+        if (!isSuper) {
+            return@withContext Result.failure(SecurityException("Only Super Admin can configure master floors, zones, and wings."))
+        }
+        val cleanName = areaName.trim()
+        if (cleanName.isBlank()) {
+            return@withContext Result.failure(IllegalArgumentException("Zone or wing name is required."))
+        }
+        val existingAreas = masterOpsDao.getActiveAreasForFloor(floorId)
+        val prior = existingAreaId?.let { id -> existingAreas.firstOrNull { it.id == id } }
+        val saved = DynamicAreaEntity(
+            id = existingAreaId ?: UUID.randomUUID().toString(),
+            floorId = floorId,
+            name = cleanName,
+            sortOrder = prior?.sortOrder ?: (existingAreas.size + 1),
+            isActive = true,
+            companyId = companyId.ifBlank { "comp-carelon" },
+            areaType = areaType,
+            genderScope = genderScope,
+            updatedAt = System.currentTimeMillis()
+        )
+        masterOpsDao.upsertArea(saved)
+        recordFieldActivityAudit(
+            actor = actor,
+            companyId = saved.companyId,
+            companyName = actor.companyName,
+            entityType = "FLOOR_AREA",
+            recordKey = saved.id,
+            fieldName = "Area Name ($areaType)",
+            previousValue = prior?.name ?: "(New)",
+            newValue = "${saved.name} [$genderScope]",
+            actionPerformed = if (prior == null) "CREATE_ZONE_OR_WING" else "UPDATE_ZONE_OR_WING"
+        )
+        Result.success(saved)
+    }
+
+    suspend fun setDynamicAreaActive(
+        actor: EmployeeEntity,
+        area: DynamicAreaEntity,
+        isActive: Boolean
+    ): Result<DynamicAreaEntity> = withContext(Dispatchers.IO) {
+        val isSuper = actor.role == UserRole.ADMIN &&
+            (actor.isSuperAdmin || actor.employeeCode.equals("admin", ignoreCase = true))
+        if (!isSuper) {
+            return@withContext Result.failure(SecurityException("Only Super Admin can activate or deactivate zones and wings."))
+        }
+        val updated = area.copy(isActive = isActive, updatedAt = System.currentTimeMillis())
+        masterOpsDao.upsertArea(updated)
+        recordFieldActivityAudit(
+            actor = actor,
+            companyId = area.companyId,
+            companyName = actor.companyName,
+            entityType = "FLOOR_AREA",
+            recordKey = area.name,
+            fieldName = "Active Status",
+            previousValue = if (area.isActive) "ACTIVE" else "INACTIVE",
+            newValue = if (isActive) "ACTIVE" else "INACTIVE",
+            actionPerformed = if (isActive) "ACTIVATE_ZONE_OR_WING" else "DEACTIVATE_ZONE_OR_WING"
+        )
+        Result.success(updated)
+    }
+
+    data class FloorImportPreviewRow(
+        val rowNumber: Int,
+        val companyId: String,
+        val floorName: String,
+        val areaName: String,
+        val areaType: String,
+        val genderScope: String,
+        val locationName: String,
+        val isDuplicate: Boolean,
+        val error: String?
+    )
+
+    data class FloorImportPreview(
+        val rows: List<FloorImportPreviewRow>,
+        val validCount: Int,
+        val duplicateCount: Int,
+        val errorCount: Int
+    )
+
+    suspend fun previewFloorStructureCsvImport(
+        actor: EmployeeEntity,
+        csvContent: String
+    ): Result<FloorImportPreview> = withContext(Dispatchers.IO) {
+        val isSuper = actor.role == UserRole.ADMIN &&
+            (actor.isSuperAdmin || actor.employeeCode.equals("admin", ignoreCase = true))
+        if (!isSuper) {
+            return@withContext Result.failure(SecurityException("Only Super Admin can import master floor and area structures."))
+        }
+        val lines = csvContent.lines().map { it.trim() }.filter { it.isNotBlank() }
+        if (lines.size < 2) {
+            return@withContext Result.failure(IllegalArgumentException("CSV must contain a header row and at least one data row."))
+        }
+        val seenKeys = mutableSetOf<String>()
+        val rows = lines.drop(1).mapIndexed { idx, line ->
+            val cols = line.split(",").map { it.trim().trim('"') }
+            val companyId = cols.getOrNull(0).orEmpty().ifBlank { "comp-carelon" }
+            val floorName = cols.getOrNull(1).orEmpty()
+            val areaName = cols.getOrNull(2).orEmpty()
+            val areaType = cols.getOrNull(3).orEmpty().ifBlank { com.example.data.local.AreaStructureType.OPERATIONAL_AREA }
+            val genderScope = cols.getOrNull(4).orEmpty().ifBlank { com.example.data.local.RestroomGenderScope.ALL }
+            val locationName = cols.getOrNull(5).orEmpty()
+            val key = "${companyId.lowercase()}|${floorName.lowercase()}|${areaName.lowercase()}|${locationName.lowercase()}"
+            val dup = !seenKeys.add(key)
+            val err = when {
+                floorName.isBlank() -> "Floor name is required"
+                areaName.isBlank() -> "Zone/Wing name is required"
+                areaType !in com.example.data.local.AreaStructureType.all -> "Invalid area type '$areaType'"
+                genderScope !in com.example.data.local.RestroomGenderScope.all -> "Invalid gender scope '$genderScope'"
+                else -> null
+            }
+            FloorImportPreviewRow(idx + 2, companyId, floorName, areaName, areaType, genderScope, locationName, dup, err)
+        }
+        Result.success(
+            FloorImportPreview(
+                rows = rows,
+                validCount = rows.count { it.error == null && !it.isDuplicate },
+                duplicateCount = rows.count { it.isDuplicate },
+                errorCount = rows.count { it.error != null }
+            )
+        )
+    }
+
+    suspend fun commitFloorStructureImport(
+        actor: EmployeeEntity,
+        preview: FloorImportPreview
+    ): Result<Int> = withContext(Dispatchers.IO) {
+        val isSuper = actor.role == UserRole.ADMIN &&
+            (actor.isSuperAdmin || actor.employeeCode.equals("admin", ignoreCase = true))
+        if (!isSuper) {
+            return@withContext Result.failure(SecurityException("Only Super Admin can commit master floor imports."))
+        }
+        var applied = 0
+        val floorsByName = masterOpsDao.getAllFloorsSnapshot().associateBy { it.name.lowercase(Locale.US) }.toMutableMap()
+        preview.rows.filter { it.error == null && !it.isDuplicate }.forEach { row ->
+            val floor = floorsByName.getOrPut(row.floorName.lowercase(Locale.US)) {
+                DynamicFloorEntity(
+                    name = row.floorName,
+                    sortOrder = floorsByName.size,
+                    isActive = true,
+                    companyId = row.companyId
+                ).also { masterOpsDao.upsertFloor(it) }
+            }
+            val areaId = "imp-area-${floor.id.take(8)}-${row.areaName.lowercase(Locale.US).replace(Regex("[^a-z0-9]"), "")}"
+            masterOpsDao.upsertArea(
+                DynamicAreaEntity(
+                    id = areaId,
+                    floorId = floor.id,
+                    name = row.areaName,
+                    isActive = true,
+                    companyId = row.companyId,
+                    areaType = row.areaType,
+                    genderScope = row.genderScope
+                )
+            )
+            if (row.locationName.isNotBlank()) {
+                val locId = "imp-loc-${areaId.take(12)}-${row.locationName.lowercase(Locale.US).replace(Regex("[^a-z0-9]"), "")}"
+                masterOpsDao.upsertLocation(
+                    DynamicLocationEntity(
+                        id = locId,
+                        floorId = floor.id,
+                        areaId = areaId,
+                        name = row.locationName,
+                        isActive = true,
+                        companyId = row.companyId,
+                        genderScope = row.genderScope
+                    )
+                )
+            }
+            applied++
+        }
+        recordFieldActivityAudit(
+            actor = actor,
+            companyId = actor.companyId,
+            companyName = actor.companyName,
+            entityType = "FLOOR_STRUCTURE_IMPORT",
+            recordKey = "BULK_IMPORT",
+            fieldName = "Imported Rows",
+            previousValue = "0",
+            newValue = applied.toString(),
+            actionPerformed = "BULK_IMPORT_FLOOR_STRUCTURE"
+        )
+        Result.success(applied)
+    }
+
+    suspend fun exportFloorStructureCsv(companyId: String? = null): String = withContext(Dispatchers.IO) {
+        val floors = masterOpsDao.getAllFloorsSnapshot().filter {
+            companyId.isNullOrBlank() || it.companyId.equals(companyId, ignoreCase = true)
+        }
+        val sb = StringBuilder()
+        sb.appendLine("company_id,floor_name,area_name,area_type,gender_scope,location_name,is_active")
+        floors.forEach { fl ->
+            val areas = masterOpsDao.getActiveAreasForFloor(fl.id)
+            areas.forEach { ar ->
+                val locs = masterOpsDao.getActiveLocationsForArea(ar.id)
+                if (locs.isEmpty()) {
+                    sb.appendLine("${fl.companyId},${fl.name},${ar.name},${ar.areaType},${ar.genderScope},,${ar.isActive}")
+                } else {
+                    locs.forEach { loc ->
+                        sb.appendLine("${fl.companyId},${fl.name},${ar.name},${ar.areaType},${loc.genderScope},${loc.name},${loc.isActive}")
+                    }
+                }
+            }
+        }
+        sb.toString()
+    }
+
+    /**
+     * Supervisor Shift Self-Reporting (Part 6):
+     * Marks supervisor ON_DUTY for the selected shift (e.g. "1st Shift"), prevents duplicate active shift reports,
+     * and broadcasts update automatically to the Staff Portal.
+     */
+    suspend fun reportSupervisorShift(
+        supervisor: EmployeeEntity,
+        selectedShift: String,
+        rosterDate: String = dateKeyFormat.format(Date()),
+        notes: String = "",
+        nowMillis: Long = System.currentTimeMillis()
+    ): Result<com.example.data.local.SupervisorShiftReportEntity> = withContext(Dispatchers.IO) {
+        if (supervisor.role != UserRole.SUPERVISOR) {
+            return@withContext Result.failure(SecurityException("Only Supervisors can submit a Supervisor Shift Report."))
+        }
+        val cleanShift = selectedShift.trim()
+        if (cleanShift.isBlank()) {
+            return@withContext Result.failure(IllegalArgumentException("Select a shift to report for duty."))
+        }
+        // Prevent duplicate active ON_DUTY shift report
+        val existingActive = masterOpsDao.findActiveOnDutyReportForSupervisor(supervisor.id)
+        if (existingActive != null) {
+            return@withContext Result.failure(
+                IllegalStateException(
+                    "Duplicate report blocked: ${supervisor.fullName} is already On Duty for ${existingActive.reportedShiftName} (${existingActive.rosterDate}). Complete your active shift first."
+                )
+            )
+        }
+        // Check if there is a pre-scheduled record for today to upgrade cleanly
+        val scheduledForToday = masterOpsDao.getSupervisorShiftReportsForDate(supervisor.companyId, rosterDate)
+            .firstOrNull { it.supervisorId == supervisor.id && it.status == com.example.data.local.SupervisorDutyReportStatus.NOT_REPORTED }
+
+        val report = (scheduledForToday ?: com.example.data.local.SupervisorShiftReportEntity(
+            companyId = supervisor.companyId.ifBlank { "comp-carelon" },
+            companyName = supervisor.companyName.ifBlank { "Carelon" },
+            supervisorId = supervisor.id,
+            supervisorCode = supervisor.employeeCode,
+            supervisorName = supervisor.fullName,
+            designation = supervisor.designation.ifBlank { "Shift Supervisor" },
+            gender = supervisor.gender,
+            mobileNumber = supervisor.contactNumber,
+            scheduledShiftName = supervisor.shiftName,
+            reportedShiftName = cleanShift,
+            rosterDate = rosterDate
+        )).copy(
+            reportedShiftName = cleanShift,
+            reportedAt = nowMillis,
+            status = com.example.data.local.SupervisorDutyReportStatus.ON_DUTY,
+            notes = notes.trim(),
+            updatedByCode = supervisor.employeeCode,
+            updatedAt = nowMillis
+        )
+        masterOpsDao.upsertSupervisorShiftReport(report)
+        recordFieldActivityAudit(
+            actor = supervisor,
+            companyId = report.companyId,
+            companyName = report.companyName,
+            entityType = "SUPERVISOR_SHIFT_REPORT",
+            recordKey = supervisor.employeeCode,
+            fieldName = "Duty Status ($cleanShift)",
+            previousValue = scheduledForToday?.status ?: com.example.data.local.SupervisorDutyReportStatus.NOT_REPORTED,
+            newValue = "ON_DUTY ($cleanShift)",
+            actionPerformed = "SUPERVISOR_REPORTED_FOR_DUTY"
+        )
+        officeOsDao.insertAuditLog(
+            SecurityAuditEntity(
+                actorCode = supervisor.employeeCode,
+                action = "SUPERVISOR_SHIFT_REPORTED",
+                detail = "${supervisor.fullName} (${supervisor.employeeCode}) reported On Duty – $cleanShift ($rosterDate).",
+                severity = "INFO"
+            )
+        )
+        Result.success(report)
+    }
+
+    suspend fun completeSupervisorShift(
+        supervisor: EmployeeEntity,
+        reportId: String,
+        nowMillis: Long = System.currentTimeMillis()
+    ): Result<com.example.data.local.SupervisorShiftReportEntity> = withContext(Dispatchers.IO) {
+        val existing = masterOpsDao.findSupervisorShiftReportById(reportId)
+            ?: return@withContext Result.failure(IllegalArgumentException("Supervisor shift report not found."))
+        if (supervisor.role != UserRole.ADMIN && existing.supervisorId != supervisor.id) {
+            return@withContext Result.failure(SecurityException("You can only complete your own active shift report."))
+        }
+        val updated = existing.copy(
+            status = com.example.data.local.SupervisorDutyReportStatus.SHIFT_COMPLETED,
+            completedAt = nowMillis,
+            updatedByCode = supervisor.employeeCode,
+            updatedAt = nowMillis
+        )
+        masterOpsDao.upsertSupervisorShiftReport(updated)
+        recordFieldActivityAudit(
+            actor = supervisor,
+            companyId = updated.companyId,
+            companyName = updated.companyName,
+            entityType = "SUPERVISOR_SHIFT_REPORT",
+            recordKey = updated.supervisorCode,
+            fieldName = "Duty Status",
+            previousValue = existing.status,
+            newValue = com.example.data.local.SupervisorDutyReportStatus.SHIFT_COMPLETED,
+            actionPerformed = "SUPERVISOR_SHIFT_COMPLETED"
+        )
+        Result.success(updated)
+    }
+
+    suspend fun scheduleConfirmedSupervisorShift(
+        admin: EmployeeEntity,
+        supervisor: EmployeeEntity,
+        scheduledShiftName: String,
+        rosterDate: String = dateKeyFormat.format(Date()),
+        nowMillis: Long = System.currentTimeMillis()
+    ): Result<com.example.data.local.SupervisorShiftReportEntity> = withContext(Dispatchers.IO) {
+        if (admin.role != UserRole.ADMIN) {
+            return@withContext Result.failure(SecurityException("Only Admin or Super Admin can publish confirmed supervisor shift rosters."))
+        }
+        val report = com.example.data.local.SupervisorShiftReportEntity(
+            companyId = supervisor.companyId.ifBlank { "comp-carelon" },
+            companyName = supervisor.companyName.ifBlank { "Carelon" },
+            supervisorId = supervisor.id,
+            supervisorCode = supervisor.employeeCode,
+            supervisorName = supervisor.fullName,
+            designation = supervisor.designation.ifBlank { "Shift Supervisor" },
+            gender = supervisor.gender,
+            mobileNumber = supervisor.contactNumber,
+            scheduledShiftName = scheduledShiftName.trim(),
+            reportedShiftName = scheduledShiftName.trim(),
+            rosterDate = rosterDate,
+            status = com.example.data.local.SupervisorDutyReportStatus.NOT_REPORTED,
+            isConfirmedScheduled = true,
+            updatedByCode = admin.employeeCode,
+            updatedAt = nowMillis
+        )
+        masterOpsDao.upsertSupervisorShiftReport(report)
+        Result.success(report)
+    }
+
+    suspend fun correctSupervisorShiftReport(
+        actor: EmployeeEntity,
+        reportId: String,
+        newStatus: String,
+        newShiftName: String,
+        reason: String,
+        nowMillis: Long = System.currentTimeMillis()
+    ): Result<com.example.data.local.SupervisorShiftReportEntity> = withContext(Dispatchers.IO) {
+        if (actor.role != UserRole.ADMIN) {
+            return@withContext Result.failure(SecurityException("Only Admin or Super Admin can apply authorized supervisor shift report corrections."))
+        }
+        val existing = masterOpsDao.findSupervisorShiftReportById(reportId)
+            ?: return@withContext Result.failure(IllegalArgumentException("Shift report not found."))
+        val updated = existing.copy(
+            status = newStatus,
+            reportedShiftName = newShiftName.ifBlank { existing.reportedShiftName },
+            notes = reason.trim(),
+            updatedByCode = actor.employeeCode,
+            updatedAt = nowMillis
+        )
+        masterOpsDao.upsertSupervisorShiftReport(updated)
+        recordFieldActivityAudit(
+            actor = actor,
+            companyId = updated.companyId,
+            companyName = updated.companyName,
+            entityType = "SUPERVISOR_SHIFT_REPORT",
+            recordKey = updated.supervisorCode,
+            fieldName = "Status / Shift",
+            previousValue = "${existing.status} (${existing.reportedShiftName})",
+            newValue = "${updated.status} (${updated.reportedShiftName}) • $reason",
+            actionPerformed = "AUTHORIZED_SHIFT_REPORT_CORRECTION"
+        )
+        Result.success(updated)
+    }
+
+    data class StaffSupervisorBoard(
+        val onDuty: List<com.example.data.local.SupervisorShiftReportEntity>,
+        val upcomingExpected: List<com.example.data.local.SupervisorShiftReportEntity>,
+        val notReported: List<com.example.data.local.SupervisorShiftReportEntity>,
+        val completed: List<com.example.data.local.SupervisorShiftReportEntity>
+    )
+
+    /**
+     * Part 8: Builds the Staff Portal ON-DUTY SUPERVISORS / SHIFT REPORT board.
+     * - Only supervisors who have actually REPORTED appear in On Duty.
+     * - Only confirmed scheduled supervisors who haven't reported yet appear in Upcoming (Expected).
+     * - Scheduled supervisors are NEVER shown as On Duty before reporting.
+     */
+    fun buildStaffSupervisorBoard(
+        companyId: String,
+        rosterDate: String,
+        reports: List<com.example.data.local.SupervisorShiftReportEntity>
+    ): StaffSupervisorBoard {
+        val scoped = reports.filter {
+            it.rosterDate == rosterDate &&
+                (companyId.isBlank() || it.companyId.equals(companyId, ignoreCase = true))
+        }
+        return StaffSupervisorBoard(
+            onDuty = scoped.filter { it.status == com.example.data.local.SupervisorDutyReportStatus.ON_DUTY },
+            upcomingExpected = scoped.filter {
+                it.status == com.example.data.local.SupervisorDutyReportStatus.NOT_REPORTED && it.isConfirmedScheduled
+            },
+            notReported = scoped.filter {
+                it.status == com.example.data.local.SupervisorDutyReportStatus.NOT_REPORTED && !it.isConfirmedScheduled
+            },
+            completed = scoped.filter {
+                it.status == com.example.data.local.SupervisorDutyReportStatus.SHIFT_COMPLETED ||
+                    it.status == com.example.data.local.SupervisorDutyReportStatus.ABSENT ||
+                    it.status == com.example.data.local.SupervisorDutyReportStatus.APPROVED_LEAVE
+            }
+        )
     }
 
     private fun normalizePhoneDigits(phone: String): String =

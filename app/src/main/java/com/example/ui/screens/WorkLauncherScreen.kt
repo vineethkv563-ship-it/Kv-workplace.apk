@@ -365,14 +365,32 @@ fun LockedWorkLauncherHost(
                 uiState.currentUser,
                 uiState.allEmployees,
                 uiState.supervisors,
-                masterState.dailyShiftRosters
+                masterState.dailyShiftRosters,
+                masterState.supervisorShiftReports
             ) {
                 uiState.currentUser?.let { staff ->
                     masterOpsViewModel.repository.portalManager.resolveShiftWiseCallingPriority(
                         staff = staff,
                         allEmployees = uiState.allEmployees,
                         supervisorDeployments = uiState.supervisors,
-                        dailyRosters = masterState.dailyShiftRosters
+                        dailyRosters = masterState.dailyShiftRosters,
+                        supervisorShiftReports = masterState.supervisorShiftReports
+                    )
+                }
+            }
+            val todayRosterDate = remember(uiState.nowMillis) {
+                java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).format(java.util.Date(uiState.nowMillis))
+            }
+            val supervisorShiftBoard = remember(
+                uiState.currentUser,
+                masterState.supervisorShiftReports,
+                todayRosterDate
+            ) {
+                uiState.currentUser?.let { staff ->
+                    masterOpsViewModel.repository.buildStaffSupervisorBoard(
+                        companyId = staff.companyId,
+                        rosterDate = todayRosterDate,
+                        reports = masterState.supervisorShiftReports
                     )
                 }
             }
@@ -517,6 +535,7 @@ fun LockedWorkLauncherHost(
                 LauncherDockTab.SUPERVISORS -> PostLoginSupervisorsPage(
                     uiState = uiState,
                     callingPriorityPlan = callingPriorityPlan,
+                    supervisorShiftBoard = supervisorShiftBoard,
                     onBeforeLaunchApprovedApp = onBeforeLaunchApprovedApp,
                     onSupervisorCalled = viewModel::logSupervisorCall,
                     onShowMessage = viewModel::showStatus,
@@ -589,7 +608,7 @@ fun LockedWorkLauncherHost(
                     }
                     EmployeeShiftScreen(
                         uiState = uiState,
-                        onClockIn = viewModel::clockIn,
+                        onClockIn = { viewModel.clockIn() },
                         onToggleBreak = viewModel::toggleBreak,
                         onClockOut = onLogoutAndUnlock,
                         onSyncNow = viewModel::syncNow,
@@ -1129,7 +1148,7 @@ fun WorkLauncherScreen(
                     if (active != null) {
                         Spacer(modifier = Modifier.height(6.dp))
                         Text(
-                            text = "Floor: ${active.assignedFloorName} • Duty-Hours Battery & Motion Monitoring Active",
+                            text = "Floor: ${active.assignedFloorName} • Active Shift Monitoring Enabled",
                             style = MaterialTheme.typography.labelSmall,
                             color = IceMuted,
                             maxLines = 2,
@@ -1263,10 +1282,10 @@ fun WorkLauncherScreen(
                     statusSummary = "Monitoring is currently paused by Admin policy for your floor or profile."
                 }
                 sensor.dataAvailability == MovementDataAvailability.BATTERY_RESTRICTED -> {
-                    statusLabel = "BATTERY RESTRICTED"
+                    statusLabel = "PAUSED"
                     badgeBg = Color(0xFF451A03)
                     badgeFg = AmberShift
-                    statusSummary = "Battery Saver or background optimization is restricting motion sensing. No false inactivity alert will be sent."
+                    statusSummary = "Device power management is temporarily limiting motion sensing. No false inactivity alert will be sent."
                 }
                 sensor.dataAvailability == MovementDataAvailability.UNAVAILABLE -> {
                     statusLabel = "UNKNOWN"
@@ -1289,7 +1308,7 @@ fun WorkLauncherScreen(
                     width = 1.dp,
                     color = when (statusLabel) {
                         "MONITORING" -> EmeraldLive.copy(alpha = 0.45f)
-                        "BATTERY RESTRICTED", "UNKNOWN" -> AmberShift.copy(alpha = 0.6f)
+                        "PAUSED", "UNKNOWN" -> AmberShift.copy(alpha = 0.6f)
                         else -> ObsidianBorder
                     }
                 ),
@@ -1342,47 +1361,6 @@ fun WorkLauncherScreen(
                         style = MaterialTheme.typography.labelSmall,
                         color = IceMuted
                     )
-
-                    val settingsBlockedByDutyLock = dutyPolicy.blockSettingsApp &&
-                        dutyPolicy.shouldEnforceRestrictions(
-                            activeWorkplaceMode = modeConfig.activeMode,
-                            emergencyUnlocked = active?.emergencyUnlocked == true
-                        )
-                    if (isOnActiveShift && !isExcludedByPolicy &&
-                        sensor.dataAvailability == MovementDataAvailability.BATTERY_RESTRICTED
-                    ) {
-                        if (settingsBlockedByDutyLock) {
-                            Text(
-                                text = "Android Settings access is restricted during Duty Mode. Contact your Admin if Battery Saver must be adjusted.",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = AmberShift
-                            )
-                        } else {
-                            OutlinedButton(
-                                onClick = {
-                                    onBeforeLaunchApprovedApp()
-                                    val opened = runCatching {
-                                        context.startActivity(
-                                            Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
-                                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                        )
-                                    }.isSuccess
-                                    if (!opened) {
-                                        onShowMessage("Battery optimization settings unavailable on this device.")
-                                    }
-                                },
-                                shape = RoundedCornerShape(10.dp),
-                                colors = ButtonDefaults.outlinedButtonColors(contentColor = AmberShift),
-                                border = BorderStroke(1.dp, AmberShift.copy(alpha = 0.6f)),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(48.dp)
-                                    .testTag("open_battery_settings_button")
-                            ) {
-                                Text("Review Android Battery Optimization Settings")
-                            }
-                        }
-                    }
                 }
             }
         }
@@ -1727,6 +1705,9 @@ fun ShiftWiseCallingPriorityCard(
     onCallContact: (PriorityContactItem) -> Unit,
     onOpenFeedbackDialog: (() -> Unit)? = null
 ) {
+    val shiftMobiles = plan.contacts.filter { it.contactType == ShiftContactType.SHIFT_MOBILE }
+    val supervisors = plan.contacts.filter { it.contactType != ShiftContactType.SHIFT_MOBILE }
+
     Surface(
         shape = RoundedCornerShape(18.dp),
         color = ObsidianSurface,
@@ -1751,15 +1732,15 @@ fun ShiftWiseCallingPriorityCard(
                         color = CobaltBright
                     )
                     Text(
-                        text = "Shift-Wise Contacts",
+                        text = "Shift Mobile & On-Duty Supervisors",
                         style = MaterialTheme.typography.titleMedium,
                         color = IceText
                     )
                     Text(
                         text = if (plan.staffGender == StaffGender.FEMALE) {
-                            "1. Shift Mobile  →  2. On-Duty Ladies Supervisor"
+                            "Priority 1: Shift Mobile Numbers  →  Priority 2: Female Supervisors first, then other On-Duty Supervisors"
                         } else {
-                            "1. Shift Mobile  →  2. On-Duty Gents Supervisor"
+                            "Priority 1: Shift Mobile Numbers  →  Priority 2: Male Supervisors first, then other On-Duty Supervisors"
                         },
                         style = MaterialTheme.typography.labelSmall,
                         color = IceMuted
@@ -1772,86 +1753,37 @@ fun ShiftWiseCallingPriorityCard(
                 )
             }
 
-            plan.contacts.forEach { contact ->
-                val isFirst = contact.priorityOrder == 1
-                val accent = if (isFirst) CobaltBright else EmeraldLive
-                val badgeBg = if (isFirst) Color(0xFF172554) else Color(0xFF064E3B)
-                val badgeFg = if (isFirst) Color(0xFF93C5FD) else Color(0xFF34D399)
+            if (shiftMobiles.isNotEmpty()) {
+                Text(
+                    text = "SHIFT MOBILE CONTACTS (PRIORITY 1 — ALWAYS FIRST)",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Color(0xFF93C5FD),
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.testTag("shift_mobile_contacts_header")
+                )
+                shiftMobiles.forEach { contact ->
+                    PriorityContactRowCard(
+                        contact = contact,
+                        isShiftMobile = true,
+                        onCallContact = onCallContact
+                    )
+                }
+            }
 
-                Surface(
-                    shape = RoundedCornerShape(14.dp),
-                    color = ObsidianElevated,
-                    border = BorderStroke(1.dp, accent.copy(alpha = 0.4f)),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("priority_contact_card_${contact.priorityOrder}")
-                ) {
-                    Column(
-                        modifier = Modifier.padding(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            StatusPill(
-                                label = contact.preferenceLabel.uppercase(),
-                                containerColor = badgeBg,
-                                contentColor = badgeFg
-                            )
-                            Text(
-                                text = contact.shiftName,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = IceMuted
-                            )
-                        }
-
-                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            Text(
-                                text = contact.fullName,
-                                style = MaterialTheme.typography.titleSmall,
-                                color = IceText
-                            )
-                            Text(
-                                text = "${contact.roleTitle} • ${contact.shiftWindow}",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = IceMuted
-                            )
-                            Text(
-                                text = contact.phoneNumber,
-                                style = MaterialTheme.typography.labelMedium.copy(
-                                    fontFamily = JetBrainsMonoFontFamily,
-                                    fontWeight = FontWeight.SemiBold
-                                ),
-                                color = badgeFg
-                            )
-                        }
-
-                        Button(
-                            onClick = { onCallContact(contact) },
-                            shape = RoundedCornerShape(12.dp),
-                            colors = ButtonDefaults.buttonColors(containerColor = accent),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(48.dp)
-                                .testTag(
-                                    if (isFirst) "call_priority_1_shift_mobile" else "staff_call_supervisor_button"
-                                )
-                        ) {
-                            Icon(Icons.Outlined.Call, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(
-                                text = if (isFirst) {
-                                    "Call Shift Mobile (1st Preference)"
-                                } else if (plan.staffGender == StaffGender.FEMALE) {
-                                    "Call Ladies Supervisor (2nd Preference)"
-                                } else {
-                                    "Call Gents Supervisor (2nd Preference)"
-                                }
-                            )
-                        }
-                    }
+            if (supervisors.isNotEmpty()) {
+                Text(
+                    text = "ON-DUTY SUPERVISORS (PRIORITY 2 — SHARED SUPPORT)",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Color(0xFF34D399),
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.testTag("on_duty_supervisors_header")
+                )
+                supervisors.forEach { contact ->
+                    PriorityContactRowCard(
+                        contact = contact,
+                        isShiftMobile = false,
+                        onCallContact = onCallContact
+                    )
                 }
             }
 
@@ -1869,6 +1801,91 @@ fun ShiftWiseCallingPriorityCard(
                     Spacer(modifier = Modifier.width(6.dp))
                     Text("Send Feedback / Change Request")
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PriorityContactRowCard(
+    contact: PriorityContactItem,
+    isShiftMobile: Boolean,
+    onCallContact: (PriorityContactItem) -> Unit
+) {
+    val accent = if (isShiftMobile) CobaltBright else EmeraldLive
+    val badgeBg = if (isShiftMobile) Color(0xFF172554) else Color(0xFF064E3B)
+    val badgeFg = if (isShiftMobile) Color(0xFF93C5FD) else Color(0xFF34D399)
+
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = ObsidianElevated,
+        border = BorderStroke(1.dp, accent.copy(alpha = 0.4f)),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("priority_contact_card_${contact.priorityOrder}")
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                StatusPill(
+                    label = contact.preferenceLabel.uppercase(),
+                    containerColor = badgeBg,
+                    contentColor = badgeFg
+                )
+                Text(
+                    text = contact.reportedShiftLabel.ifBlank { contact.shiftName },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = IceMuted
+                )
+            }
+
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = contact.fullName,
+                    style = MaterialTheme.typography.titleSmall,
+                    color = IceText
+                )
+                Text(
+                    text = "${contact.roleTitle} • ${contact.shiftWindow}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = IceMuted
+                )
+                Text(
+                    text = contact.phoneNumber,
+                    style = MaterialTheme.typography.labelMedium.copy(
+                        fontFamily = JetBrainsMonoFontFamily,
+                        fontWeight = FontWeight.SemiBold
+                    ),
+                    color = badgeFg
+                )
+            }
+
+            Button(
+                onClick = { onCallContact(contact) },
+                shape = RoundedCornerShape(12.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = accent),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+                    .testTag(
+                        if (isShiftMobile) "call_priority_1_shift_mobile_${contact.priorityOrder}" else "staff_call_supervisor_button_${contact.priorityOrder}"
+                    )
+            ) {
+                Icon(Icons.Outlined.Call, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = if (isShiftMobile) {
+                        "Call ${contact.fullName} (Priority #${contact.priorityOrder})"
+                    } else {
+                        "Call ${contact.fullName}"
+                    }
+                )
             }
         }
     }
@@ -1957,6 +1974,7 @@ private fun EmergencyAdminUnlockDialog(
 private fun PostLoginSupervisorsPage(
     uiState: OfficeOsUiState,
     callingPriorityPlan: ShiftCallingPriorityPlan?,
+    supervisorShiftBoard: com.example.data.repository.MasterOpsRepository.StaffSupervisorBoard?,
     onBeforeLaunchApprovedApp: () -> Unit,
     onSupervisorCalled: (SupervisorDeploymentEntity) -> Unit,
     onShowMessage: (String) -> Unit,
@@ -2058,6 +2076,14 @@ private fun PostLoginSupervisorsPage(
                         )
                     }
                 }
+
+                // Part 9: On-Duty Supervisors / Shift Report Board
+                if (supervisorShiftBoard != null) {
+                    item(key = "staff_supervisor_shift_report_board") {
+                        StaffSupervisorShiftBoardCard(board = supervisorShiftBoard)
+                    }
+                }
+
                 item { Spacer(modifier = Modifier.height(16.dp)) }
             }
         } else {
@@ -2070,6 +2096,168 @@ private fun PostLoginSupervisorsPage(
                 onFinishWorkCallTimer = onFinishWorkCallTimer,
                 modifier = Modifier.weight(1f)
             )
+        }
+    }
+}
+
+@Composable
+private fun StaffSupervisorShiftBoardCard(
+    board: com.example.data.repository.MasterOpsRepository.StaffSupervisorBoard
+) {
+    val todayLabel = remember {
+        java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).format(java.util.Date())
+    }
+    Surface(
+        shape = RoundedCornerShape(18.dp),
+        color = ObsidianSurface,
+        border = BorderStroke(1.dp, EmeraldLive.copy(alpha = 0.45f)),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("staff_on_duty_supervisors_board")
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "ON-DUTY SUPERVISORS / SHIFT REPORT",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Color(0xFF34D399),
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = "Live Duty Status ($todayLabel)",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = IceText
+                    )
+                }
+                StatusPill(
+                    label = "${board.onDuty.size} ON DUTY",
+                    containerColor = Color(0xFF064E3B),
+                    contentColor = Color(0xFF34D399),
+                    leadingDot = board.onDuty.isNotEmpty()
+                )
+            }
+
+            // 1ST SHIFT – ON DUTY (Reported)
+            Text(
+                text = "1ST SHIFT – ON DUTY",
+                style = MaterialTheme.typography.labelSmall,
+                color = Color(0xFF34D399),
+                fontWeight = FontWeight.Bold
+            )
+            if (board.onDuty.isEmpty()) {
+                Text(
+                    text = "No supervisors have reported On Duty yet for the active shift.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = IceMuted
+                )
+            } else {
+                board.onDuty.forEach { report ->
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = ObsidianElevated,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("board_on_duty_${report.supervisorCode}")
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = report.supervisorName,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = IceText
+                                )
+                                Text(
+                                    text = "On Duty – ${report.reportedShiftName} • ${report.gender}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = Color(0xFF34D399)
+                                )
+                            }
+                            StatusPill(
+                                label = "ON DUTY",
+                                containerColor = Color(0xFF064E3B),
+                                contentColor = Color(0xFF34D399),
+                                leadingDot = true
+                            )
+                        }
+                    }
+                }
+            }
+
+            // 2ND SHIFT – UPCOMING (Confirmed Schedule Only — Expected)
+            if (board.upcomingExpected.isNotEmpty()) {
+                Text(
+                    text = "2ND SHIFT – UPCOMING (EXPECTED)",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Color(0xFF93C5FD),
+                    fontWeight = FontWeight.Bold
+                )
+                board.upcomingExpected.forEach { report ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 2.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "${report.supervisorName} • ${report.scheduledShiftName.ifBlank { report.reportedShiftName }}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = IceText
+                        )
+                        StatusPill(
+                            label = "EXPECTED",
+                            containerColor = Color(0xFF172554),
+                            contentColor = Color(0xFF93C5FD)
+                        )
+                    }
+                }
+            }
+
+            if (board.notReported.isNotEmpty()) {
+                Text(
+                    text = "NOT REPORTED (${board.notReported.size})",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = AmberShift,
+                    fontWeight = FontWeight.Bold
+                )
+                board.notReported.forEach { report ->
+                    Text(
+                        text = "• ${report.supervisorName} (${report.reportedShiftName} — Not Reported)",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = IceMuted
+                    )
+                }
+            }
+
+            if (board.completed.isNotEmpty()) {
+                Text(
+                    text = "SHIFT COMPLETED (${board.completed.size})",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = IceMuted,
+                    fontWeight = FontWeight.Bold
+                )
+                board.completed.forEach { report ->
+                    Text(
+                        text = "• ${report.supervisorName} (${report.reportedShiftName} — Completed)",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = IceMuted
+                    )
+                }
+            }
         }
     }
 }

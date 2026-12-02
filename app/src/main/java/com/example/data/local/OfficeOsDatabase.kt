@@ -61,9 +61,12 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         // Application-Wise Battery Consumption Monitoring & Supervisor Alerts
         BatteryUsageRecordEntity::class,
         BatteryAlertEntity::class,
-        BatteryMonitorPolicyEntity::class
+        BatteryMonitorPolicyEntity::class,
+        // Centralized Supervisor Shift Reporting & Field-Level Activity Audits
+        SupervisorShiftReportEntity::class,
+        FieldActivityAuditEntity::class
     ],
-    version = 9,
+    version = 10,
     exportSchema = false
 )
 abstract class OfficeOsDatabase : RoomDatabase() {
@@ -242,6 +245,82 @@ abstract class OfficeOsDatabase : RoomDatabase() {
             }
         }
 
+        /**
+         * Strictly non-destructive schema upgrade from version 9 -> 10.
+         * Adds company-scoped floor/zone/wing types, multi-Shift-Mobile ordering,
+         * company campus geofence validation fields, Supervisor Shift Reporting,
+         * and Field-Level Activity Audits without altering any existing user/company records.
+         */
+        val MIGRATION_9_10 = object : Migration(9, 10) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                addColumnIfMissing(db, "supervisor_deployments", "companyId", "TEXT NOT NULL DEFAULT 'comp-carelon'")
+                addColumnIfMissing(db, "supervisor_deployments", "priorityOrder", "INTEGER NOT NULL DEFAULT 1")
+                addColumnIfMissing(db, "supervisor_deployments", "operationalPurpose", "TEXT NOT NULL DEFAULT 'Primary Shift Operations'")
+
+                addColumnIfMissing(db, "geofence_sites", "companyId", "TEXT NOT NULL DEFAULT 'comp-carelon'")
+                addColumnIfMissing(db, "geofence_sites", "maxAccuracyMeters", "REAL NOT NULL DEFAULT 120.0")
+                addColumnIfMissing(db, "geofence_sites", "blockMockLocations", "INTEGER NOT NULL DEFAULT 1")
+                addColumnIfMissing(db, "geofence_sites", "enforceOnShiftLogin", "INTEGER NOT NULL DEFAULT 1")
+
+                addColumnIfMissing(db, "dynamic_floors", "companyId", "TEXT NOT NULL DEFAULT 'comp-carelon'")
+                addColumnIfMissing(db, "dynamic_areas", "companyId", "TEXT NOT NULL DEFAULT 'comp-carelon'")
+                addColumnIfMissing(db, "dynamic_areas", "areaType", "TEXT NOT NULL DEFAULT 'OPERATIONAL_AREA'")
+                addColumnIfMissing(db, "dynamic_areas", "genderScope", "TEXT NOT NULL DEFAULT 'ALL'")
+                addColumnIfMissing(db, "dynamic_locations", "companyId", "TEXT NOT NULL DEFAULT 'comp-carelon'")
+                addColumnIfMissing(db, "dynamic_locations", "genderScope", "TEXT NOT NULL DEFAULT 'ALL'")
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `supervisor_shift_reports` (
+                        `id` TEXT NOT NULL PRIMARY KEY,
+                        `companyId` TEXT NOT NULL,
+                        `companyName` TEXT NOT NULL,
+                        `supervisorId` TEXT NOT NULL,
+                        `supervisorCode` TEXT NOT NULL,
+                        `supervisorName` TEXT NOT NULL,
+                        `designation` TEXT NOT NULL,
+                        `gender` TEXT NOT NULL DEFAULT 'MALE',
+                        `mobileNumber` TEXT NOT NULL,
+                        `scheduledShiftName` TEXT NOT NULL DEFAULT '',
+                        `reportedShiftName` TEXT NOT NULL,
+                        `rosterDate` TEXT NOT NULL,
+                        `reportedAt` INTEGER,
+                        `completedAt` INTEGER,
+                        `status` TEXT NOT NULL DEFAULT 'NOT_REPORTED',
+                        `isConfirmedScheduled` INTEGER NOT NULL DEFAULT 0,
+                        `notes` TEXT NOT NULL DEFAULT '',
+                        `updatedByCode` TEXT NOT NULL DEFAULT '',
+                        `updatedAt` INTEGER NOT NULL DEFAULT 0
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_supervisor_shift_reports_companyId_rosterDate` ON `supervisor_shift_reports` (`companyId`, `rosterDate`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_supervisor_shift_reports_supervisorId_rosterDate_status` ON `supervisor_shift_reports` (`supervisorId`, `rosterDate`, `status`)")
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `field_activity_audits` (
+                        `id` TEXT NOT NULL PRIMARY KEY,
+                        `companyId` TEXT NOT NULL,
+                        `companyName` TEXT NOT NULL,
+                        `actorId` TEXT NOT NULL,
+                        `actorCode` TEXT NOT NULL,
+                        `actorName` TEXT NOT NULL,
+                        `entityType` TEXT NOT NULL,
+                        `recordKey` TEXT NOT NULL,
+                        `fieldName` TEXT NOT NULL,
+                        `previousValue` TEXT NOT NULL,
+                        `newValue` TEXT NOT NULL,
+                        `actionPerformed` TEXT NOT NULL,
+                        `createdAt` INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_field_activity_audits_companyId_createdAt` ON `field_activity_audits` (`companyId`, `createdAt`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_field_activity_audits_recordKey` ON `field_activity_audits` (`recordKey`)")
+            }
+        }
+
         fun getInstance(context: Context): OfficeOsDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -249,7 +328,7 @@ abstract class OfficeOsDatabase : RoomDatabase() {
                     OfficeOsDatabase::class.java,
                     "kv_workplace_enterprise.db"
                 )
-                    .addMigrations(MIGRATION_8_9)
+                    .addMigrations(MIGRATION_8_9, MIGRATION_9_10)
                     .build()
                     .also { INSTANCE = it }
             }

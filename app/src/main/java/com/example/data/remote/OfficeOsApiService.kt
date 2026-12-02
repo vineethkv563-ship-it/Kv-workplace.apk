@@ -71,6 +71,18 @@ interface OfficeOsApiService {
         @Header("Authorization") bearerToken: String,
         @Body payload: SyncBatchRequestDto
     ): Response<SyncBatchResponseDto>
+
+    @GET("api/v1/central/sync/bundle")
+    suspend fun fetchCentralSyncBundle(
+        @Header("Authorization") bearerToken: String,
+        @Query("companyId") companyId: String? = null
+    ): Response<CentralSyncBundleResponseDto>
+
+    @POST("api/v1/central/supervisor-shift-reports")
+    suspend fun submitSupervisorShiftReport(
+        @Header("Authorization") bearerToken: String,
+        @Body payload: CentralSupervisorShiftReportDto
+    ): Response<CentralSupervisorShiftReportDto>
 }
 
 object OfficeOsApiFactory {

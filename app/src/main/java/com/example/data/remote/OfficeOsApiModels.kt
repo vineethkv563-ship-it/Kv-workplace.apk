@@ -249,3 +249,71 @@ data class AppVersionCheckResponseDto(
     val minSupportedVersion: String = "1.0.0",
     val update: AppVersionPayloadDto? = null
 )
+
+@JsonClass(generateAdapter = true)
+data class CentralFloorStructureDto(
+    val id: String,
+    val companyId: String,
+    val floorName: String,
+    val areaName: String,
+    val areaType: String = "WORKSTATION_ZONE",
+    val genderScope: String = "GENERAL",
+    val isActive: Boolean = true
+)
+
+@JsonClass(generateAdapter = true)
+data class CentralShiftMobileDto(
+    val id: String,
+    val companyId: String,
+    val label: String,
+    val phoneNumber: String,
+    val shiftName: String,
+    val shiftWindow: String = "06:00 – 14:00",
+    val priorityOrder: Int = 1,
+    val operationalPurpose: String = "Shift Operations Desk",
+    val isActive: Boolean = true
+)
+
+@JsonClass(generateAdapter = true)
+data class CentralCampusGeofenceDto(
+    val id: String,
+    val companyId: String,
+    val name: String,
+    val address: String = "Authorized Campus Perimeter",
+    val latitude: Double,
+    val longitude: Double,
+    val radiusMeters: Double = 250.0,
+    val maxAccuracyMeters: Float = 85f,
+    val blockMockLocations: Boolean = true,
+    val enforceOnShiftLogin: Boolean = true,
+    val isActive: Boolean = true
+)
+
+@JsonClass(generateAdapter = true)
+data class CentralSupervisorShiftReportDto(
+    val id: String,
+    val companyId: String,
+    val supervisorId: String,
+    val supervisorCode: String,
+    val supervisorName: String,
+    val supervisorGender: String = "MALE",
+    val phoneNumber: String = "",
+    val shiftDate: String,
+    val shiftName: String,
+    val status: String,
+    val confirmedSchedule: Boolean = false,
+    val reportedAt: Long? = null,
+    val completedAt: Long? = null,
+    val remarks: String = ""
+)
+
+@JsonClass(generateAdapter = true)
+data class CentralSyncBundleResponseDto(
+    val companyId: String,
+    val syncedAt: Long,
+    val floorStructures: List<CentralFloorStructureDto> = emptyList(),
+    val shiftMobiles: List<CentralShiftMobileDto> = emptyList(),
+    val campusGeofence: CentralCampusGeofenceDto? = null,
+    val supervisorShiftReports: List<CentralSupervisorShiftReportDto> = emptyList()
+)
+

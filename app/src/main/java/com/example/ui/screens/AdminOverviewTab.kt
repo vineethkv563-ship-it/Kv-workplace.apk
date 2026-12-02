@@ -510,15 +510,19 @@ fun AdminOverviewTab(
                         modifier = Modifier.weight(1f),
                         onClick = onOpenMovementMonitoring
                     )
-                    AdminQuickTile(
-                        title = "Developer Settings",
-                        subtitle = "Restricted API, Sync & DPC",
-                        icon = Icons.Outlined.DeveloperMode,
-                        accent = MaterialTheme.colorScheme.onSurfaceVariant,
-                        testTag = "quick_action_developer_settings",
-                        modifier = Modifier.weight(1f),
-                        onClick = onOpenDeveloperSettings
-                    )
+                    if (isSuperAdmin) {
+                        AdminQuickTile(
+                            title = "Developer Settings",
+                            subtitle = "Super Admin API, Sync & DPC",
+                            icon = Icons.Outlined.DeveloperMode,
+                            accent = MaterialTheme.colorScheme.onSurfaceVariant,
+                            testTag = "quick_action_developer_settings",
+                            modifier = Modifier.weight(1f),
+                            onClick = onOpenDeveloperSettings
+                        )
+                    } else {
+                        Spacer(modifier = Modifier.weight(1f))
+                    }
                 }
                 Row(
                     modifier = Modifier.fillMaxWidth(),

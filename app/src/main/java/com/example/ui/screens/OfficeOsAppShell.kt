@@ -663,14 +663,16 @@ fun OfficeOsAppShell(
                                 contentDescription = "Change password"
                             )
                         }
-                        IconButton(
-                            onClick = { showDeveloperSettings = true },
-                            modifier = Modifier.testTag("admin_developer_settings_icon")
-                        ) {
-                            Icon(
-                                imageVector = Icons.Outlined.Settings,
-                                contentDescription = "Developer Settings"
-                            )
+                        if (isSuperAdmin) {
+                            IconButton(
+                                onClick = { showDeveloperSettings = true },
+                                modifier = Modifier.testTag("admin_developer_settings_icon")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.Settings,
+                                    contentDescription = "Super Admin Developer Settings"
+                                )
+                            }
                         }
                         IconButton(
                             onClick = {
@@ -937,7 +939,11 @@ fun OfficeOsAppShell(
                                     if (route == "admin_housekeeping") adminHousekeepingSubTab = 0
                                     selectedRoute = route
                                 },
-                                onOpenDeveloperSettings = { showDeveloperSettings = true }
+                                onOpenDeveloperSettings = {
+                                    if (isSuperAdmin) {
+                                        showDeveloperSettings = true
+                                    }
+                                }
                             )
 
                             "admin_duty_photos" -> DutyPhotosPanel(
@@ -1048,6 +1054,7 @@ fun OfficeOsAppShell(
                             else -> AdminComplianceReportsTab(
                                 uiState = uiState,
                                 hkState = hkState,
+                                isSuperAdmin = isSuperAdmin,
                                 onShareExcel = viewModel::exportAndShareExcel,
                                 onShareCsv = viewModel::exportAndShareCsv,
                                 onSaveExcelToUri = viewModel::saveExcelToSafUri,
@@ -1065,9 +1072,10 @@ fun OfficeOsAppShell(
         }
     }
 
-    if (showDeveloperSettings) {
+    if (showDeveloperSettings && isSuperAdmin) {
         AdminDeveloperSettingsDialog(
             uiState = uiState,
+            isSuperAdmin = isSuperAdmin,
             onUpdateServerUrl = viewModel::updateServerUrl,
             onTestConnection = viewModel::testBackendConnection,
             onSyncNow = viewModel::syncNow,

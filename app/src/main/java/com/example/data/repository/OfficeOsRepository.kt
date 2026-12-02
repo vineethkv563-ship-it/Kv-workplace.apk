@@ -31,6 +31,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import com.example.data.remote.LoginRequestDto
 import com.example.data.remote.OfficeOsApiFactory
 import com.example.data.remote.SyncScheduler
+import com.example.device.CapturedCoordinate
 import com.example.device.DevicePostureSnapshot
 import com.example.device.ExcelReportExporter
 import com.example.device.GeneratedReportFile
@@ -926,33 +927,179 @@ class OfficeOsRepository(
     }
 
     /**
-     * Staff clock-in: records shift timestamps cleanly without showing location UI to staff.
-     * If device location permission is already enabled by admin policy, silently attaches geofence check for admin reporting.
+     * Pulls the centralized multi-company configuration bundle from the connected backend
+     * (campus geofence, shift mobiles, dynamic floors/zones/wings, supervisor shift reports)
+     * so Super Admin changes take effect automatically in Android without requiring a new APK.
      */
-    suspend fun clockIn(employee: EmployeeEntity): Result<AttendanceSessionEntity> =
+    suspend fun pullCentralSyncBundle(
+        companyIdOverride: String? = null
+    ): Result<String> = withContext(Dispatchers.IO) {
+        val prefs = secureVault.getSnapshot()
+        val token = prefs.authToken
+        if (token.isNullOrBlank()) {
+            return@withContext Result.success("Offline-first mode (local Room active).")
+        }
+        val targetCompanyId = companyIdOverride?.takeIf { it.isNotBlank() }
+            ?: prefs.verifiedCompanyId
+            ?: "comp-carelon"
+        runCatching {
+            val api = OfficeOsApiFactory.create(prefs.serverBaseUrl)
+            val response = api.fetchCentralSyncBundle(
+                bearerToken = "Bearer $token",
+                companyId = targetCompanyId
+            )
+            if (!response.isSuccessful) {
+                error("Central sync HTTP ${response.code()}")
+            }
+            val bundle = response.body() ?: error("Empty central sync bundle")
+            bundle.campusGeofence?.let { geo ->
+                dao.upsertGeofenceSite(
+                    GeofenceSiteEntity(
+                        id = geo.id,
+                        name = geo.name,
+                        address = geo.address,
+                        latitude = geo.latitude,
+                        longitude = geo.longitude,
+                        radiusMeters = geo.radiusMeters,
+                        isActive = geo.isActive,
+                        updatedAt = bundle.syncedAt,
+                        companyId = geo.companyId,
+                        maxAccuracyMeters = geo.maxAccuracyMeters,
+                        blockMockLocations = geo.blockMockLocations,
+                        enforceOnShiftLogin = geo.enforceOnShiftLogin
+                    )
+                )
+            }
+            bundle.shiftMobiles.forEach { sm ->
+                dao.upsertSupervisor(
+                    SupervisorDeploymentEntity(
+                        id = sm.id,
+                        companyId = sm.companyId,
+                        fullName = sm.label,
+                        roleTitle = sm.operationalPurpose,
+                        department = "Shift Operations",
+                        phoneNumber = sm.phoneNumber,
+                        shiftType = if (sm.shiftName.contains("3rd", ignoreCase = true) || sm.shiftName.contains("Night", ignoreCase = true)) {
+                            SupervisorShiftSlot.NEXT_SHIFT
+                        } else {
+                            SupervisorShiftSlot.PRESENT_SHIFT
+                        },
+                        shiftWindow = sm.shiftWindow,
+                        isActive = sm.isActive,
+                        updatedAt = bundle.syncedAt,
+                        contactType = ShiftContactType.SHIFT_MOBILE,
+                        supervisorGender = StaffGender.ALL,
+                        shiftName = sm.shiftName,
+                        priorityOrder = sm.priorityOrder,
+                        operationalPurpose = sm.operationalPurpose
+                    )
+                )
+            }
+            "Centralized sync complete (${bundle.shiftMobiles.size} shift mobiles, ${bundle.floorStructures.size} areas)."
+        }
+    }
+
+    /**
+     * Resolves the active campus geofence configured for the employee's company.
+     */
+    suspend fun getCompanyCampusGeofence(companyId: String): GeofenceSiteEntity? = withContext(Dispatchers.IO) {
+        val allSites = dao.observeGeofenceSites()
+        val activeSite = dao.getActiveGeofenceSite()
+        val companySites = allSites.firstOrNull().orEmpty()
+        companySites.firstOrNull {
+            it.isActive && it.companyId.equals(companyId, ignoreCase = true)
+        } ?: activeSite
+    }
+
+    /**
+     * Strict fail-closed Campus Location Validation for Shift Login (Part 4).
+     * Blocks shift login if outside campus, GPS disabled, permission denied,
+     * mock location detected, inaccurate GPS, or unavailable location.
+     */
+    suspend fun validateCampusForShiftLogin(
+        employee: EmployeeEntity
+    ): com.example.device.CampusValidationOutcome = withContext(Dispatchers.IO) {
+        val resolvedCompanyId = secureVault.getSnapshot().verifiedCompanyId ?: employee.companyId
+        val site = getCompanyCampusGeofence(resolvedCompanyId)
+        val outcome = locationEngine.validateCampusBoundaryForShiftLogin(site)
+        when (outcome) {
+            is com.example.device.CampusValidationOutcome.OutsideCampus -> {
+                dao.insertAuditLog(
+                    SecurityAuditEntity(
+                        actorCode = employee.employeeCode,
+                        action = "SHIFT_LOGIN_BLOCKED_OUTSIDE_CAMPUS",
+                        detail = "Blocked shift login ${outcome.distanceMeters.toInt()}m from ${outcome.site.name} (radius ${outcome.site.radiusMeters.toInt()}m).",
+                        severity = "WARN"
+                    )
+                )
+            }
+            is com.example.device.CampusValidationOutcome.Blocked -> {
+                dao.insertAuditLog(
+                    SecurityAuditEntity(
+                        actorCode = employee.employeeCode,
+                        action = "SHIFT_LOGIN_BLOCKED_${outcome.reasonCode}",
+                        detail = outcome.message,
+                        severity = "WARN"
+                    )
+                )
+            }
+            is com.example.device.CampusValidationOutcome.InsideCampus -> Unit
+        }
+        outcome
+    }
+
+    /**
+     * Staff Shift Login with mandatory Campus Location Validation (Part 4).
+     * When [enforceCampusBoundary] is true, fails closed unless the employee's GPS fix
+     * is verified inside their company's configured campus geofence.
+     */
+    suspend fun clockIn(
+        employee: EmployeeEntity,
+        enforceCampusBoundary: Boolean = false
+    ): Result<AttendanceSessionEntity> =
         withContext(Dispatchers.IO) {
             val existing = dao.getActiveSession(employee.id)
             if (existing != null) {
                 return@withContext Result.failure(IllegalStateException("Shift is already active."))
             }
 
-            val site = dao.getActiveGeofenceSite()
-            val locationResult = if (locationEngine.hasLocationPermission()) {
-                locationEngine.captureCurrentLocation().getOrNull()
-            } else null
+            val resolvedCompanyId = secureVault.getSnapshot().verifiedCompanyId ?: employee.companyId
+            val site = getCompanyCampusGeofence(resolvedCompanyId)
 
-            val distance = if (locationResult != null && site != null) {
-                LocationEngine.distanceMeters(
-                    locationResult.latitude,
-                    locationResult.longitude,
-                    site.latitude,
-                    site.longitude
-                )
-            } else null
+            val locationResult: CapturedCoordinate?
+            val distance: Double?
+            val withinGeofence: Boolean
 
-            val withinGeofence = if (distance != null && site != null) {
-                distance <= site.radiusMeters
-            } else false
+            if (enforceCampusBoundary && (site == null || site.enforceOnShiftLogin)) {
+                when (val check = validateCampusForShiftLogin(employee)) {
+                    is com.example.device.CampusValidationOutcome.InsideCampus -> {
+                        locationResult = check.coordinate
+                        distance = check.distanceMeters
+                        withinGeofence = true
+                    }
+                    is com.example.device.CampusValidationOutcome.OutsideCampus -> {
+                        return@withContext Result.failure(SecurityException(check.message))
+                    }
+                    is com.example.device.CampusValidationOutcome.Blocked -> {
+                        return@withContext Result.failure(SecurityException(check.message))
+                    }
+                }
+            } else {
+                locationResult = if (locationEngine.hasLocationPermission()) {
+                    locationEngine.captureCurrentLocation().getOrNull()
+                } else null
+                distance = if (locationResult != null && site != null) {
+                    LocationEngine.distanceMeters(
+                        locationResult.latitude,
+                        locationResult.longitude,
+                        site.latitude,
+                        site.longitude
+                    )
+                } else null
+                withinGeofence = if (distance != null && site != null) {
+                    distance <= site.radiusMeters
+                } else false
+            }
 
             val now = System.currentTimeMillis()
             val nowElapsed = SystemClock.elapsedRealtime()
@@ -965,7 +1112,6 @@ class OfficeOsRepository(
             val durationMinutes = policy.shiftDurationMinutes.coerceIn(30, 24 * 60)
             val durationMs = durationMinutes * 60_000L
 
-            val resolvedCompanyId = secureVault.getSnapshot().verifiedCompanyId ?: employee.companyId
             val session = AttendanceSessionEntity(
                 id = UUID.randomUUID().toString(),
                 companyId = resolvedCompanyId,
@@ -1406,6 +1552,124 @@ class OfficeOsRepository(
                 )
             )
         }
+
+    /**
+     * Super Admin / Company Admin: Configure campus geofence per company (Part 4).
+     */
+    suspend fun configureCompanyCampusGeofence(
+        actorCode: String,
+        companyId: String,
+        siteName: String,
+        latitude: Double,
+        longitude: Double,
+        radiusMeters: Double,
+        address: String = "Authorized Campus Perimeter",
+        maxAccuracyMeters: Float = 85f,
+        blockMockLocations: Boolean = true,
+        enforceOnShiftLogin: Boolean = true
+    ): Result<GeofenceSiteEntity> = withContext(Dispatchers.IO) {
+        val cleanCompany = companyId.trim().ifBlank { "comp-carelon" }
+        val cleanName = siteName.trim().ifBlank { "Authorized Campus" }
+        if (latitude !in -90.0..90.0 || longitude !in -180.0..180.0 || radiusMeters < 20.0) {
+            return@withContext Result.failure(
+                IllegalArgumentException("Provide valid campus coordinates and a radius of at least 20 meters.")
+            )
+        }
+        val existing = dao.observeGeofenceSites().firstOrNull().orEmpty()
+            .firstOrNull { it.companyId.equals(cleanCompany, ignoreCase = true) }
+        val site = GeofenceSiteEntity(
+            id = existing?.id ?: "site-${cleanCompany.lowercase(Locale.US)}",
+            name = cleanName,
+            address = address.trim().ifBlank { existing?.address ?: "Authorized Campus Perimeter" },
+            latitude = latitude,
+            longitude = longitude,
+            radiusMeters = radiusMeters,
+            isActive = true,
+            updatedAt = System.currentTimeMillis(),
+            companyId = cleanCompany,
+            maxAccuracyMeters = maxAccuracyMeters.coerceIn(15f, 250f),
+            blockMockLocations = blockMockLocations,
+            enforceOnShiftLogin = enforceOnShiftLogin
+        )
+        dao.upsertGeofenceSite(site)
+        dao.insertAuditLog(
+            SecurityAuditEntity(
+                actorCode = actorCode,
+                action = "CAMPUS_GEOFENCE_UPDATED",
+                detail = "Configured campus geofence '${site.name}' for $cleanCompany (${site.latitude}, ${site.longitude}, radius ${site.radiusMeters.toInt()}m).",
+                severity = "INFO"
+            )
+        )
+        Result.success(site)
+    }
+
+    /**
+     * Multi-Shift-Mobile Management (Part 8):
+     * Supports adding unlimited Shift Mobile Numbers per company with explicit priorityOrder,
+     * shift assignment, operational purpose, and active/inactive toggling.
+     */
+    suspend fun upsertCompanyShiftMobile(
+        actorCode: String,
+        companyId: String,
+        existingId: String? = null,
+        label: String,
+        phoneNumber: String,
+        shiftName: String = "1st Shift",
+        shiftType: String = SupervisorShiftSlot.PRESENT_SHIFT,
+        shiftWindow: String = "06:00 – 14:00",
+        priorityOrder: Int = 1,
+        operationalPurpose: String = "Primary Shift Operations Desk",
+        isActive: Boolean = true
+    ): Result<SupervisorDeploymentEntity> = withContext(Dispatchers.IO) {
+        if (label.isBlank() || phoneNumber.filter { it.isDigit() }.length < 5) {
+            return@withContext Result.failure(
+                IllegalArgumentException("Provide a Shift Mobile label and a valid phone number.")
+            )
+        }
+        val cleanCompany = companyId.trim().ifBlank { "comp-carelon" }
+        val entity = SupervisorDeploymentEntity(
+            id = existingId ?: "sm-${UUID.randomUUID()}",
+            companyId = cleanCompany,
+            fullName = label.trim(),
+            roleTitle = operationalPurpose.trim().ifBlank { "Official Shift Mobile" },
+            department = "Shift Operations",
+            phoneNumber = phoneNumber.trim(),
+            shiftType = shiftType,
+            shiftWindow = shiftWindow.trim().ifBlank { "06:00 – 14:00" },
+            isActive = isActive,
+            updatedAt = System.currentTimeMillis(),
+            contactType = ShiftContactType.SHIFT_MOBILE,
+            supervisorGender = StaffGender.ALL,
+            shiftName = shiftName.trim().ifBlank { "1st Shift" },
+            priorityOrder = priorityOrder.coerceAtLeast(1),
+            operationalPurpose = operationalPurpose.trim().ifBlank { "Shift Control Desk" }
+        )
+        dao.upsertSupervisor(entity)
+        dao.insertAuditLog(
+            SecurityAuditEntity(
+                actorCode = actorCode,
+                action = "SHIFT_MOBILE_SAVED",
+                detail = "Saved Shift Mobile '${entity.fullName}' (${entity.phoneNumber}) priority #${entity.priorityOrder} for $cleanCompany (${entity.shiftName}).",
+                severity = "INFO"
+            )
+        )
+        Result.success(entity)
+    }
+
+    suspend fun deleteCompanyShiftMobile(
+        actorCode: String,
+        shiftMobileId: String
+    ) = withContext(Dispatchers.IO) {
+        dao.deleteSupervisorById(shiftMobileId)
+        dao.insertAuditLog(
+            SecurityAuditEntity(
+                actorCode = actorCode,
+                action = "SHIFT_MOBILE_DELETED",
+                detail = "Deleted Shift Mobile record $shiftMobileId.",
+                severity = "WARN"
+            )
+        )
+    }
 
     // Admin: Staff Directory (new staff default to initial password KVWork@2026 + mandatory password change)
     suspend fun enrollEmployee(

@@ -22,6 +22,8 @@ import com.example.data.local.ShiftContactType
 import com.example.data.local.StaffGender
 import com.example.data.local.StaffImportHistoryEntity
 import com.example.data.local.SupervisorDeploymentEntity
+import com.example.data.local.SupervisorDutyReportStatus
+import com.example.data.local.SupervisorShiftReportEntity
 import com.example.data.local.SupervisorShiftSlot
 import com.example.data.local.SyncState
 import com.example.data.local.UserRole
@@ -58,7 +60,9 @@ data class PriorityContactItem(
     val phoneNumber: String,
     val shiftName: String,
     val shiftWindow: String,
-    val genderScope: String
+    val genderScope: String,
+    val dutyStatus: String = SupervisorDutyReportStatus.ON_DUTY,
+    val reportedShiftLabel: String = ""
 )
 
 data class ShiftCallingPriorityPlan(
@@ -608,9 +612,11 @@ class MasterPortalManager(
         allEmployees: List<EmployeeEntity>,
         supervisorDeployments: List<SupervisorDeploymentEntity>,
         dailyRosters: List<DailyShiftRosterEntity> = emptyList(),
-        nowMillis: Long = System.currentTimeMillis()
+        nowMillis: Long = System.currentTimeMillis(),
+        supervisorShiftReports: List<SupervisorShiftReportEntity> = emptyList()
     ): ShiftCallingPriorityPlan {
         val companyKey = staff.normalizedCompanyKey()
+        val companyId = staff.companyId.trim()
         val todayKey = dateKeyFormat.format(Date(nowMillis))
         val todayRoster = dailyRosters.firstOrNull {
             it.employeeId == staff.id && it.rosterDate == todayKey
@@ -632,139 +638,192 @@ class MasterPortalManager(
             if (it == StaffGender.ALL) StaffGender.MALE else it
         }
         val staffGroupLabel = StaffGender.staffGroupLabel(requiredGender)
-        val activeDeployments = supervisorDeployments.filter { it.isActive }
-        val priorityContacts = mutableListOf<PriorityContactItem>()
 
-        // 1st Preference: Current Shift Mobile
-        val shiftMobile = activeDeployments.firstOrNull {
-            it.contactType == ShiftContactType.SHIFT_MOBILE &&
-                normalizeShiftBucket(it.shiftName, nowMillis = nowMillis).equals(currentShiftBucket, ignoreCase = true)
-        } ?: activeDeployments.firstOrNull {
-            it.contactType == ShiftContactType.SHIFT_MOBILE
+        // Company-scoped active deployments (Shift Mobile Numbers + Supervisor Deployments)
+        val activeDeployments = supervisorDeployments.filter { dep ->
+            dep.isActive && (
+                companyId.isBlank() ||
+                    dep.companyId.isBlank() ||
+                    dep.companyId.equals(companyId, ignoreCase = true)
+                )
         }
+        val priorityContacts = mutableListOf<PriorityContactItem>()
+        var nextPriority = 1
 
-        if (shiftMobile != null) {
+        // PRIORITY 1 (MANDATORY FOR ALL STAFF REGARDLESS OF GENDER):
+        // Display ALL active Shift Mobile Numbers in configured priority order BEFORE any individual supervisor.
+        val activeShiftMobiles = activeDeployments
+            .filter { it.contactType == ShiftContactType.SHIFT_MOBILE }
+            .sortedWith(
+                compareBy<SupervisorDeploymentEntity>(
+                    {
+                        if (normalizeShiftBucket(it.shiftName, nowMillis = nowMillis)
+                                .equals(currentShiftBucket, ignoreCase = true)
+                        ) 0 else 1
+                    },
+                    { it.priorityOrder },
+                    { it.fullName.lowercase(Locale.US) }
+                )
+            )
+
+        activeShiftMobiles.forEachIndexed { idx, shiftMobile ->
             priorityContacts += PriorityContactItem(
-                priorityOrder = 1,
-                preferenceLabel = "1st Preference • Shift Mobile",
+                priorityOrder = nextPriority++,
+                preferenceLabel = if (idx == 0) {
+                    "Priority 1 • Official Shift Mobile"
+                } else {
+                    "Priority 1.${idx + 1} • Shift Mobile"
+                },
                 contactType = ShiftContactType.SHIFT_MOBILE,
-                code = "SHIFT-MOB",
+                code = "SHIFT-MOB-${idx + 1}",
                 fullName = shiftMobile.fullName,
-                roleTitle = shiftMobile.roleTitle.ifBlank { "Current Shift Mobile" },
+                roleTitle = shiftMobile.operationalPurpose.ifBlank {
+                    shiftMobile.roleTitle.ifBlank { "Official Shift Mobile" }
+                },
                 phoneNumber = shiftMobile.phoneNumber,
-                shiftName = currentShiftBucket,
+                shiftName = shiftMobile.shiftName.ifBlank { currentShiftBucket },
                 shiftWindow = shiftMobile.shiftWindow,
-                genderScope = StaffGender.ALL
+                genderScope = StaffGender.ALL,
+                dutyStatus = SupervisorDutyReportStatus.ON_DUTY,
+                reportedShiftLabel = shiftMobile.shiftName.ifBlank { currentShiftBucket }
             )
         }
 
-        // 2nd Preference: Strictly Gender-Matched On-Duty Supervisor for Current Shift
-        val supPreferenceLabel = if (requiredGender == StaffGender.FEMALE) {
-            "2nd Preference • On-Duty Ladies Supervisor"
-        } else {
-            "2nd Preference • On-Duty Gents Supervisor"
-        }
-        val supCode = staff.assignedSupervisorCode.trim().ifBlank { extractSupervisorCode(staff.reportingSupervisor) }
+        // PRIORITY 2: COMMON SUPERVISOR RESPONSIBILITY (no permanent staff-to-supervisor binding).
+        // Show available on-duty supervisors for this company:
+        //  - Female staff: Female on-duty supervisors FIRST, then other authorized on-duty supervisors as alternatives.
+        //  - Male staff:   Male on-duty supervisors FIRST, then other authorized on-duty supervisors as alternatives.
+        val todayOnDutyReportsBySupId = supervisorShiftReports
+            .filter {
+                it.status == SupervisorDutyReportStatus.ON_DUTY &&
+                    (companyId.isBlank() || it.companyId.equals(companyId, ignoreCase = true))
+            }
+            .associateBy { it.supervisorId }
+        val todayOnDutyReportsByCode = supervisorShiftReports
+            .filter {
+                it.status == SupervisorDutyReportStatus.ON_DUTY &&
+                    (companyId.isBlank() || it.companyId.equals(companyId, ignoreCase = true))
+            }
+            .associateBy { it.supervisorCode.uppercase(Locale.US) }
 
-        val genderMatchedSupEmployees = allEmployees.filter {
+        val companySupervisors = allEmployees.filter {
             it.role == UserRole.SUPERVISOR &&
                 it.isActive &&
-                it.normalizedCompanyKey() == companyKey &&
-                StaffGender.normalize(it.gender) == requiredGender
+                (it.normalizedCompanyKey() == companyKey ||
+                    (companyId.isNotBlank() && it.companyId.equals(companyId, ignoreCase = true)))
         }
 
-        // Prefer a live active EmployeeEntity supervisor matching BOTH gender AND current shift
-        val shiftMatchedSupEmployees = genderMatchedSupEmployees.filter {
-            normalizeShiftBucket(it.shiftName, it.shiftStartHour, nowMillis).equals(currentShiftBucket, ignoreCase = true)
-        }
-        val liveSupEmployee = shiftMatchedSupEmployees.firstOrNull {
-            it.employeeCode.equals(supCode, ignoreCase = true)
-        } ?: shiftMatchedSupEmployees.firstOrNull()
+        data class SupervisorCandidate(
+            val code: String,
+            val fullName: String,
+            val roleTitle: String,
+            val phoneNumber: String,
+            val shiftName: String,
+            val shiftWindow: String,
+            val gender: String,
+            val dutyStatus: String,
+            val hasOnDutyReport: Boolean,
+            val matchesCurrentShift: Boolean
+        )
 
-        // Also check shift-wise supervisor deployment matching BOTH gender AND current shift
-        val shiftMatchedDeployment = activeDeployments.firstOrNull {
-            it.contactType == ShiftContactType.SUPERVISOR &&
-                StaffGender.normalize(it.supervisorGender) == requiredGender &&
-                normalizeShiftBucket(it.shiftName, nowMillis = nowMillis).equals(currentShiftBucket, ignoreCase = true)
+        val candidates = mutableListOf<SupervisorCandidate>()
+        val addedSupCodes = mutableSetOf<String>()
+
+        companySupervisors.forEach { sup ->
+            val supGender = StaffGender.normalize(sup.gender)
+            val activeReport = todayOnDutyReportsBySupId[sup.id]
+                ?: todayOnDutyReportsByCode[sup.employeeCode.uppercase(Locale.US)]
+            val reportedShift = activeReport?.reportedShiftName?.ifBlank { currentShiftBucket }
+                ?: sup.shiftName.ifBlank { currentShiftBucket }
+            val dutyStatus = activeReport?.status ?: SupervisorDutyReportStatus.ON_DUTY
+            val window = "${sup.shiftName} (${"%02d:%02d".format(sup.shiftStartHour, sup.shiftStartMinute)} – ${"%02d:%02d".format(sup.shiftEndHour, sup.shiftEndMinute)})"
+            val matchesShift = normalizeShiftBucket(reportedShift, sup.shiftStartHour, nowMillis)
+                .equals(currentShiftBucket, ignoreCase = true)
+            candidates += SupervisorCandidate(
+                code = sup.employeeCode,
+                fullName = "${sup.fullName} (${sup.employeeCode})",
+                roleTitle = sup.designation.ifBlank { "On-Duty Supervisor" },
+                phoneNumber = sup.contactNumber,
+                shiftName = reportedShift,
+                shiftWindow = window,
+                gender = supGender,
+                dutyStatus = dutyStatus,
+                hasOnDutyReport = activeReport != null,
+                matchesCurrentShift = matchesShift
+            )
+            addedSupCodes += sup.employeeCode.uppercase(Locale.US)
         }
 
-        when {
-            liveSupEmployee != null -> {
-                val window = "${liveSupEmployee.shiftName} (${"%02d:%02d".format(liveSupEmployee.shiftStartHour, liveSupEmployee.shiftStartMinute)} – ${"%02d:%02d".format(liveSupEmployee.shiftEndHour, liveSupEmployee.shiftEndMinute)})"
-                priorityContacts += PriorityContactItem(
-                    priorityOrder = 2,
-                    preferenceLabel = supPreferenceLabel,
-                    contactType = ShiftContactType.SUPERVISOR,
-                    code = liveSupEmployee.employeeCode,
-                    fullName = "${liveSupEmployee.fullName} (${liveSupEmployee.employeeCode})",
-                    roleTitle = if (requiredGender == StaffGender.FEMALE) {
-                        "On-Duty Ladies Supervisor"
-                    } else {
-                        "On-Duty Gents Supervisor"
-                    },
-                    phoneNumber = liveSupEmployee.contactNumber,
-                    shiftName = currentShiftBucket,
-                    shiftWindow = window,
-                    genderScope = requiredGender
+        // Also include any active shift-wise supervisor deployment contacts not already represented by EmployeeEntity
+        activeDeployments
+            .filter { it.contactType == ShiftContactType.SUPERVISOR }
+            .filter { dep ->
+                val code = extractSupervisorCode(dep.fullName).uppercase(Locale.US)
+                code.isBlank() || code !in addedSupCodes
+            }
+            .forEach { dep ->
+                val depGender = StaffGender.normalize(dep.supervisorGender)
+                val code = extractSupervisorCode(dep.fullName).ifBlank { dep.id.take(8).uppercase(Locale.US) }
+                val activeReport = todayOnDutyReportsByCode[code.uppercase(Locale.US)]
+                val reportedShift = activeReport?.reportedShiftName?.ifBlank { dep.shiftName }
+                    ?: dep.shiftName.ifBlank { currentShiftBucket }
+                val matchesShift = normalizeShiftBucket(reportedShift, nowMillis = nowMillis)
+                    .equals(currentShiftBucket, ignoreCase = true)
+                candidates += SupervisorCandidate(
+                    code = code,
+                    fullName = dep.fullName,
+                    roleTitle = dep.roleTitle.ifBlank { "On-Duty Supervisor" },
+                    phoneNumber = dep.phoneNumber,
+                    shiftName = reportedShift,
+                    shiftWindow = dep.shiftWindow,
+                    gender = depGender,
+                    dutyStatus = activeReport?.status ?: SupervisorDutyReportStatus.ON_DUTY,
+                    hasOnDutyReport = activeReport != null,
+                    matchesCurrentShift = matchesShift
                 )
             }
 
-            shiftMatchedDeployment != null -> {
-                priorityContacts += PriorityContactItem(
-                    priorityOrder = 2,
-                    preferenceLabel = supPreferenceLabel,
-                    contactType = ShiftContactType.SUPERVISOR,
-                    code = extractSupervisorCode(shiftMatchedDeployment.fullName),
-                    fullName = shiftMatchedDeployment.fullName,
-                    roleTitle = shiftMatchedDeployment.roleTitle.ifBlank {
-                        "On-Duty ${StaffGender.supervisorGroupLabel(requiredGender)}"
-                    },
-                    phoneNumber = shiftMatchedDeployment.phoneNumber,
-                    shiftName = currentShiftBucket,
-                    shiftWindow = shiftMatchedDeployment.shiftWindow,
-                    genderScope = requiredGender
-                )
-            }
+        // Rank: (1) Preferred gender first, (2) On-duty report + current shift, (3) Current shift match, (4) On-duty report, (5) Name
+        val rankedCandidates = candidates.sortedWith(
+            compareBy<SupervisorCandidate>(
+                { if (it.gender == requiredGender) 0 else 1 },
+                {
+                    when {
+                        it.hasOnDutyReport && it.matchesCurrentShift -> 0
+                        it.matchesCurrentShift -> 1
+                        it.hasOnDutyReport -> 2
+                        else -> 3
+                    }
+                },
+                { it.fullName.lowercase(Locale.US) }
+            )
+        )
 
-            else -> {
-                // Fallback strictly within the SAME gender (never show opposite-gender supervisor!)
-                val fallbackSupEmployee = genderMatchedSupEmployees.firstOrNull()
-                val fallbackDeployment = activeDeployments.firstOrNull {
-                    it.contactType == ShiftContactType.SUPERVISOR &&
-                        StaffGender.normalize(it.supervisorGender) == requiredGender
+        rankedCandidates.forEach { candidate ->
+            val isPreferredGender = candidate.gender == requiredGender
+            val label = if (isPreferredGender) {
+                if (requiredGender == StaffGender.FEMALE) {
+                    "Priority 2 • On-Duty Female Supervisor"
+                } else {
+                    "Priority 2 • On-Duty Male Supervisor"
                 }
-                when {
-                    fallbackSupEmployee != null -> {
-                        val window = "${fallbackSupEmployee.shiftName} (${"%02d:%02d".format(fallbackSupEmployee.shiftStartHour, fallbackSupEmployee.shiftStartMinute)} – ${"%02d:%02d".format(fallbackSupEmployee.shiftEndHour, fallbackSupEmployee.shiftEndMinute)})"
-                        priorityContacts += PriorityContactItem(
-                            priorityOrder = 2,
-                            preferenceLabel = supPreferenceLabel,
-                            contactType = ShiftContactType.SUPERVISOR,
-                            code = fallbackSupEmployee.employeeCode,
-                            fullName = "${fallbackSupEmployee.fullName} (${fallbackSupEmployee.employeeCode})",
-                            roleTitle = "On-Duty ${StaffGender.supervisorGroupLabel(requiredGender)}",
-                            phoneNumber = fallbackSupEmployee.contactNumber,
-                            shiftName = currentShiftBucket,
-                            shiftWindow = window,
-                            genderScope = requiredGender
-                        )
-                    }
-                    fallbackDeployment != null -> {
-                        priorityContacts += PriorityContactItem(
-                            priorityOrder = 2,
-                            preferenceLabel = supPreferenceLabel,
-                            contactType = ShiftContactType.SUPERVISOR,
-                            code = extractSupervisorCode(fallbackDeployment.fullName),
-                            fullName = fallbackDeployment.fullName,
-                            roleTitle = fallbackDeployment.roleTitle,
-                            phoneNumber = fallbackDeployment.phoneNumber,
-                            shiftName = currentShiftBucket,
-                            shiftWindow = fallbackDeployment.shiftWindow,
-                            genderScope = requiredGender
-                        )
-                    }
-                }
+            } else {
+                "Alternative • Authorized On-Duty Supervisor"
             }
+            priorityContacts += PriorityContactItem(
+                priorityOrder = nextPriority++,
+                preferenceLabel = label,
+                contactType = ShiftContactType.SUPERVISOR,
+                code = candidate.code,
+                fullName = candidate.fullName,
+                roleTitle = candidate.roleTitle,
+                phoneNumber = candidate.phoneNumber,
+                shiftName = candidate.shiftName,
+                shiftWindow = candidate.shiftWindow,
+                genderScope = candidate.gender,
+                dutyStatus = candidate.dutyStatus,
+                reportedShiftLabel = candidate.shiftName
+            )
         }
 
         return ShiftCallingPriorityPlan(

@@ -64,6 +64,7 @@ import com.example.ui.viewmodel.OfficeOsUiState
 fun AdminComplianceReportsTab(
     uiState: OfficeOsUiState,
     hkState: HousekeepingUiState,
+    isSuperAdmin: Boolean = false,
     onShareExcel: () -> Unit,
     onShareCsv: () -> Unit,
     onSaveExcelToUri: (Uri) -> Unit,
@@ -448,56 +449,58 @@ fun AdminComplianceReportsTab(
             }
         }
 
-        // Restricted Admin / Developer Technical Information (hidden unless explicitly enabled)
-        item {
-            var showRestrictedDevInfo by rememberSaveable { mutableStateOf(false) }
-            OfficeCard {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
+        // Super Admin ONLY Developer Technical Information (strictly hidden from Company Admins, Supervisors & Staff)
+        if (isSuperAdmin) {
+            item {
+                var showRestrictedDevInfo by rememberSaveable { mutableStateOf(false) }
+                OfficeCard {
                     Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        modifier = Modifier.weight(1f)
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Icon(Icons.Outlined.DeveloperMode, contentDescription = null, tint = CobaltPrimary)
-                        Column {
-                            Text(
-                                text = "Restricted Admin / Developer Settings",
-                                style = MaterialTheme.typography.titleSmall
-                            )
-                            Text(
-                                text = "API endpoints & sync diagnostics (hidden from Staff & Supervisors)",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(Icons.Outlined.DeveloperMode, contentDescription = null, tint = CobaltPrimary)
+                            Column {
+                                Text(
+                                    text = "Super Admin Developer Settings",
+                                    style = MaterialTheme.typography.titleSmall
+                                )
+                                Text(
+                                    text = "API endpoints & sync diagnostics (Super Admin exclusive)",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
                         }
+                        Switch(
+                            checked = showRestrictedDevInfo,
+                            onCheckedChange = { showRestrictedDevInfo = it },
+                            modifier = Modifier.testTag("toggle_restricted_dev_settings")
+                        )
                     }
-                    Switch(
-                        checked = showRestrictedDevInfo,
-                        onCheckedChange = { showRestrictedDevInfo = it },
-                        modifier = Modifier.testTag("toggle_restricted_dev_settings")
-                    )
-                }
-                if (showRestrictedDevInfo) {
-                    Spacer(modifier = Modifier.height(10.dp))
-                    Text(
-                        text = "App Version: v${BuildConfig.VERSION_NAME} • Schema: Room v7",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = CobaltPrimary
-                    )
-                    Text(
-                        text = "API Base URL: ${uiState.preferences.serverBaseUrl}",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    Text(
-                        text = "Pending Sync Queue: ${uiState.pendingSyncCount} • Last Sync: ${uiState.preferences.lastSyncMessage}",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+                    if (showRestrictedDevInfo) {
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Text(
+                            text = "App Version: v${BuildConfig.VERSION_NAME} • Schema: Room v10",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = CobaltPrimary
+                        )
+                        Text(
+                            text = "API Base URL: ${uiState.preferences.serverBaseUrl}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Text(
+                            text = "Pending Sync Queue: ${uiState.pendingSyncCount} • Last Sync: ${uiState.preferences.lastSyncMessage}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                 }
             }
         }

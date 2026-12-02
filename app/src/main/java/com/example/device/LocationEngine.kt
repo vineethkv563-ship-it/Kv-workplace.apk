@@ -6,7 +6,9 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.location.Location
 import android.location.LocationManager
+import android.os.Build
 import androidx.core.content.ContextCompat
+import com.example.data.local.GeofenceSiteEntity
 import com.google.android.gms.location.LocationServices
 import com.google.android.gms.location.Priority
 import com.google.android.gms.tasks.CancellationTokenSource
@@ -23,16 +25,42 @@ data class CapturedCoordinate(
     val longitude: Double,
     val accuracyMeters: Float,
     val provider: String,
-    val capturedAt: Long = System.currentTimeMillis()
+    val capturedAt: Long = System.currentTimeMillis(),
+    val isMock: Boolean = false
 )
 
-class LocationEngine(private val context: Context) {
+sealed class CampusValidationOutcome {
+    data class InsideCampus(
+        val coordinate: CapturedCoordinate,
+        val site: GeofenceSiteEntity,
+        val distanceMeters: Double
+    ) : CampusValidationOutcome()
+
+    data class OutsideCampus(
+        val coordinate: CapturedCoordinate,
+        val site: GeofenceSiteEntity,
+        val distanceMeters: Double,
+        val message: String = OUTSIDE_CAMPUS_MESSAGE
+    ) : CampusValidationOutcome()
+
+    data class Blocked(
+        val reasonCode: String,
+        val message: String
+    ) : CampusValidationOutcome()
+
+    companion object {
+        const val OUTSIDE_CAMPUS_MESSAGE =
+            "You are currently outside the authorized campus area. Shift login is available only when you are inside the campus."
+    }
+}
+
+open class LocationEngine(private val context: Context) {
 
     private val fusedClient by lazy {
         LocationServices.getFusedLocationProviderClient(context)
     }
 
-    fun hasLocationPermission(): Boolean {
+    open fun hasLocationPermission(): Boolean {
         val fine = ContextCompat.checkSelfPermission(
             context,
             Manifest.permission.ACCESS_FINE_LOCATION
@@ -44,10 +72,38 @@ class LocationEngine(private val context: Context) {
         return fine || coarse
     }
 
+    open fun isLocationServicesEnabled(): Boolean {
+        val lm = context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager ?: return false
+        return runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                lm.isLocationEnabled
+            } else {
+                lm.isProviderEnabled(LocationManager.GPS_PROVIDER) ||
+                    lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER)
+            }
+        }.getOrDefault(false)
+    }
+
+    private fun isMockLocation(location: Location): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            location.isMock
+        } else {
+            @Suppress("DEPRECATION")
+            location.isFromMockProvider
+        }
+    }
+
     @SuppressLint("MissingPermission")
-    suspend fun captureCurrentLocation(): Result<CapturedCoordinate> {
+    open suspend fun captureCurrentLocation(): Result<CapturedCoordinate> {
         if (!hasLocationPermission()) {
-            return Result.failure(SecurityException("Location permission not granted"))
+            return Result.failure(
+                SecurityException("Location permission denied. Grant Location permission to verify you are inside the authorized campus.")
+            )
+        }
+        if (!isLocationServicesEnabled()) {
+            return Result.failure(
+                IllegalStateException("GPS / Location Services are disabled. Enable GPS to verify your campus location before shift login.")
+            )
         }
 
         // Try active FusedLocationProvider fix first
@@ -58,7 +114,8 @@ class LocationEngine(private val context: Context) {
                     latitude = freshFix.latitude,
                     longitude = freshFix.longitude,
                     accuracyMeters = freshFix.accuracy,
-                    provider = freshFix.provider ?: "fused"
+                    provider = freshFix.provider ?: "fused",
+                    isMock = isMockLocation(freshFix)
                 )
             )
         }
@@ -71,7 +128,8 @@ class LocationEngine(private val context: Context) {
                     latitude = lastFused.latitude,
                     longitude = lastFused.longitude,
                     accuracyMeters = lastFused.accuracy,
-                    provider = lastFused.provider ?: "fused_cached"
+                    provider = lastFused.provider ?: "fused_cached",
+                    isMock = isMockLocation(lastFused)
                 )
             )
         }
@@ -84,16 +142,75 @@ class LocationEngine(private val context: Context) {
                     latitude = managerLocation.latitude,
                     longitude = managerLocation.longitude,
                     accuracyMeters = managerLocation.accuracy,
-                    provider = managerLocation.provider ?: "gps_cached"
+                    provider = managerLocation.provider ?: "gps_cached",
+                    isMock = isMockLocation(managerLocation)
                 )
             )
         }
 
         return Result.failure(
             IllegalStateException(
-                "No GPS fix available from device sensor yet. Enable Location Services or set a location in emulator Extended Controls."
+                "Unable to verify your GPS location. Ensure GPS has a clear signal and try again inside the authorized campus."
             )
         )
+    }
+
+    /**
+     * Strict fail-closed campus boundary validation for Shift Login.
+     * Never treats missing permission, disabled GPS, poor accuracy, mock locations,
+     * or unavailable fixes as proof that the employee is inside the campus.
+     */
+    suspend fun validateCampusBoundaryForShiftLogin(
+        site: GeofenceSiteEntity?
+    ): CampusValidationOutcome {
+        if (site == null || !site.isActive) {
+            return CampusValidationOutcome.Blocked(
+                reasonCode = "CAMPUS_NOT_CONFIGURED",
+                message = "Authorized company campus boundary is not configured. Contact Super Admin."
+            )
+        }
+        if (!hasLocationPermission()) {
+            return CampusValidationOutcome.Blocked(
+                reasonCode = "PERMISSION_DENIED",
+                message = "Location permission is required for Shift Login. Please allow Location access to confirm you are inside the campus."
+            )
+        }
+        if (!isLocationServicesEnabled()) {
+            return CampusValidationOutcome.Blocked(
+                reasonCode = "GPS_DISABLED",
+                message = "GPS is disabled. Turn on Device Location to verify you are inside the authorized campus."
+            )
+        }
+        val fixResult = captureCurrentLocation()
+        val coord = fixResult.getOrElse { err ->
+            return CampusValidationOutcome.Blocked(
+                reasonCode = "LOCATION_UNAVAILABLE",
+                message = err.message ?: "Unable to verify current campus location. Shift login requires a verified GPS fix."
+            )
+        }
+        if (site.blockMockLocations && coord.isMock) {
+            return CampusValidationOutcome.Blocked(
+                reasonCode = "MOCK_LOCATION_DETECTED",
+                message = "Mock or spoofed GPS location detected. Disable mock location apps to log in to your shift."
+            )
+        }
+        if (coord.accuracyMeters <= 0f || coord.accuracyMeters > site.maxAccuracyMeters) {
+            return CampusValidationOutcome.Blocked(
+                reasonCode = "INACCURATE_GPS",
+                message = "GPS reading is too inaccurate (${coord.accuracyMeters.toInt()}m; required <= ${site.maxAccuracyMeters.toInt()}m). Move to an open area inside campus and retry."
+            )
+        }
+        val distance = distanceMeters(coord.latitude, coord.longitude, site.latitude, site.longitude)
+        return if (distance <= site.radiusMeters) {
+            CampusValidationOutcome.InsideCampus(coord, site, distance)
+        } else {
+            CampusValidationOutcome.OutsideCampus(
+                coordinate = coord,
+                site = site,
+                distanceMeters = distance,
+                message = CampusValidationOutcome.OUTSIDE_CAMPUS_MESSAGE
+            )
+        }
     }
 
     @SuppressLint("MissingPermission")

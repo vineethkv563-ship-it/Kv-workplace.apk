@@ -162,4 +162,30 @@ interface MasterOpsDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertFeedbackRequest(request: FeedbackRequestEntity)
+
+    // --- Supervisor Shift Reporting ---
+    @Query("SELECT * FROM supervisor_shift_reports ORDER BY rosterDate DESC, reportedAt DESC, updatedAt DESC")
+    fun observeSupervisorShiftReports(): Flow<List<SupervisorShiftReportEntity>>
+
+    @Query("SELECT * FROM supervisor_shift_reports WHERE companyId = :companyId AND rosterDate = :rosterDate ORDER BY reportedShiftName ASC, supervisorName ASC")
+    suspend fun getSupervisorShiftReportsForDate(companyId: String, rosterDate: String): List<SupervisorShiftReportEntity>
+
+    @Query("SELECT * FROM supervisor_shift_reports WHERE supervisorId = :supervisorId AND status = 'ON_DUTY' LIMIT 1")
+    suspend fun findActiveOnDutyReportForSupervisor(supervisorId: String): SupervisorShiftReportEntity?
+
+    @Query("SELECT * FROM supervisor_shift_reports WHERE id = :id LIMIT 1")
+    suspend fun findSupervisorShiftReportById(id: String): SupervisorShiftReportEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertSupervisorShiftReport(report: SupervisorShiftReportEntity)
+
+    // --- Field-Level Activity Audit History ---
+    @Query("SELECT * FROM field_activity_audits ORDER BY createdAt DESC LIMIT 500")
+    fun observeFieldActivityAudits(): Flow<List<FieldActivityAuditEntity>>
+
+    @Query("SELECT * FROM field_activity_audits ORDER BY createdAt DESC LIMIT 500")
+    suspend fun getFieldActivityAuditsSnapshot(): List<FieldActivityAuditEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertFieldActivityAudit(audit: FieldActivityAuditEntity)
 }

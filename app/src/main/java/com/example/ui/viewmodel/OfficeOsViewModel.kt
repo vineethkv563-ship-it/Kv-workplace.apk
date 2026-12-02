@@ -376,15 +376,15 @@ class OfficeOsViewModel(
         }
     }
 
-    fun clockIn() {
+    fun clockIn(enforceCampusBoundary: Boolean = true) {
         val user = uiState.value.currentUser ?: return
         viewModelScope.launch {
             transientState.value = transientState.value.copy(isBusy = true)
-            val res = repository.clockIn(user)
+            val res = repository.clockIn(user, enforceCampusBoundary = enforceCampusBoundary)
             transientState.value = transientState.value.copy(
                 isBusy = false,
                 statusBanner = res.fold(
-                    onSuccess = { "Shift started. KV Workplace Launcher active." },
+                    onSuccess = { "Shift started inside authorized campus. KV Workplace Launcher active." },
                     onFailure = { it.message ?: "Unable to start shift." }
                 )
             )
@@ -685,9 +685,12 @@ class OfficeOsViewModel(
 
     fun syncNow() {
         repository.triggerImmediateSync()
-        transientState.value = transientState.value.copy(
-            statusBanner = "Triggered WorkManager sync batch."
-        )
+        viewModelScope.launch {
+            val centralRes = repository.pullCentralSyncBundle()
+            transientState.value = transientState.value.copy(
+                statusBanner = centralRes.getOrElse { "Triggered WorkManager sync batch." }
+            )
+        }
     }
 
     fun enrollEmployee(

@@ -57,6 +57,50 @@ data class OtpChallengeEntity(
     val createdAt: Long = System.currentTimeMillis()
 )
 
+object AreaStructureType {
+    const val WORKSTATION_ZONE = "WORKSTATION_ZONE"
+    const val PANTRY_WING = "PANTRY_WING"
+    const val RESTROOM_WING = "RESTROOM_WING"
+    const val OPERATIONAL_AREA = "OPERATIONAL_AREA"
+
+    val all = listOf(WORKSTATION_ZONE, PANTRY_WING, RESTROOM_WING, OPERATIONAL_AREA)
+
+    fun displayLabel(type: String): String = when (type) {
+        WORKSTATION_ZONE -> "Workstation Zone"
+        PANTRY_WING -> "Pantry Wing"
+        RESTROOM_WING -> "Restroom Wing"
+        else -> "Operational Area"
+    }
+}
+
+object RestroomGenderScope {
+    const val ALL = "ALL"
+    const val MALE = "MALE"
+    const val FEMALE = "FEMALE"
+    const val INCLUSIVE = "INCLUSIVE"
+
+    val all = listOf(ALL, MALE, FEMALE, INCLUSIVE)
+}
+
+object SupervisorDutyReportStatus {
+    const val NOT_REPORTED = "NOT_REPORTED"
+    const val ON_DUTY = "ON_DUTY"
+    const val SHIFT_COMPLETED = "SHIFT_COMPLETED"
+    const val ABSENT = "ABSENT"
+    const val APPROVED_LEAVE = "APPROVED_LEAVE"
+
+    val all = listOf(NOT_REPORTED, ON_DUTY, SHIFT_COMPLETED, ABSENT, APPROVED_LEAVE)
+
+    fun displayLabel(status: String): String = when (status) {
+        NOT_REPORTED -> "Not Reported"
+        ON_DUTY -> "On Duty"
+        SHIFT_COMPLETED -> "Shift Completed"
+        ABSENT -> "Absent"
+        APPROVED_LEAVE -> "Approved Leave"
+        else -> status
+    }
+}
+
 @Entity(
     tableName = "dynamic_floors",
     indices = [Index(value = ["name"], unique = true)]
@@ -66,7 +110,8 @@ data class DynamicFloorEntity(
     val name: String,
     val sortOrder: Int = 0,
     val isActive: Boolean = true,
-    val updatedAt: Long = System.currentTimeMillis()
+    val updatedAt: Long = System.currentTimeMillis(),
+    val companyId: String = "comp-carelon"
 )
 
 @Entity(
@@ -79,7 +124,10 @@ data class DynamicAreaEntity(
     val name: String,
     val sortOrder: Int = 0,
     val isActive: Boolean = true,
-    val updatedAt: Long = System.currentTimeMillis()
+    val updatedAt: Long = System.currentTimeMillis(),
+    val companyId: String = "comp-carelon",
+    val areaType: String = AreaStructureType.OPERATIONAL_AREA,
+    val genderScope: String = RestroomGenderScope.ALL
 )
 
 @Entity(
@@ -93,7 +141,9 @@ data class DynamicLocationEntity(
     val name: String,
     val sortOrder: Int = 0,
     val isActive: Boolean = true,
-    val updatedAt: Long = System.currentTimeMillis()
+    val updatedAt: Long = System.currentTimeMillis(),
+    val companyId: String = "comp-carelon",
+    val genderScope: String = RestroomGenderScope.ALL
 )
 
 @Entity(
@@ -367,4 +417,61 @@ data class FeedbackRequestEntity(
     val updatedByCode: String? = null,
     val createdAt: Long = System.currentTimeMillis(),
     val updatedAt: Long = System.currentTimeMillis()
+)
+
+/**
+ * Dedicated Supervisor Shift Reporting record.
+ * Distinguishes scheduled roster from actual reported On-Duty status and prevents duplicate active reports.
+ */
+@Entity(
+    tableName = "supervisor_shift_reports",
+    indices = [
+        Index(value = ["companyId", "rosterDate"]),
+        Index(value = ["supervisorId", "rosterDate", "status"])
+    ]
+)
+data class SupervisorShiftReportEntity(
+    @PrimaryKey val id: String = UUID.randomUUID().toString(),
+    val companyId: String,
+    val companyName: String,
+    val supervisorId: String,
+    val supervisorCode: String,
+    val supervisorName: String,
+    val designation: String,
+    val gender: String = StaffGender.MALE,
+    val mobileNumber: String,
+    val scheduledShiftName: String = "",
+    val reportedShiftName: String, // e.g., "1st Shift", "2nd Shift", "3rd Shift"
+    val rosterDate: String, // YYYY-MM-DD
+    val reportedAt: Long? = null,
+    val completedAt: Long? = null,
+    val status: String = SupervisorDutyReportStatus.NOT_REPORTED,
+    val isConfirmedScheduled: Boolean = false,
+    val notes: String = "",
+    val updatedByCode: String = "",
+    val updatedAt: Long = System.currentTimeMillis()
+)
+
+/**
+ * Field-level administrative & operational activity history audit record.
+ * Captures actor name, actor ID, company, timestamp, record key, field, previous value, new value, and action.
+ */
+@Entity(
+    tableName = "field_activity_audits",
+    indices = [Index(value = ["companyId", "createdAt"]), Index(value = ["recordKey"])]
+)
+data class FieldActivityAuditEntity(
+    @PrimaryKey val id: String = UUID.randomUUID().toString(),
+    val companyId: String,
+    val companyName: String,
+    val actorId: String,
+    val actorCode: String,
+    val actorName: String,
+    val entityType: String,
+    val recordKey: String,
+    val fieldName: String,
+    val previousValue: String,
+    val newValue: String,
+    val actionPerformed: String,
+    val createdAt: Long = System.currentTimeMillis()
 )

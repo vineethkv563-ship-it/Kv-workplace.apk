@@ -429,9 +429,22 @@ fun SupervisorDashboardScreen(
                 icon = { Icon(Icons.Outlined.BatteryAlert, contentDescription = null, modifier = Modifier.size(18.dp)) },
                 modifier = Modifier.testTag("supervisor_tab_battery_alerts")
             )
+            Tab(
+                selected = selectedTab == 8,
+                onClick = { selectedTab = 8 },
+                text = { Text("Shift Report") },
+                icon = { Icon(Icons.Outlined.Verified, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                modifier = Modifier.testTag("supervisor_tab_shift_report")
+            )
         }
 
         when (selectedTab) {
+            8 -> SupervisorShiftReportTab(
+                supervisor = supervisor,
+                masterState = masterState,
+                masterOpsViewModel = masterOpsViewModel
+            )
+
             7 -> SupervisorBatteryAlertsTab(
                 supervisor = supervisor,
                 alerts = supervisorBatteryAlerts,
@@ -1456,4 +1469,201 @@ private fun SupervisorBatteryAlertsTab(
         }
     }
 }
+
+@Composable
+private fun SupervisorShiftReportTab(
+    supervisor: EmployeeEntity,
+    masterState: MasterOpsUiState,
+    masterOpsViewModel: MasterOpsViewModel
+) {
+    val shiftOptions = listOf("1st Shift", "2nd Shift", "3rd Shift")
+    var selectedShift by rememberSaveable { mutableStateOf(shiftOptions.first()) }
+    var remarks by rememberSaveable { mutableStateOf("") }
+    val todayKey = remember {
+        SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+    }
+    val companyReports = remember(masterState.supervisorShiftReports, supervisor.companyId) {
+        masterState.supervisorShiftReports.filter {
+            it.companyId.equals(supervisor.companyId, ignoreCase = true)
+        }
+    }
+    val myActiveReport = remember(companyReports, supervisor.id, todayKey) {
+        companyReports.firstOrNull {
+            it.supervisorId == supervisor.id &&
+                it.rosterDate == todayKey &&
+                it.status == com.example.data.local.SupervisorDutyReportStatus.ON_DUTY
+        }
+    }
+    val board = remember(companyReports, supervisor.companyId, todayKey) {
+        masterOpsViewModel.repository.buildStaffSupervisorBoard(
+            companyId = supervisor.companyId,
+            rosterDate = todayKey,
+            reports = companyReports
+        )
+    }
+    val timeFmt = remember { SimpleDateFormat("hh:mm a", Locale.US) }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(14.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        item {
+            OfficeCard {
+                Text(
+                    text = "Supervisor Duty Reporting",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold
+                )
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = "Report for your shift to appear live as On Duty for all staff in ${supervisor.companyName}.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(modifier = Modifier.height(12.dp))
+
+                if (myActiveReport != null) {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = EmeraldSoft,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("supervisor_active_duty_status_banner")
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Text(
+                                text = "On Duty – ${myActiveReport.reportedShiftName}",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = EmeraldLive
+                            )
+                            Text(
+                                text = "Reported at ${myActiveReport.reportedAt?.let { timeFmt.format(Date(it)) } ?: "Now"} • Duplicate reporting blocked until shift completion.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Button(
+                        onClick = {
+                            masterOpsViewModel.completeSupervisorShift(
+                                supervisor = supervisor,
+                                reportId = myActiveReport.id
+                            )
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = CobaltPrimary),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("supervisor_complete_shift_button")
+                    ) {
+                        Text("Complete ${myActiveReport.reportedShiftName} Duty")
+                    }
+                } else {
+                    Text(
+                        text = "Select Shift",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        shiftOptions.forEach { shiftLabel ->
+                            FilterChip(
+                                selected = selectedShift == shiftLabel,
+                                onClick = { selectedShift = shiftLabel },
+                                label = { Text(shiftLabel) },
+                                modifier = Modifier.testTag("shift_chip_${shiftLabel.lowercase(Locale.US).replace(" ", "_")}")
+                            )
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(8.dp))
+                    OutlinedTextField(
+                        value = remarks,
+                        onValueChange = { remarks = it },
+                        label = { Text("Optional Handover / Duty Notes") },
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("supervisor_shift_report_remarks")
+                    )
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Button(
+                        onClick = {
+                            masterOpsViewModel.reportSupervisorShift(
+                                supervisor = supervisor,
+                                selectedShift = selectedShift,
+                                notes = remarks
+                            )
+                            remarks = ""
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = EmeraldLive),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("supervisor_report_for_duty_button")
+                    ) {
+                        Text("Report On Duty ($selectedShift)")
+                    }
+                }
+            }
+        }
+
+        item {
+            SectionHeader(
+                title = "Live Shift Duty Board (${supervisor.companyName})",
+                subtitle = "On Duty vs Confirmed Upcoming vs Completed shifts"
+            )
+        }
+
+        item {
+            OfficeCard {
+                Text("ON DUTY (${board.onDuty.size})", style = MaterialTheme.typography.labelMedium, color = EmeraldLive, fontWeight = FontWeight.Bold)
+                Spacer(modifier = Modifier.height(4.dp))
+                if (board.onDuty.isEmpty()) {
+                    Text("No supervisors have reported On Duty yet.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                } else {
+                    board.onDuty.forEach { rep ->
+                        Text(
+                            text = "• ${rep.supervisorName} (${rep.gender}) — On Duty – ${rep.reportedShiftName}",
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.height(10.dp))
+                Text("UPCOMING CONFIRMED (${board.upcomingExpected.size})", style = MaterialTheme.typography.labelMedium, color = CobaltPrimary, fontWeight = FontWeight.Bold)
+                Spacer(modifier = Modifier.height(4.dp))
+                if (board.upcomingExpected.isEmpty()) {
+                    Text("No confirmed upcoming roster entries.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                } else {
+                    board.upcomingExpected.forEach { rep ->
+                        Text(
+                            text = "• ${rep.supervisorName} — ${rep.scheduledShiftName.ifBlank { rep.reportedShiftName }} (Expected)",
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
+                }
+                if (board.completed.isNotEmpty()) {
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Text("SHIFT COMPLETED (${board.completed.size})", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, fontWeight = FontWeight.Bold)
+                    Spacer(modifier = Modifier.height(4.dp))
+                    board.completed.forEach { rep ->
+                        Text(
+                            text = "• ${rep.supervisorName} — ${rep.reportedShiftName} Completed",
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
 

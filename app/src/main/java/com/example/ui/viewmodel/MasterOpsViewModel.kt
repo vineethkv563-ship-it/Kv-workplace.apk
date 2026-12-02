@@ -19,11 +19,13 @@ import com.example.data.local.DynamicLocationEntity
 import com.example.data.local.EmergencyShiftUnlockEntity
 import com.example.data.local.EmployeeEntity
 import com.example.data.local.FeedbackRequestEntity
+import com.example.data.local.FieldActivityAuditEntity
 import com.example.data.local.MovementAlertEntity
 import com.example.data.local.MovementSettingsEntity
 import com.example.data.local.OtpPurpose
 import com.example.data.local.ShiftStatus
 import com.example.data.local.StaffImportHistoryEntity
+import com.example.data.local.SupervisorShiftReportEntity
 import com.example.data.local.UserRole
 import com.example.data.repository.MasterOpsRepository
 import com.example.device.AppUpdateEvaluation
@@ -55,6 +57,8 @@ data class MasterOpsUiState(
     val staffImportHistory: List<StaffImportHistoryEntity> = emptyList(),
     val dailyShiftRosters: List<DailyShiftRosterEntity> = emptyList(),
     val feedbackRequests: List<FeedbackRequestEntity> = emptyList(),
+    val supervisorShiftReports: List<SupervisorShiftReportEntity> = emptyList(),
+    val fieldActivityAudits: List<FieldActivityAuditEntity> = emptyList(),
     val pendingMasterStaffPreview: MasterStaffImportPreview? = null,
     val pendingShareIntent: Intent? = null,
     val appUpdateEvaluation: AppUpdateEvaluation = AppUpdateEvaluation(),
@@ -113,17 +117,27 @@ class MasterOpsViewModel(
         )
     }
 
+    private val reportingBundleFlow = combine(
+        repository.supervisorShiftReportsFlow,
+        repository.fieldActivityAuditsFlow
+    ) { reports, audits ->
+        reports to audits
+    }
+
     private val portalBundleFlow = combine(
         repository.appReleasesFlow,
         repository.portalManager.staffImportHistoryFlow,
         repository.portalManager.dailyShiftRostersFlow,
-        repository.portalManager.feedbackRequestsFlow
-    ) { releases, importHistory, rosters, feedback ->
+        repository.portalManager.feedbackRequestsFlow,
+        reportingBundleFlow
+    ) { releases, importHistory, rosters, feedback, (supReports, fieldAudits) ->
         PortalBundle(
             appReleases = releases,
             staffImportHistory = importHistory,
             dailyShiftRosters = rosters,
-            feedbackRequests = feedback
+            feedbackRequests = feedback,
+            supervisorShiftReports = supReports,
+            fieldActivityAudits = fieldAudits
         )
     }
 
@@ -158,6 +172,8 @@ class MasterOpsViewModel(
             staffImportHistory = portal.staffImportHistory,
             dailyShiftRosters = portal.dailyShiftRosters,
             feedbackRequests = portal.feedbackRequests,
+            supervisorShiftReports = portal.supervisorShiftReports,
+            fieldActivityAudits = portal.fieldActivityAudits,
             pendingMasterStaffPreview = tr.pendingMasterStaffPreview,
             pendingShareIntent = tr.pendingShareIntent,
             appUpdateEvaluation = effectiveEval,
@@ -958,6 +974,61 @@ class MasterOpsViewModel(
         }
     }
 
+    fun reportSupervisorShift(
+        supervisor: EmployeeEntity,
+        selectedShift: String,
+        notes: String = ""
+    ) {
+        viewModelScope.launch {
+            transient.value = transient.value.copy(isBusy = true)
+            val res = repository.reportSupervisorShift(supervisor, selectedShift, notes = notes)
+            transient.value = transient.value.copy(
+                isBusy = false,
+                bannerMessage = res.fold(
+                    onSuccess = { "Reported On Duty – ${it.reportedShiftName}." },
+                    onFailure = { it.message ?: "Unable to submit shift report." }
+                )
+            )
+        }
+    }
+
+    fun completeSupervisorShift(
+        supervisor: EmployeeEntity,
+        reportId: String
+    ) {
+        viewModelScope.launch {
+            transient.value = transient.value.copy(isBusy = true)
+            val res = repository.completeSupervisorShift(supervisor, reportId)
+            transient.value = transient.value.copy(
+                isBusy = false,
+                bannerMessage = res.fold(
+                    onSuccess = { "Marked ${it.reportedShiftName} as Shift Completed." },
+                    onFailure = { it.message ?: "Unable to complete shift report." }
+                )
+            )
+        }
+    }
+
+    fun correctSupervisorShiftReport(
+        actor: EmployeeEntity,
+        reportId: String,
+        newStatus: String,
+        newShiftName: String,
+        reason: String
+    ) {
+        viewModelScope.launch {
+            transient.value = transient.value.copy(isBusy = true)
+            val res = repository.correctSupervisorShiftReport(actor, reportId, newStatus, newShiftName, reason)
+            transient.value = transient.value.copy(
+                isBusy = false,
+                bannerMessage = res.fold(
+                    onSuccess = { "Updated supervisor report to ${it.status}." },
+                    onFailure = { it.message ?: "Unable to correct supervisor report." }
+                )
+            )
+        }
+    }
+
     private data class ConfigBundle(
         val floors: List<DynamicFloorEntity>,
         val areas: List<DynamicAreaEntity>,
@@ -977,7 +1048,9 @@ class MasterOpsViewModel(
         val appReleases: List<AppUpdateReleaseEntity>,
         val staffImportHistory: List<StaffImportHistoryEntity>,
         val dailyShiftRosters: List<DailyShiftRosterEntity>,
-        val feedbackRequests: List<FeedbackRequestEntity>
+        val feedbackRequests: List<FeedbackRequestEntity>,
+        val supervisorShiftReports: List<SupervisorShiftReportEntity>,
+        val fieldActivityAudits: List<FieldActivityAuditEntity>
     )
 
     class Factory(

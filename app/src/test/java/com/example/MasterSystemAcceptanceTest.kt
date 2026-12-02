@@ -710,7 +710,7 @@ class MasterSystemAcceptanceTest {
         val allEmployees = db.officeOsDao().getAllEmployeesSnapshot()
         val deployments = db.officeOsDao().getAllSupervisorsSnapshot()
 
-        // 1. Ladies Staff on Morning Shift -> #1 Morning Shift Mobile, #2 On-Duty Ladies Supervisor ONLY (never Gents)
+        // 1. Ladies Staff on Morning Shift -> Priority 1 = ALL Shift Mobiles (#1 Morning Shift Mobile), Priority 2 = On-Duty Female Supervisor first, then alternatives
         val ladiesMorning = portal.resolveShiftWiseCallingPriority(
             staff = ladiesStaff,
             allEmployees = allEmployees,
@@ -718,17 +718,19 @@ class MasterSystemAcceptanceTest {
         )
         assertEquals("Morning Shift", ladiesMorning.currentShiftBucket)
         assertEquals(com.example.data.local.StaffGender.FEMALE, ladiesMorning.staffGender)
-        assertEquals(2, ladiesMorning.contacts.size)
         assertEquals(1, ladiesMorning.contacts[0].priorityOrder)
         assertEquals(com.example.data.local.ShiftContactType.SHIFT_MOBILE, ladiesMorning.contacts[0].contactType)
         assertEquals("+91 9876500100", ladiesMorning.contacts[0].phoneNumber)
-        assertEquals(2, ladiesMorning.contacts[1].priorityOrder)
-        assertEquals(com.example.data.local.ShiftContactType.SUPERVISOR, ladiesMorning.contacts[1].contactType)
-        assertEquals(com.example.data.local.StaffGender.FEMALE, ladiesMorning.contacts[1].genderScope)
-        assertTrue(ladiesMorning.contacts[1].fullName.contains("Meera Krishnan"))
-        assertTrue(ladiesMorning.contacts.none { it.fullName.contains("Rajesh Verma") })
+        val ladiesMorningShiftMobiles = ladiesMorning.contacts.takeWhile { it.contactType == com.example.data.local.ShiftContactType.SHIFT_MOBILE }
+        val ladiesMorningSupervisors = ladiesMorning.contacts.drop(ladiesMorningShiftMobiles.size)
+        assertTrue("All Shift Mobiles must appear before individual supervisors", ladiesMorningSupervisors.all { it.contactType == com.example.data.local.ShiftContactType.SUPERVISOR })
+        assertEquals(com.example.data.local.StaffGender.FEMALE, ladiesMorningSupervisors.first().genderScope)
+        assertTrue(ladiesMorningSupervisors.first().fullName.contains("Meera Krishnan"))
+        val rajeshIdxForLadies = ladiesMorningSupervisors.indexOfFirst { it.fullName.contains("Rajesh Verma") }
+        val meeraIdxForLadies = ladiesMorningSupervisors.indexOfFirst { it.fullName.contains("Meera Krishnan") }
+        assertTrue("Female supervisor must appear before alternative male supervisors", meeraIdxForLadies in 0 until rajeshIdxForLadies)
 
-        // 2. Gents Staff on Morning Shift -> #1 Morning Shift Mobile, #2 On-Duty Gents Supervisor ONLY (never Ladies)
+        // 2. Gents Staff on Morning Shift -> Priority 1 = ALL Shift Mobiles (#1 Morning Shift Mobile), Priority 2 = On-Duty Male Supervisor first, then alternatives
         val gentsMorning = portal.resolveShiftWiseCallingPriority(
             staff = gentsStaff,
             allEmployees = allEmployees,
@@ -736,15 +738,16 @@ class MasterSystemAcceptanceTest {
         )
         assertEquals("Morning Shift", gentsMorning.currentShiftBucket)
         assertEquals(com.example.data.local.StaffGender.MALE, gentsMorning.staffGender)
-        assertEquals(2, gentsMorning.contacts.size)
         assertEquals(1, gentsMorning.contacts[0].priorityOrder)
         assertEquals("+91 9876500100", gentsMorning.contacts[0].phoneNumber)
-        assertEquals(2, gentsMorning.contacts[1].priorityOrder)
-        assertEquals(com.example.data.local.StaffGender.MALE, gentsMorning.contacts[1].genderScope)
-        assertTrue(gentsMorning.contacts[1].fullName.contains("Rajesh Verma"))
-        assertTrue(gentsMorning.contacts.none { it.fullName.contains("Meera Krishnan") })
+        val gentsMorningSupervisors = gentsMorning.contacts.dropWhile { it.contactType == com.example.data.local.ShiftContactType.SHIFT_MOBILE }
+        assertEquals(com.example.data.local.StaffGender.MALE, gentsMorningSupervisors.first().genderScope)
+        assertTrue(gentsMorningSupervisors.first().fullName.contains("Rajesh Verma"))
+        val meeraIdxForGents = gentsMorningSupervisors.indexOfFirst { it.fullName.contains("Meera Krishnan") }
+        val rajeshIdxForGents = gentsMorningSupervisors.indexOfFirst { it.fullName.contains("Rajesh Verma") }
+        assertTrue("Male supervisor must appear before alternative female supervisors", rajeshIdxForGents in 0 until meeraIdxForGents)
 
-        // 3. Reassign Ladies & Gents staff to Night Shift via Daily Shift Roster -> switches both Shift Mobile and Supervisor!
+        // 3. Reassign Ladies & Gents staff to Night Shift via Daily Shift Roster -> switches both Shift Mobile #1 and Priority-2 Supervisor!
         val today = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).format(java.util.Date())
         portal.upsertDailyShiftRoster(
             actor = supervisor,
@@ -789,15 +792,19 @@ class MasterSystemAcceptanceTest {
         )
 
         assertEquals("Night Shift", ladiesNight.currentShiftBucket)
-        assertEquals("+91 9876500300", ladiesNight.contacts[0].phoneNumber) // Night Shift Mobile
-        assertTrue(ladiesNight.contacts[1].fullName.contains("Shalini Rao")) // Night Ladies Supervisor
-        assertEquals(com.example.data.local.StaffGender.FEMALE, ladiesNight.contacts[1].genderScope)
+        assertEquals("+91 9876500300", ladiesNight.contacts[0].phoneNumber) // Night Shift Mobile first
+        val ladiesNightSupervisors = ladiesNight.contacts.dropWhile { it.contactType == com.example.data.local.ShiftContactType.SHIFT_MOBILE }
+        assertTrue(ladiesNightSupervisors.first().fullName.contains("Shalini Rao")) // Night Ladies Supervisor first
+        assertEquals(com.example.data.local.StaffGender.FEMALE, ladiesNightSupervisors.first().genderScope)
 
         assertEquals("Night Shift", gentsNight.currentShiftBucket)
-        assertEquals("+91 9876500300", gentsNight.contacts[0].phoneNumber) // Night Shift Mobile
-        assertTrue(gentsNight.contacts[1].fullName.contains("Vikram Singh")) // Night Gents Supervisor
-        assertEquals(com.example.data.local.StaffGender.MALE, gentsNight.contacts[1].genderScope)
-        assertTrue(gentsNight.contacts.none { it.fullName.contains("Shalini Rao") })
+        assertEquals("+91 9876500300", gentsNight.contacts[0].phoneNumber) // Night Shift Mobile first
+        val gentsNightSupervisors = gentsNight.contacts.dropWhile { it.contactType == com.example.data.local.ShiftContactType.SHIFT_MOBILE }
+        assertTrue(gentsNightSupervisors.first().fullName.contains("Vikram Singh")) // Night Gents Supervisor first
+        assertEquals(com.example.data.local.StaffGender.MALE, gentsNightSupervisors.first().genderScope)
+        val shaliniIdxForGentsNight = gentsNightSupervisors.indexOfFirst { it.fullName.contains("Shalini Rao") }
+        val vikramIdxForGentsNight = gentsNightSupervisors.indexOfFirst { it.fullName.contains("Vikram Singh") }
+        assertTrue("Male supervisor must appear before alternative female supervisors on Night Shift", vikramIdxForGentsNight in 0 until shaliniIdxForGentsNight)
     }
 
     @Test

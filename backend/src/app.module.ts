@@ -8,6 +8,7 @@ import { MasterStaffRosterFeedbackController } from './master-staff-roster-feedb
 import { EnterprisePortalController } from './enterprise-portal.controller';
 import { CompanyTenantController } from './company-tenant.controller';
 import { PlatformUpgradeController } from './platform-upgrade.controller';
+import { CentralEcosystemController } from './central-ecosystem.controller';
 
 @Module({
   controllers: [
@@ -19,6 +20,7 @@ import { PlatformUpgradeController } from './platform-upgrade.controller';
     EnterprisePortalController,
     CompanyTenantController,
     PlatformUpgradeController,
+    CentralEcosystemController,
   ],
   providers: [SlaAndMovementMonitorService],
 })

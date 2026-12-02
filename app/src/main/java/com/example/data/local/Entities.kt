@@ -156,7 +156,10 @@ data class SupervisorDeploymentEntity(
     val updatedAt: Long = System.currentTimeMillis(),
     val contactType: String = ShiftContactType.SUPERVISOR,
     val supervisorGender: String = StaffGender.MALE,
-    val shiftName: String = "Morning Shift"
+    val shiftName: String = "Morning Shift",
+    val companyId: String = "comp-carelon",
+    val priorityOrder: Int = 1,
+    val operationalPurpose: String = "Primary Shift Operations"
 )
 
 @Entity(
@@ -345,7 +348,11 @@ data class GeofenceSiteEntity(
     val longitude: Double,
     val radiusMeters: Double,
     val isActive: Boolean = true,
-    val updatedAt: Long = System.currentTimeMillis()
+    val updatedAt: Long = System.currentTimeMillis(),
+    val companyId: String = "comp-carelon",
+    val maxAccuracyMeters: Float = 120f,
+    val blockMockLocations: Boolean = true,
+    val enforceOnShiftLogin: Boolean = true
 )
 
 @Entity(
