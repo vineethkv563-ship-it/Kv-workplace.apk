@@ -797,24 +797,58 @@ export class CentralEcosystemController {
       );
     }
 
-    const inserted = await pool.query(
-      `INSERT INTO supervisor_shift_reports
-         (company_id, supervisor_id, supervisor_code, supervisor_name, supervisor_gender, phone_number,
-          shift_date, shift_name, status, confirmed_schedule, reported_at, remarks)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'ON_DUTY', TRUE, NOW(), $9)
-       RETURNING *`,
-      [
-        scopedCompanyId,
-        supervisorId,
-        supervisorCode,
-        supervisorName,
-        supervisorGender,
-        (body.phoneNumber || '').trim(),
-        shiftDate,
-        shiftName,
-        (body.remarks || '').trim(),
-      ],
+    // If supervisor already has a scheduled NOT_REPORTED row for today, promote it cleanly to ON_DUTY
+    // so the Live Duty Board never displays the same supervisor in both On Duty and Upcoming Expected.
+    const existingScheduled = await pool.query(
+      `SELECT id FROM supervisor_shift_reports
+        WHERE company_id = $1 AND supervisor_id = $2 AND shift_date = $3 AND status = 'NOT_REPORTED'
+        ORDER BY updated_at DESC
+        LIMIT 1`,
+      [scopedCompanyId, supervisorId, shiftDate],
     );
+
+    const inserted =
+      (existingScheduled.rowCount || 0) > 0
+        ? await pool.query(
+            `UPDATE supervisor_shift_reports
+                SET shift_name = $1,
+                    supervisor_name = $2,
+                    supervisor_gender = $3,
+                    phone_number = CASE WHEN $4 <> '' THEN $4 ELSE phone_number END,
+                    status = 'ON_DUTY',
+                    confirmed_schedule = TRUE,
+                    reported_at = NOW(),
+                    remarks = $5,
+                    updated_at = NOW()
+              WHERE id = $6
+              RETURNING *`,
+            [
+              shiftName,
+              supervisorName,
+              supervisorGender,
+              (body.phoneNumber || '').trim(),
+              (body.remarks || '').trim(),
+              existingScheduled.rows[0].id,
+            ],
+          )
+        : await pool.query(
+            `INSERT INTO supervisor_shift_reports
+               (company_id, supervisor_id, supervisor_code, supervisor_name, supervisor_gender, phone_number,
+                shift_date, shift_name, status, confirmed_schedule, reported_at, remarks)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'ON_DUTY', TRUE, NOW(), $9)
+             RETURNING *`,
+            [
+              scopedCompanyId,
+              supervisorId,
+              supervisorCode,
+              supervisorName,
+              supervisorGender,
+              (body.phoneNumber || '').trim(),
+              shiftDate,
+              shiftName,
+              (body.remarks || '').trim(),
+            ],
+          );
     await logFieldAudit(
       claims,
       scopedCompanyId,

@@ -1006,9 +1006,15 @@ class OfficeOsRepository(
         val allSites = dao.observeGeofenceSites()
         val activeSite = dao.getActiveGeofenceSite()
         val companySites = allSites.firstOrNull().orEmpty()
+        val normalizedCompanyId = companyId.trim()
+        if (normalizedCompanyId.isBlank()) {
+            return@withContext activeSite
+        }
         companySites.firstOrNull {
-            it.isActive && it.companyId.equals(companyId, ignoreCase = true)
-        } ?: activeSite
+            it.isActive && it.companyId.equals(normalizedCompanyId, ignoreCase = true)
+        } ?: activeSite?.takeIf {
+            it.companyId.isBlank() || it.companyId.equals(normalizedCompanyId, ignoreCase = true)
+        }
     }
 
     /**

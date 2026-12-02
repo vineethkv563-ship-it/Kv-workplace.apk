@@ -196,7 +196,7 @@ open class LocationEngine(private val context: Context) {
         }
         if (coord.accuracyMeters <= 0f || coord.accuracyMeters > site.maxAccuracyMeters) {
             return CampusValidationOutcome.Blocked(
-                reasonCode = "INACCURATE_GPS",
+                reasonCode = "GPS_INACCURATE",
                 message = "GPS reading is too inaccurate (${coord.accuracyMeters.toInt()}m; required <= ${site.maxAccuracyMeters.toInt()}m). Move to an open area inside campus and retry."
             )
         }
