@@ -6,11 +6,26 @@
    - **Staff & Supervisor App**: Admin-provided Employee ID + Registered Mobile Number + 6-digit OTP login, separate two-step OTP Application Logout (preserving active shifts), 9-hour Shift Logout enforcement + Admin Emergency Shift Unlock, 4-step dynamic Complaint Reporting (`CMP-xxxx`), strict floor-wise complaint isolation, atomic `WORK IN PROGRESS` claim locking, 5-min start & 15-min completion SLA monitoring, mandatory camera completion photos, dedicated read-only **FLOOR STAFF DETAILS**, **STAFF MOVEMENT ALERTS**, and audible push notifications with deep links.
    - **Controlled BYOD Work Launcher (`WorkLauncherActivity`)**: Permanent default home launcher with approved work apps allowlist and atomic shift logout.
 2. **Central Backend (`/backend`)** — NestJS + PostgreSQL (`pg` parameterized queries) + `scrypt` salted password hashing + HMAC-SHA256 OTP challenges + 15-second independent SLA & Movement Alert background monitor + Twilio/Webhook SMS + FCM audible push dispatch + magic-byte validated confined photo storage.
-3. **Separate Admin Web Portal (`/admin-dashboard`)** — Responsive Next.js 15 + React 19 + Tailwind CSS sidebar application connected directly to the central backend APIs (Overview KPIs + floor charts + CSV exports, Staff Management, Dynamic Floors/Areas/Locations/Categories, Floor Staff Assignment + History, Active Shifts & Emergency Shift Unlock + Audit, Complaint Management + Reassignment + Photos, Movement Monitoring Settings & Alerts).
+3. **Backend Command Web Portal (`/admin-dashboard`)** — Production Next.js 15 + React 19 + Tailwind CSS web application supporting **two operational modes**:
+   - **Live Cloud Sync Mode (Google Sign-In, zero server required)**: Connects directly via Firebase Web SDK to the exact same centralized Firestore database (`ai-studio-android-kvworkpl-9e587ff8-d3bd-42df-a9d4-41ee5337cbf9`) used by all Android phones. Provides real-time CRUD for Supervisors & Official Shift Mobiles, Company-Isolated Duty/Festival Mode & Theme, Campus Geofence, Searchable Staff Directory (+ CSV export), and Multi-Company Workspace & Admin Role Management.
+   - **Central SQL Server Mode (Admin ID + Password)**: Connects to the self-hosted NestJS + PostgreSQL backend (`/backend`) for full enterprise modules (Overview KPIs + floor charts + CSV exports, Master Staff Excel import, Dynamic Floors/Areas/Locations, Floor Assignments, Active Shifts & Emergency Unlocks, Complaints & SLA, Movement Alerts, AI Assistant).
 4. **PostgreSQL Migrations (`/database/migrations`)**:
    - `004_master_staff_complaint_movement_system.sql` provisions all master tables, indexes, and initial dynamic Floor -> Area -> Location defaults (Ground Floor through 7th Floor).
 
-## Required Server Environment Variables
+## Quick Start: Live Firebase Cloud Backend Website (Syncs with Android Phones)
+
+1. Copy `/admin-dashboard/.env.example` to `/admin-dashboard/.env.local`.
+2. In Firebase Console (`gen-lang-client-0666566703`) → **Project Settings → Your apps → Add Web App**, copy `apiKey` and `appId` into `NEXT_PUBLIC_FIREBASE_API_KEY` and `NEXT_PUBLIC_FIREBASE_APP_ID` inside `admin-dashboard/.env.local`.
+3. Ensure your web hosting domain (and `localhost` for local testing) is listed under **Firebase Console → Authentication → Settings → Authorized domains**.
+4. Install and start the backend website:
+
+```bash
+cd admin-dashboard && npm install && npm run build && npm run start
+```
+
+Open `http://localhost:3000`, click **Sign In with Google**, and sign in with the Super Admin Google account (or an authorized Company Admin account). Any edits to Supervisors, Shift Mobiles, Themes, Geofences, or Staff Directory appear immediately on all synced Android devices.
+
+## Required Server Environment Variables (Optional Self-Hosted PostgreSQL Mode)
 
 Copy `/backend/.env.example` to `/backend/.env` on your server and configure:
 - `DATABASE_URL` — PostgreSQL connection string
@@ -21,9 +36,9 @@ Copy `/backend/.env.example` to `/backend/.env` on your server and configure:
 - `SMS_PROVIDER` (`webhook` or `twilio`) + provider credentials for live OTP SMS delivery
 - `FCM_SERVICE_ACCOUNT_JSON` (or `FCM_SERVER_KEY`) for live Android push notifications with sound
 
-> Never commit `.env` files or secrets to version control.
+> Never commit `.env` or `.env.local` files or secrets to version control.
 
-## Running Backend & Admin Web Portal
+## Running Self-Hosted NestJS Backend & Admin Web Portal
 
 ```bash
 # 1. Apply PostgreSQL migration
@@ -32,7 +47,7 @@ psql "$DATABASE_URL" -f database/migrations/004_master_staff_complaint_movement_
 # 2. Start Central NestJS Backend (default port 4000)
 cd backend && npm install && npm run build && npm run start:prod
 
-# 3. Start Separate Admin Web Portal (default port 3000)
+# 3. Start Backend Web Portal (default port 3000)
 cd admin-dashboard && npm install && NEXT_PUBLIC_API_URL=http://localhost:4000 npm run build && npm run start
 ```
 

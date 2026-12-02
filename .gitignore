@@ -15,5 +15,10 @@
 .cxx
 local.properties
 .env
+.env.local
+.env.*.local
+node_modules/
+admin-dashboard/.next/
+backend/dist/
 debug.keystore
 *-debug.log

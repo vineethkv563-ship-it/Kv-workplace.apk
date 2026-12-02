@@ -23,6 +23,15 @@ import {
 } from './AdminEnterprisePortalPanels';
 import { AdminOrgManagementPanel } from './AdminOrgManagementPanel';
 import { AdminCentralEcosystemPanel } from './AdminCentralEcosystemPanels';
+import { onAuthStateChanged, User } from 'firebase/auth';
+import {
+  DEFAULT_FIRESTORE_DATABASE_ID,
+  getFirebaseMissingEnvKeys,
+  getFirebaseServices,
+  isFirebaseWebConfigured,
+  signInWithGooglePopup,
+} from './firebaseClient';
+import { FirebaseCloudAdminPortal } from './FirebaseCloudAdminPortal';
 
 type AdminSection =
   | 'OVERVIEW'
@@ -261,6 +270,13 @@ function downloadCsv(filename: string, headers: string[], rows: Array<Array<stri
 }
 
 export default function MasterAdminPortalPage() {
+  // Dual-mode backend connection: Live Firebase Cloud Sync (default) or Self-Hosted NestJS/PostgreSQL Server
+  const [authMode, setAuthMode] = useState<'CLOUD' | 'SERVER'>('CLOUD');
+  const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
+  const [firebaseAuthChecked, setFirebaseAuthChecked] = useState(false);
+  const [cloudSignInBusy, setCloudSignInBusy] = useState(false);
+  const [cloudAuthError, setCloudAuthError] = useState<string | null>(null);
+
   // Auth state held strictly in memory (never localStorage)
   const [adminId, setAdminId] = useState('admin');
   const [password, setPassword] = useState('');
@@ -392,12 +408,39 @@ export default function MasterAdminPortalPage() {
   }
 
   useEffect(() => {
+    const services = getFirebaseServices();
+    if (!services) {
+      setFirebaseAuthChecked(true);
+      return;
+    }
+    const unsubscribe = onAuthStateChanged(services.auth, (u) => {
+      setFirebaseUser(u);
+      setFirebaseAuthChecked(true);
+    });
+    return () => unsubscribe();
+  }, []);
+
+  useEffect(() => {
     if (!token) return;
     const id = setInterval(() => {
       void refreshAll(token);
     }, 20_000);
     return () => clearInterval(id);
   }, [token]);
+
+  async function handleGoogleCloudSignIn() {
+    setCloudAuthError(null);
+    setCloudSignInBusy(true);
+    try {
+      const signedInUser = await signInWithGooglePopup();
+      setFirebaseUser(signedInUser);
+      setAuthMode('CLOUD');
+    } catch (err) {
+      setCloudAuthError((err as Error).message || 'Google Sign-In failed.');
+    } finally {
+      setCloudSignInBusy(false);
+    }
+  }
 
   async function handleAdminLogin(e: React.FormEvent) {
     e.preventDefault();
@@ -658,43 +701,130 @@ export default function MasterAdminPortalPage() {
     return Array.from(map.entries());
   }, [floors, complaints]);
 
+  if (authMode === 'CLOUD' && firebaseUser) {
+    return (
+      <FirebaseCloudAdminPortal
+        user={firebaseUser}
+        onSignedOut={() => setFirebaseUser(null)}
+        onSwitchToServerMode={() => setAuthMode('SERVER')}
+      />
+    );
+  }
+
   if (!token) {
+    const firebaseReady = isFirebaseWebConfigured();
+    const missingEnvKeys = getFirebaseMissingEnvKeys();
+
     return (
       <main className="min-h-screen bg-slate-950 text-slate-100 flex items-center justify-center p-6">
-        <form
-          onSubmit={handleAdminLogin}
-          className="w-full max-w-md bg-slate-900 border border-slate-800 rounded-2xl p-8 space-y-5 shadow-2xl"
-        >
+        <div className="w-full max-w-lg bg-slate-900 border border-slate-800 rounded-2xl p-8 space-y-6 shadow-2xl">
           <div>
-            <p className="text-xs font-mono tracking-widest text-blue-400">KV WORKPLACE OPERATIONS</p>
+            <p className="text-xs font-mono tracking-widest text-blue-400">
+              KV WORKPLACE OPERATIONS • BACKEND WEBSITE
+            </p>
             <h1 className="text-2xl font-bold mt-1">Admin Command Web Portal</h1>
             <p className="text-sm text-slate-400 mt-1">
-              Sign in with Administrator ID and Password to manage staff, shifts, dynamic floors, complaints, and movement alerts.
+              Manage live multi-phone Firestore sync across all Android devices or connect to your self-hosted Central SQL Server.
             </p>
           </div>
-          <input
-            className="w-full rounded-xl bg-slate-950 border border-slate-700 px-4 py-3 text-sm"
-            placeholder="Admin ID (e.g. admin)"
-            value={adminId}
-            onChange={(e) => setAdminId(e.target.value)}
-            required
-          />
-          <input
-            type="password"
-            className="w-full rounded-xl bg-slate-950 border border-slate-700 px-4 py-3 text-sm"
-            placeholder="Administrator Password"
-            value={password}
-            onChange={(e) => setPassword(e.target.value)}
-            required
-          />
-          {authError && <p className="text-sm text-rose-400">{authError}</p>}
-          <button
-            type="submit"
-            className="w-full rounded-xl bg-blue-600 hover:bg-blue-500 py-3 font-semibold text-sm transition"
-          >
-            Sign In to Admin Portal
-          </button>
-        </form>
+
+          <div className="grid grid-cols-2 gap-2 p-1 rounded-xl bg-slate-950 border border-slate-800">
+            <button
+              type="button"
+              onClick={() => setAuthMode('CLOUD')}
+              className={`rounded-lg py-2.5 px-3 text-xs font-semibold transition ${
+                authMode === 'CLOUD'
+                  ? 'bg-blue-600 text-white shadow'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              Live Cloud Sync (Google)
+            </button>
+            <button
+              type="button"
+              onClick={() => setAuthMode('SERVER')}
+              className={`rounded-lg py-2.5 px-3 text-xs font-semibold transition ${
+                authMode === 'SERVER'
+                  ? 'bg-blue-600 text-white shadow'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              Central SQL Server
+            </button>
+          </div>
+
+          {authMode === 'CLOUD' ? (
+            <div className="space-y-4">
+              <div className="rounded-xl bg-slate-950 border border-slate-800 p-4 space-y-2 text-xs text-slate-300">
+                <p className="font-semibold text-blue-300">Direct Real-Time Sync With Android Phones</p>
+                <p>
+                  Sign in with Google to update Supervisors, Official Shift Mobiles, Company Festival Themes, Campus Geofence, Staff Directory, and Company Admin roles in real time.
+                </p>
+                <p className="font-mono text-[11px] text-slate-400 break-all">
+                  Database: {DEFAULT_FIRESTORE_DATABASE_ID}
+                </p>
+              </div>
+
+              {!firebaseReady ? (
+                <div className="rounded-xl bg-amber-950/50 border border-amber-500/40 p-4 space-y-2 text-xs text-amber-200">
+                  <p className="font-semibold">Firebase Web App Configuration Required</p>
+                  <p>
+                    Copy <code className="font-mono text-amber-100">admin-dashboard/.env.example</code> to{' '}
+                    <code className="font-mono text-amber-100">admin-dashboard/.env.local</code> and add your Firebase Web App credentials:
+                  </p>
+                  <ul className="list-disc pl-5 font-mono text-[11px] space-y-1 text-amber-100">
+                    {missingEnvKeys.map((key) => (
+                      <li key={key}>{key}</li>
+                    ))}
+                  </ul>
+                  <p className="text-amber-200/80">
+                    Get these from Firebase Console → Project Settings → Your apps → Web app, then restart the web server.
+                  </p>
+                </div>
+              ) : (
+                <>
+                  {cloudAuthError && <p className="text-sm text-rose-400">{cloudAuthError}</p>}
+                  <button
+                    type="button"
+                    disabled={cloudSignInBusy || !firebaseAuthChecked}
+                    onClick={handleGoogleCloudSignIn}
+                    className="w-full rounded-xl bg-blue-600 hover:bg-blue-500 disabled:opacity-60 py-3 px-4 font-semibold text-sm transition flex items-center justify-center gap-2"
+                  >
+                    {cloudSignInBusy ? 'Signing in with Google...' : 'Sign In with Google (Live Cloud Admin)'}
+                  </button>
+                </>
+              )}
+            </div>
+          ) : (
+            <form onSubmit={handleAdminLogin} className="space-y-4">
+              <input
+                className="w-full rounded-xl bg-slate-950 border border-slate-700 px-4 py-3 text-sm"
+                placeholder="Admin ID (e.g. admin)"
+                value={adminId}
+                onChange={(e) => setAdminId(e.target.value)}
+                required
+              />
+              <input
+                type="password"
+                className="w-full rounded-xl bg-slate-950 border border-slate-700 px-4 py-3 text-sm"
+                placeholder="Administrator Password"
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                required
+              />
+              {authError && <p className="text-sm text-rose-400">{authError}</p>}
+              <button
+                type="submit"
+                className="w-full rounded-xl bg-blue-600 hover:bg-blue-500 py-3 font-semibold text-sm transition"
+              >
+                Sign In to Central SQL Server
+              </button>
+              <p className="text-[11px] text-slate-500 font-mono break-all">
+                API Endpoint: {API_URL}
+              </p>
+            </form>
+          )}
+        </div>
       </main>
     );
   }
@@ -801,6 +931,12 @@ export default function MasterAdminPortalPage() {
           )}
 
           <div className="pt-3 border-t border-slate-800 space-y-2">
+            <button
+              onClick={() => setAuthMode('CLOUD')}
+              className="w-full rounded-xl bg-indigo-600/90 hover:bg-indigo-500 px-3.5 py-2 text-xs font-semibold text-white"
+            >
+              Switch to Live Cloud Sync
+            </button>
             <button
               onClick={() => token && refreshAll(token)}
               className="w-full rounded-xl bg-slate-800 hover:bg-slate-700 px-3.5 py-2 text-xs font-semibold"
