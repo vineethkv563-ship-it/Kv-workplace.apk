@@ -113,11 +113,22 @@ fun AdminMasterStaffExcelScreen(
         if (uri != null) masterOpsViewModel.previewMasterStaffImportFromUri(admin, uri)
     }
 
-    val activeStaffCount = remember(officeState.allEmployees) {
-        officeState.allEmployees.count { it.role != UserRole.ADMIN && it.isActive }
+    val isSuperAdmin = admin.role == UserRole.ADMIN &&
+        (admin.isSuperAdmin || admin.employeeCode.equals("admin", ignoreCase = true))
+    val scopedStaff = remember(officeState.allEmployees, isSuperAdmin, admin.companyId, admin.companyName) {
+        officeState.allEmployees.filter { emp ->
+            emp.role != UserRole.ADMIN && (
+                isSuperAdmin ||
+                    (admin.companyId.isNotBlank() && emp.companyId == admin.companyId) ||
+                    emp.companyName.equals(admin.companyName, ignoreCase = true)
+                )
+        }
     }
-    val inactiveStaffCount = remember(officeState.allEmployees) {
-        officeState.allEmployees.count { it.role != UserRole.ADMIN && !it.isActive }
+    val activeStaffCount = remember(scopedStaff) {
+        scopedStaff.count { it.isActive }
+    }
+    val inactiveStaffCount = remember(scopedStaff) {
+        scopedStaff.count { !it.isActive }
     }
     val preview = masterState.pendingMasterStaffPreview
 
@@ -495,8 +506,16 @@ fun AdminShiftRosterMonitorScreen(
     modifier: Modifier = Modifier
 ) {
     BackHandler(onBack = onBack)
-    val supervisors = remember(officeState.allEmployees) {
-        officeState.allEmployees.filter { it.role == UserRole.SUPERVISOR && it.isActive }
+    val isSuperAdmin = admin.role == UserRole.ADMIN &&
+        (admin.isSuperAdmin || admin.employeeCode.equals("admin", ignoreCase = true))
+    val supervisors = remember(officeState.allEmployees, isSuperAdmin, admin.companyId, admin.companyName) {
+        officeState.allEmployees.filter { emp ->
+            emp.role == UserRole.SUPERVISOR && emp.isActive && (
+                isSuperAdmin ||
+                    (admin.companyId.isNotBlank() && emp.companyId == admin.companyId) ||
+                    emp.companyName.equals(admin.companyName, ignoreCase = true)
+                )
+        }
     }
 
     LazyColumn(

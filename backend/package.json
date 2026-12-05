@@ -1,11 +1,12 @@
 {
   "name": "office-os-backend",
-  "version": "1.0.0",
+  "version": "1.2.0",
   "private": true,
   "scripts": {
     "build": "nest build",
     "start": "node dist/main.js",
-    "start:dev": "nest start --watch"
+    "start:dev": "nest start --watch",
+    "test": "node --test test/security-and-audit.test.mjs"
   },
   "dependencies": {
     "@nestjs/common": "^11.0.0",

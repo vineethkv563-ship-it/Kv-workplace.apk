@@ -22,6 +22,7 @@ import com.example.device.BootRecoveryReceiver
 import com.example.device.CallDurationMonitor
 import com.example.device.ExcelReportExporter
 import com.example.device.HousekeepingPdfExporter
+import com.example.device.KioskLauncherController
 import com.example.device.KvDevicePolicyController
 import com.example.device.LocationEngine
 import com.example.device.WorkAppLauncher
@@ -176,11 +177,27 @@ class OfficeOsVerificationTest {
         )
 
         val homeIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
-        val homeResolves = pm.queryIntentActivities(homeIntent, PackageManager.MATCH_DEFAULT_ONLY)
-        assertTrue(
-            "WorkLauncherActivity must resolve CATEGORY_HOME intents",
-            homeResolves.any { it.activityInfo.name == WorkLauncherActivity::class.java.name }
+
+        // When logged out, WorkHomeAlias is disabled so personal home launcher remains active
+        KioskLauncherController.disableHomeLauncherComponent(context)
+        val homeResolvesWhenLoggedOut = pm.queryIntentActivities(homeIntent, PackageManager.MATCH_DEFAULT_ONLY)
+        assertFalse(
+            "WorkHomeAlias must not intercept CATEGORY_HOME while logged out",
+            homeResolvesWhenLoggedOut.any { it.activityInfo.name == KioskLauncherController.WORK_HOME_ALIAS_CLASS_NAME }
         )
+        assertTrue(
+            "WorkLauncherActivity itself must remain enabled even when home alias is disabled",
+            pm.getComponentEnabledSetting(launcherComp) != PackageManager.COMPONENT_ENABLED_STATE_DISABLED
+        )
+
+        // When Staff Mode activates, WorkHomeAlias is enabled and resolves CATEGORY_HOME
+        KioskLauncherController.enableHomeLauncherComponent(context)
+        val homeResolvesWhenActive = pm.queryIntentActivities(homeIntent, PackageManager.MATCH_DEFAULT_ONLY)
+        val aliasResolve = homeResolvesWhenActive.firstOrNull {
+            it.activityInfo.name == KioskLauncherController.WORK_HOME_ALIAS_CLASS_NAME
+        }
+        assertNotNull("WorkHomeAlias must resolve CATEGORY_HOME intents during active Staff Mode", aliasResolve)
+        assertEquals(WorkLauncherActivity::class.java.name, aliasResolve?.activityInfo?.targetActivity)
 
         val bootComp = ComponentName(context, BootRecoveryReceiver::class.java)
         val receiverInfo = pm.getReceiverInfo(bootComp, PackageManager.GET_META_DATA)

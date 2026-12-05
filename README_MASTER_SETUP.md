@@ -38,31 +38,59 @@ Copy `/backend/.env.example` to `/backend/.env` on your server and configure:
 
 > Never commit `.env` or `.env.local` files or secrets to version control.
 
-## Running Self-Hosted NestJS Backend & Admin Web Portal
+## Running Self-Hosted NestJS Backend & Admin Web Portal (`v1.2.0`)
 
 ```bash
-# 1. Apply PostgreSQL migration
-psql "$DATABASE_URL" -f database/migrations/004_master_staff_complaint_movement_system.sql
+# 1. Verify and apply all 15 ordered PostgreSQL migrations (000 through 013)
+node database/migrate.js --verify-only
+DATABASE_URL="postgres://<user>:<pass>@<host>:5432/kv_workplace?sslmode=require" node database/migrate.js
 
-# 2. Start Central NestJS Backend (default port 4000)
-cd backend && npm install && npm run build && npm run start:prod
+# 2. Build, test, and start Central NestJS Backend (default port 4000)
+npm --prefix backend ci
+npm --prefix backend run build
+npm --prefix backend test
+npm --prefix backend run start
 
-# 3. Start Backend Web Portal (default port 3000)
-cd admin-dashboard && npm install && NEXT_PUBLIC_API_URL=http://localhost:4000 npm run build && npm run start
+# 3. Typecheck, build, and start Admin Web Portal (default port 3000)
+npm --prefix admin-dashboard ci
+npm --prefix admin-dashboard run typecheck
+NODE_ENV=production NEXT_PUBLIC_API_URL=https://api.yourcompany.com npm --prefix admin-dashboard run build
+npm --prefix admin-dashboard run start
 ```
 
 ## Key Central Backend Endpoints
 
-- **Auth & Sessions**: `POST /api/v1/auth/otp/request`, `POST /api/v1/auth/otp/verify`, `POST /api/v1/auth/logout/otp/request`, `POST /api/v1/auth/logout/otp/verify`, `POST /api/v1/auth/admin/login`, `GET /api/v1/time`
+- **Auth & Sessions**: `POST /api/v1/auth/otp/request`, `POST /api/v1/auth/otp/verify`, `POST /api/v1/auth/logout/otp/request`, `POST /api/v1/auth/logout/otp/verify`, `POST /api/v1/auth/logout`, `POST /api/v1/auth/refresh`, `POST /api/v1/auth/admin/login`, `GET /api/v1/time`
 - **Shifts & 9-Hour Lock**: `POST /api/v1/shifts/login`, `POST /api/v1/shifts/logout`, `GET /api/v1/shifts/current`, `POST /api/v1/admin/shifts/:shiftId/emergency-unlock`, `GET /api/v1/admin/emergency-unlocks`
 - **Dynamic Floors / Areas / Locations / Categories**: `GET/POST/PATCH /api/v1/config/floors`, `/areas`, `/locations`, `/categories`
-- **Floor Staff Details & Admin Assignment**: `GET /api/v1/supervisor/floor-staff` (read-only), `GET/POST /api/v1/admin/floor-assignments`, `GET /api/v1/admin/assignment-history`
+- **Floor Staff Details & Admin Assignment**: `GET /api/v1/supervisor/floor-staff` (tenant-scoped with per-floor active headcount summaries), `GET/POST /api/v1/admin/floor-assignments`, `GET /api/v1/admin/assignment-history`
 - **Floor-Wise Complaints & SLA**: `POST /api/v1/complaints`, `GET /api/v1/complaints`, `POST /api/v1/complaints/:id/claim`, `POST /api/v1/complaints/:id/complete`, `PATCH /api/v1/admin/complaints/:id`, `GET /api/v1/complaints/:id/history`
-- **Movement Monitoring**: `GET/PUT /api/v1/admin/movement-settings`, `POST /api/v1/movement/heartbeat`, `GET /api/v1/movement/alerts`, `POST /api/v1/movement/alerts/:id/action`
-- **Admin Dashboard**: `GET /api/v1/admin/dashboard-summary`
+- **Authenticated Uploads**: `GET /api/v1/uploads/:fileName` (enforces `upload_file_registry` company isolation for inspection photos and public logo delivery)
+- **Movement Monitoring**: `GET/PUT /api/v1/admin/movement/settings`, `POST /api/v1/movement/heartbeat`, `GET /api/v1/movement/alerts`, `POST /api/v1/movement/alerts/:id/action`
+- **Admin Dashboard**: `GET /api/v1/admin/dashboard/summary`
 
-## Running Android Automated Acceptance Tests
+## Automated Verification Suites
 
 ```bash
+# 1. Android JVM unit & security tests
 gradle :app:testDebugUnitTest
+
+# 2. Backend NestJS build & security tests (7/7)
+npm --prefix backend run build && npm --prefix backend test
+
+# 3. Firestore rules emulator tests (13/13)
+firebase emulators:exec --only firestore "node --test firestore.test.js"
+
+# 4. Admin Dashboard typecheck & production build
+npm --prefix admin-dashboard run typecheck && NODE_ENV=production npm --prefix admin-dashboard run build
+
+# 5. Deterministic migration manifest check (15 ordered SQL files)
+node database/migrate.js --verify-only
 ```
+
+## Documentation & Production Readiness
+
+- **Final Production Readiness Report:** `docs/FINAL_PRODUCTION_READINESS_REPORT.md`
+- **Deployment & Operations Guide:** `docs/DEPLOYMENT_AND_OPERATIONS_GUIDE.md`
+- **Commercial, Legal & User Manuals (19 Documents):** `docs/business-and-customer/`
+- **Automated Backup Script:** `database/backup_and_verify.sh`

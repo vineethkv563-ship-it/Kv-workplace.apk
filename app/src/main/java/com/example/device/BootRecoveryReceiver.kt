@@ -63,6 +63,7 @@ class BootRecoveryReceiver : BroadcastReceiver() {
         val prefs = vault.getSnapshot()
         if (prefs.activeUserId.isNullOrBlank() || prefs.activeRole != UserRole.EMPLOYEE) {
             StaffNotificationGuard.deactivate(appContext)
+            KioskLauncherController.disableHomeLauncherComponent(appContext)
             return false
         }
 
@@ -83,35 +84,127 @@ class BootRecoveryReceiver : BroadcastReceiver() {
                 ?: activeShift.serverClockInAt
             val wallDeltaBeforeReboot = (preRebootReferenceWall - activeShift.serverClockInAt).coerceAtLeast(0L)
             val updatedAccumulated = maxOf(activeShift.accumulatedDutyMsBeforeReboot, wallDeltaBeforeReboot)
-            officeDao.updateAttendance(
-                activeShift.copy(
-                    accumulatedDutyMsBeforeReboot = updatedAccumulated,
-                    clockInElapsedRealtimeMs = nowElapsedMs
-                )
+            val updatedShift = activeShift.copy(
+                accumulatedDutyMsBeforeReboot = updatedAccumulated,
+                clockInElapsedRealtimeMs = nowElapsedMs
             )
+            officeDao.updateAttendance(updatedShift)
+
+            val employee = officeDao.findEmployeeById(prefs.activeUserId)
+            val autoExitEval = ShiftAutoExitEngine.evaluateAutoExit(
+                session = updatedShift,
+                employee = employee,
+                policy = policy,
+                nowWallMs = nowWallMs,
+                nowElapsedRealtimeMs = nowElapsedMs
+            )
+
+            // If shift has legitimately completed during or before reboot, automatically terminate
+            // Staff Mode, release all launcher restrictions, and return to personal Android home.
+            if (autoExitEval.shouldAutoExit && !autoExitEval.clockTamperingDetected) {
+                val closedShift = updatedShift.copy(
+                    clockOutAt = nowWallMs,
+                    breakStartedAt = null,
+                    status = com.example.data.local.ShiftStatus.COMPLETED,
+                    notes = updatedShift.notes.takeIf { it.isNotBlank() }?.let {
+                        "$it | Automatic logout on shift completion (post-reboot)"
+                    } ?: "Automatic logout on shift completion (post-reboot)",
+                    syncStatus = com.example.data.local.SyncState.PENDING
+                )
+                officeDao.updateAttendance(closedShift)
+
+                val overdueMs = (nowWallMs - autoExitEval.scheduledShiftEndAt).coerceAtLeast(0L)
+                val existingOverdue = officeDao.findOverdueRecordBySessionId(updatedShift.id)
+                if (existingOverdue != null) {
+                    officeDao.upsertOverdueShiftRecord(
+                        existingOverdue.copy(
+                            resolvedAt = nowWallMs,
+                            overdueDurationMs = maxOf(existingOverdue.overdueDurationMs, overdueMs),
+                            sessionStatus = com.example.data.local.OverdueShiftSessionStatus.AUTO_TERMINATED,
+                            resolutionNotes = "Automatically logged out after shift completion on device boot.",
+                            updatedAt = nowWallMs
+                        )
+                    )
+                } else if (overdueMs >= 60_000L) {
+                    officeDao.upsertOverdueShiftRecord(
+                        com.example.data.local.OverdueShiftRecordEntity(
+                            attendanceSessionId = updatedShift.id,
+                            companyId = updatedShift.companyId.ifBlank { employee?.companyId.orEmpty() },
+                            companyName = employee?.companyName.orEmpty(),
+                            employeeId = updatedShift.employeeId,
+                            employeeCode = employee?.employeeCode ?: updatedShift.employeeCode,
+                            employeeName = employee?.fullName ?: updatedShift.employeeName,
+                            designation = employee?.designation?.ifBlank { "Facility Staff" } ?: "Facility Staff",
+                            assignedShiftName = ShiftAutoExitEngine.formatAssignedShiftLabel(employee),
+                            scheduledShiftEndAt = autoExitEval.scheduledShiftEndAt,
+                            detectedAt = autoExitEval.scheduledShiftEndAt,
+                            resolvedAt = nowWallMs,
+                            overdueDurationMs = overdueMs,
+                            sessionStatus = com.example.data.local.OverdueShiftSessionStatus.AUTO_TERMINATED,
+                            resolutionNotes = "Automatically logged out after shift completion on device boot.",
+                            buildingName = employee?.buildingName.orEmpty(),
+                            assignedFloorName = updatedShift.assignedFloorName.ifBlank { employee?.assignedFloorName.orEmpty() },
+                            contactNumber = employee?.contactNumber.orEmpty(),
+                            updatedAt = nowWallMs
+                        )
+                    )
+                }
+
+                officeDao.insertAuditLog(
+                    SecurityAuditEntity(
+                        actorCode = prefs.activeEmployeeCode ?: updatedShift.employeeCode,
+                        action = "AUTO_SHIFT_EXIT",
+                        detail = "Shift (${updatedShift.id.take(8)}) already completed on $triggerAction. Automatically ended Staff Mode and switched back to personal home launcher.",
+                        severity = "INFO"
+                    )
+                )
+                vault.saveDutyLockCheckpoint(active = false, shiftId = null)
+                vault.clearSession()
+                ShiftAutoExitScheduler.cancel(appContext)
+                KvDevicePolicyController.releaseDeviceOwnerPolicyFromBackground(
+                    context = appContext,
+                    switchToPersonalHome = true
+                )
+                return false
+            }
+
             vault.saveDutyLockCheckpoint(
                 active = true,
-                shiftId = activeShift.id,
-                durationMinutes = activeShift.configuredShiftDurationMinutes,
+                shiftId = updatedShift.id,
+                durationMinutes = updatedShift.configuredShiftDurationMinutes,
                 wallCheckpointMs = nowWallMs
             )
 
+            // Reschedule automatic background shift exit for the remaining shift time
+            if (autoExitEval.remainingMillis > 0L) {
+                ShiftAutoExitScheduler.scheduleForShift(
+                    context = appContext,
+                    session = updatedShift,
+                    remainingDelayMs = autoExitEval.remainingMillis
+                )
+            }
+
             val shouldEnforce = policy.shouldEnforceRestrictions(
                 activeWorkplaceMode = modeConfig.activeMode,
-                emergencyUnlocked = activeShift.emergencyUnlocked
+                emergencyUnlocked = updatedShift.emergencyUnlocked
             )
             if (shouldEnforce) {
                 val allowedApps = officeDao.getAllowedAppsSnapshot()
-                KvDevicePolicyController.reapplyPersistentDeviceOwnerPolicy(appContext, allowedApps, policy)
+                KvDevicePolicyController.reapplyPersistentDeviceOwnerPolicy(
+                    context = appContext,
+                    allowedApps = allowedApps,
+                    policy = policy,
+                    activeRole = UserRole.EMPLOYEE
+                )
             } else {
                 StaffNotificationGuard.deactivate(appContext)
             }
 
             officeDao.insertAuditLog(
                 SecurityAuditEntity(
-                    actorCode = prefs.activeEmployeeCode ?: activeShift.employeeCode,
+                    actorCode = prefs.activeEmployeeCode ?: updatedShift.employeeCode,
                     action = "BOOT_RECOVERY_LOCK_RESTORED",
-                    detail = "Device reboot/recovery ($triggerAction) detected during active Duty Mode shift (${activeShift.id.take(8)}). Reboot #$rebootCount. Duty restrictions ${if (shouldEnforce) "re-applied" else "deferred by mode/policy"}.",
+                    detail = "Device reboot/recovery ($triggerAction) detected during active Duty Mode shift (${updatedShift.id.take(8)}). Reboot #$rebootCount. Duty restrictions ${if (shouldEnforce) "re-applied" else "deferred by mode/policy"}.",
                     severity = "HIGH"
                 )
             )
@@ -119,9 +212,10 @@ class BootRecoveryReceiver : BroadcastReceiver() {
             KioskLauncherController.enableHomeLauncherComponent(appContext)
         }
 
-        val launchIntent = Intent(appContext, WorkLauncherActivity::class.java).apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-        }
+        val launchIntent = KioskLauncherController.createWorkLauncherIntent(
+            context = appContext,
+            freshStaffLogin = true
+        )
         runCatching { appContext.startActivity(launchIntent) }
         return true
     }

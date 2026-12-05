@@ -843,14 +843,31 @@ class CompanyVerificationRepository(
         isActive: Boolean,
         geofenceRequired: Boolean,
         allowCompanySwitchWhenIdle: Boolean,
-        maxDevices: Int
+        maxDevices: Int,
+        updatedCompanyCode: String = company.companyCode
     ): Result<CompanyEntity> = withContext(Dispatchers.IO) {
         runCatching {
             requireSuperAdmin(actor)
             val cleanName = updatedName.trim()
             require(cleanName.length >= 2) { "Official company name is required." }
+
+            val cleanCode = updatedCompanyCode
+                .trim()
+                .uppercase(Locale.US)
+                .filter { it.isLetterOrDigit() || it == '_' || it == '-' }
+            require(cleanCode.length >= 3) { "Company code must be at least 3 characters." }
+
+            val duplicate = enterpriseDao.findCompanyByCode(cleanCode)
+            require(duplicate == null || duplicate.id == company.id) {
+                "Company code '$cleanCode' is already registered. Choose a unique code."
+            }
+
+            val previousCode = company.companyCode
+            val codeChanged = !cleanCode.equals(previousCode, ignoreCase = true)
             val nextStatus = if (isActive) CompanyStatus.ACTIVE else CompanyStatus.INACTIVE
+            val now = System.currentTimeMillis()
             val updated = company.copy(
+                companyCode = cleanCode,
                 name = cleanName,
                 address = updatedAddress.trim(),
                 contactPhone = updatedPhone.trim(),
@@ -860,11 +877,31 @@ class CompanyVerificationRepository(
                 geofenceRequired = geofenceRequired,
                 allowCompanySwitchWhenIdle = allowCompanySwitchWhenIdle,
                 maxDevices = maxDevices.coerceIn(1, 50_000),
-                updatedAt = System.currentTimeMillis()
+                updatedAt = now
             )
             enterpriseDao.upsertCompany(updated)
+            enterpriseDao.updateCompanyMetadataForDevices(
+                companyId = updated.id,
+                newCode = updated.companyCode,
+                newName = updated.name,
+                nowMillis = now
+            )
+            val prefs = secureVault.getSnapshot()
+            if (prefs.verifiedCompanyId == updated.id) {
+                secureVault.saveVerifiedCompany(
+                    companyId = updated.id,
+                    companyCode = updated.companyCode,
+                    companyName = updated.name,
+                    companyLogo = updated.logoPath,
+                    companyStatus = updated.companyStatus,
+                    deviceFingerprint = prefs.deviceFingerprint
+                )
+            }
             if (cloudSyncRepository?.isCloudAuthenticated() == true) {
-                cloudSyncRepository.publishCompanyRegistry(updated)
+                cloudSyncRepository.publishCompanyRegistry(
+                    company = updated,
+                    previousCompanyCode = if (codeChanged) previousCode else null
+                )
             }
             if (!isActive) {
                 enterpriseDao.suspendAllDevicesForCompany(updated.id)
@@ -873,9 +910,17 @@ class CompanyVerificationRepository(
             }
             logAudit(
                 actor = actor.employeeCode,
-                action = if (isActive) "SUPER_ADMIN_COMPANY_UPDATED" else "SUPER_ADMIN_COMPANY_DEACTIVATED",
-                detail = "Super Admin updated ${updated.companyCode} (${updated.name}), status=$nextStatus.",
-                severity = if (isActive) "INFO" else "WARN"
+                action = when {
+                    codeChanged -> "SUPER_ADMIN_COMPANY_CODE_CHANGED"
+                    isActive -> "SUPER_ADMIN_COMPANY_UPDATED"
+                    else -> "SUPER_ADMIN_COMPANY_DEACTIVATED"
+                },
+                detail = if (codeChanged) {
+                    "Super Admin changed company code for '${updated.name}' from $previousCode to ${updated.companyCode} (status=$nextStatus)."
+                } else {
+                    "Super Admin updated ${updated.companyCode} (${updated.name}), status=$nextStatus."
+                },
+                severity = if (codeChanged || !isActive) "WARN" else "INFO"
             )
             updated
         }

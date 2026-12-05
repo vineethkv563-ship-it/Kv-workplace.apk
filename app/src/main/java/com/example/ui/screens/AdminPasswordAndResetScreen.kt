@@ -94,29 +94,67 @@ fun AdminPasswordAndResetScreen(
         }
     }
 
+    val companyEmployeeIds = remember(officeState.allEmployees, isSuperAdmin, admin.companyId, admin.companyName) {
+        if (isSuperAdmin) {
+            emptySet()
+        } else {
+            officeState.allEmployees
+                .filter { emp ->
+                    emp.role != UserRole.ADMIN && (
+                        (admin.companyId.isNotBlank() && emp.companyId == admin.companyId) ||
+                            emp.companyName.equals(admin.companyName, ignoreCase = true)
+                        )
+                }
+                .map { it.id }
+                .toSet()
+        }
+    }
+    val scopedResetRequests = remember(enterpriseState.passwordResetRequests, isSuperAdmin, companyEmployeeIds) {
+        if (isSuperAdmin) enterpriseState.passwordResetRequests
+        else enterpriseState.passwordResetRequests.filter { it.employeeId in companyEmployeeIds }
+    }
+    val scopedManagedUsers = remember(officeState.allEmployees, isSuperAdmin, admin.companyId, admin.companyName) {
+        officeState.allEmployees.filter { emp ->
+            emp.role != UserRole.ADMIN && (
+                isSuperAdmin ||
+                    (admin.companyId.isNotBlank() && emp.companyId == admin.companyId) ||
+                    emp.companyName.equals(admin.companyName, ignoreCase = true)
+                )
+        }
+    }
+
     Column(modifier = modifier.fillMaxSize()) {
-        ScrollableTabRow(selectedTabIndex = selectedTab, edgePadding = 12.dp) {
-            Tab(
-                selected = selectedTab == 0,
-                onClick = { selectedTab = 0 },
-                text = {
-                    val pending = enterpriseState.passwordResetRequests.count { it.status == PasswordResetStatus.PENDING }
-                    Text(if (pending > 0) "Password Management ($pending)" else "Password Management")
-                },
-                icon = { Icon(Icons.Outlined.LockReset, contentDescription = null, modifier = Modifier.size(18.dp)) },
-                modifier = Modifier.testTag("admin_sec_tab_passwords")
-            )
-            Tab(
-                selected = selectedTab == 1,
-                onClick = { selectedTab = 1 },
-                text = { Text("Reset All Data (Super Admin)") },
-                icon = { Icon(Icons.Outlined.DeleteForever, contentDescription = null, modifier = Modifier.size(18.dp)) },
-                modifier = Modifier.testTag("admin_sec_tab_data_reset")
-            )
+        if (isSuperAdmin) {
+            ScrollableTabRow(selectedTabIndex = selectedTab, edgePadding = 12.dp) {
+                Tab(
+                    selected = selectedTab == 0,
+                    onClick = { selectedTab = 0 },
+                    text = {
+                        val pending = scopedResetRequests.count { it.status == PasswordResetStatus.PENDING }
+                        Text(if (pending > 0) "Password Management ($pending)" else "Password Management")
+                    },
+                    icon = { Icon(Icons.Outlined.LockReset, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                    modifier = Modifier.testTag("admin_sec_tab_passwords")
+                )
+                Tab(
+                    selected = selectedTab == 1,
+                    onClick = { selectedTab = 1 },
+                    text = { Text("Reset All Data (Super Admin)") },
+                    icon = { Icon(Icons.Outlined.DeleteForever, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                    modifier = Modifier.testTag("admin_sec_tab_data_reset")
+                )
+            }
         }
 
-        when (selectedTab) {
-            0 -> PasswordManagementSubTab(admin, officeState, enterpriseState, enterpriseViewModel)
+        when {
+            !isSuperAdmin || selectedTab == 0 -> PasswordManagementSubTab(
+                admin = admin,
+                officeState = officeState,
+                state = enterpriseState,
+                scopedResetRequests = scopedResetRequests,
+                scopedManagedUsers = scopedManagedUsers,
+                vm = enterpriseViewModel
+            )
             else -> CompleteDataResetSubTab(admin, isSuperAdmin, enterpriseState, enterpriseViewModel)
         }
     }
@@ -127,6 +165,8 @@ private fun PasswordManagementSubTab(
     admin: EmployeeEntity,
     officeState: OfficeOsUiState,
     state: EnterprisePortalUiState,
+    scopedResetRequests: List<PasswordResetRequestEntity>,
+    scopedManagedUsers: List<EmployeeEntity>,
     vm: EnterprisePortalViewModel
 ) {
     var resetTargetEmployee by remember { mutableStateOf<EmployeeEntity?>(null) }
@@ -140,12 +180,12 @@ private fun PasswordManagementSubTab(
     ) {
         item {
             SectionHeader(
-                title = "Password Reset Requests (${state.passwordResetRequests.size})",
+                title = "Password Reset Requests (${scopedResetRequests.size})",
                 subtitle = "Verify identity & issue temporary password (never displays plaintext passwords)"
             )
         }
 
-        if (state.passwordResetRequests.isEmpty()) {
+        if (scopedResetRequests.isEmpty()) {
             item {
                 EmptyLedgerCard(
                     icon = Icons.Outlined.LockReset,
@@ -154,7 +194,7 @@ private fun PasswordManagementSubTab(
                 )
             }
         } else {
-            items(state.passwordResetRequests, key = { "reset_req_${it.id}" }) { req ->
+            items(scopedResetRequests, key = { "reset_req_${it.id}" }) { req ->
                 val isPending = req.status == PasswordResetStatus.PENDING
                 OfficeCard {
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -184,7 +224,8 @@ private fun PasswordManagementSubTab(
                             Button(
                                 onClick = {
                                     resetTargetRequest = req
-                                    resetTargetEmployee = officeState.allEmployees.firstOrNull { it.id == req.employeeId }
+                                    resetTargetEmployee = scopedManagedUsers.firstOrNull { it.id == req.employeeId }
+                                        ?: officeState.allEmployees.firstOrNull { it.id == req.employeeId }
                                 },
                                 modifier = Modifier.testTag("approve_reset_request_${req.employeeCode}")
                             ) {
@@ -203,8 +244,7 @@ private fun PasswordManagementSubTab(
             )
         }
 
-        val managedUsers = officeState.allEmployees.filter { it.role != UserRole.ADMIN }
-        items(managedUsers, key = { "managed_emp_${it.id}" }) { emp ->
+        items(scopedManagedUsers, key = { "managed_emp_${it.id}" }) { emp ->
             val isLocked = emp.lockedUntilMillis > System.currentTimeMillis()
             OfficeCard {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {

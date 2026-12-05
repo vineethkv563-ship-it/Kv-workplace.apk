@@ -60,7 +60,8 @@ data class SessionPreferences(
             verifiedCompanyStatus.equals(CompanyStatus.ACTIVE, ignoreCase = true)
 
     companion object {
-        const val DEFAULT_SERVER_URL = "http://10.0.2.2:4000/"
+        val DEFAULT_SERVER_URL: String
+            get() = if (com.example.BuildConfig.DEBUG) "http://10.0.2.2:4000/" else ""
     }
 }
 

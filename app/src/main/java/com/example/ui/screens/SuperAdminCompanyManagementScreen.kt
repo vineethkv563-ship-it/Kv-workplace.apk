@@ -296,7 +296,7 @@ fun SuperAdminCompanyManagementScreen(
             existing = target,
             onGenerateCode = companyViewModel::generateSuggestedCode,
             onDismiss = { editingCompany = null },
-            onSave = { name, _, address, phone, isActive, geofence, allowSwitch, maxDevices ->
+            onSave = { name, code, address, phone, isActive, geofence, allowSwitch, maxDevices ->
                 companyViewModel.updateCompanySuperAdmin(
                     actor = actor,
                     company = target,
@@ -307,7 +307,8 @@ fun SuperAdminCompanyManagementScreen(
                     isActive = isActive,
                     geofenceRequired = geofence,
                     allowCompanySwitchWhenIdle = allowSwitch,
-                    maxDevices = maxDevices
+                    maxDevices = maxDevices,
+                    updatedCompanyCode = code
                 ) {
                     editingCompany = null
                 }
@@ -494,10 +495,12 @@ private fun CompanyManagementCard(
                 shape = RoundedCornerShape(10.dp),
                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                 modifier = Modifier
-                    .height(44.dp)
+                    .height(48.dp)
                     .testTag("edit_company_${company.companyCode}")
             ) {
-                Icon(Icons.Outlined.Edit, contentDescription = "Edit company", modifier = Modifier.size(16.dp))
+                Icon(Icons.Outlined.Edit, contentDescription = "Edit company and company code", modifier = Modifier.size(16.dp))
+                Spacer(modifier = Modifier.width(4.dp))
+                Text("Edit Code", maxLines = 1)
             }
             OutlinedButton(
                 onClick = onUploadLogo,
@@ -574,20 +577,31 @@ private fun CreateOrEditCompanyDialog(
                         .fillMaxWidth()
                         .testTag("dialog_company_name_input")
                 )
+                val normalizedCode = code.trim()
+                val isCodeChanged = existing != null && !normalizedCode.equals(existing.companyCode, ignoreCase = true)
                 OutlinedTextField(
                     value = code,
                     onValueChange = { code = it.uppercase().filter { ch -> ch.isLetterOrDigit() || ch == '-' || ch == '_' } },
-                    enabled = existing == null,
+                    enabled = true,
                     label = { Text("Unique Company Code") },
                     placeholder = { Text("e.g. CARELONDTSS") },
+                    isError = normalizedCode.isNotEmpty() && normalizedCode.length < 3,
+                    supportingText = {
+                        when {
+                            normalizedCode.length < 3 -> Text("Minimum 3 characters (letters, numbers, - or _).")
+                            isCodeChanged -> Text("Code will change from ${existing?.companyCode} to $normalizedCode and sync to bound devices.")
+                            existing != null -> Text("Super Admin can edit or regenerate this company code anytime.")
+                        }
+                    },
                     trailingIcon = {
-                        if (existing == null) {
-                            IconButton(onClick = { code = onGenerateCode(name) }) {
-                                Icon(
-                                    imageVector = Icons.Outlined.AutoFixHigh,
-                                    contentDescription = "Auto-generate unique company code"
-                                )
-                            }
+                        IconButton(
+                            onClick = { code = onGenerateCode(name) },
+                            modifier = Modifier.testTag("dialog_generate_company_code_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.AutoFixHigh,
+                                contentDescription = "Auto-generate unique company code"
+                            )
                         }
                     },
                     keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Characters),
@@ -661,7 +675,7 @@ private fun CreateOrEditCompanyDialog(
                         maxDevicesText.toIntOrNull() ?: 500
                     )
                 },
-                enabled = name.trim().length >= 2,
+                enabled = name.trim().length >= 2 && code.trim().length >= 3,
                 modifier = Modifier.testTag("dialog_save_company_button")
             ) {
                 Text(if (existing == null) "Create Company" else "Save Changes")

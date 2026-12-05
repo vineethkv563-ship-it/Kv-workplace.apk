@@ -60,11 +60,17 @@ interface OfficeOsApiService {
         @Query("currentVersion") currentVersion: String,
         @Query("deviceModel") deviceModel: String,
         @Query("androidVersion") androidVersion: String,
-        @Header("Authorization") bearerToken: String? = null
+        @Header("Authorization") bearerToken: String? = null,
+        @Query("currentVersionCode") currentVersionCode: Int? = null
     ): Response<AppVersionCheckResponseDto>
 
     @POST("api/v1/auth/login")
     suspend fun login(@Body request: LoginRequestDto): Response<LoginResponseDto>
+
+    @POST("api/v1/auth/logout")
+    suspend fun logout(
+        @Header("Authorization") bearerToken: String
+    ): Response<Map<String, Any>>
 
     @POST("api/v1/sync/batch")
     suspend fun syncBatch(
@@ -91,19 +97,38 @@ object OfficeOsApiFactory {
         .addLast(KotlinJsonAdapterFactory())
         .build()
 
+    fun normalizeBaseUrl(baseUrl: String): String {
+        val trimmed = baseUrl.trim()
+        if (trimmed.isBlank()) {
+            return if (com.example.BuildConfig.DEBUG) "http://10.0.2.2:4000/" else "https://localhost/"
+        }
+        val withScheme = when {
+            trimmed.startsWith("https://", ignoreCase = true) -> trimmed
+            trimmed.startsWith("http://", ignoreCase = true) -> {
+                if (com.example.BuildConfig.DEBUG) {
+                    trimmed
+                } else {
+                    "https://" + trimmed.substring(7)
+                }
+            }
+            else -> "https://$trimmed"
+        }
+        return if (withScheme.endsWith("/")) withScheme else "$withScheme/"
+    }
+
     fun create(baseUrl: String): OfficeOsApiService {
         val safeBaseUrl = runCatching {
-            val trimmed = baseUrl.trim()
-            val withScheme = if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
-                trimmed
-            } else {
-                "https://$trimmed"
-            }
-            if (withScheme.endsWith("/")) withScheme else "$withScheme/"
-        }.getOrDefault("http://10.0.2.2:4000/")
+            normalizeBaseUrl(baseUrl)
+        }.getOrDefault(if (com.example.BuildConfig.DEBUG) "http://10.0.2.2:4000/" else "https://localhost/")
 
         val logging = HttpLoggingInterceptor().apply {
-            level = HttpLoggingInterceptor.Level.BASIC
+            redactHeader("Authorization")
+            redactHeader("Cookie")
+            level = if (com.example.BuildConfig.DEBUG) {
+                HttpLoggingInterceptor.Level.BASIC
+            } else {
+                HttpLoggingInterceptor.Level.NONE
+            }
         }
 
         val okHttp = OkHttpClient.Builder()

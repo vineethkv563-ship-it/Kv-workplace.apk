@@ -95,7 +95,8 @@ fun SupervisorWeeklyRosterScreen(
     enterpriseViewModel: EnterprisePortalViewModel,
     modifier: Modifier = Modifier
 ) {
-    val isAdmin = actor.role == UserRole.ADMIN
+    val isSuperAdmin = actor.role == UserRole.ADMIN &&
+        (actor.isSuperAdmin || actor.employeeCode.equals("admin", ignoreCase = true))
     var weekOffset by rememberSaveable { mutableIntStateOf(0) }
     val selectedWeekStart = remember(weekOffset) {
         val monday = WeeklyRosterExcelEngine.currentWeekMondayIso()
@@ -112,16 +113,19 @@ fun SupervisorWeeklyRosterScreen(
     }
 
     var searchQuery by rememberSaveable { mutableStateOf("") }
-    var selectedCompanyFilter by rememberSaveable { mutableStateOf("ALL") }
+    var selectedCompanyFilter by rememberSaveable(isSuperAdmin, actor.companyName) {
+        mutableStateOf(if (isSuperAdmin) "ALL" else actor.companyName)
+    }
+    val effectiveCompanyFilter = if (isSuperAdmin) selectedCompanyFilter else actor.companyName
     var selectedBuildingFilter by rememberSaveable { mutableStateOf("ALL") }
     var selectedFloorFilter by rememberSaveable { mutableStateOf("ALL") }
     var editingCell by remember { mutableStateOf<Pair<WeeklyRosterEntryEntity, Int>?>(null) }
 
-    val eligibleStaff = remember(officeState.allEmployees, actor, isAdmin) {
+    val eligibleStaff = remember(officeState.allEmployees, actor, isSuperAdmin) {
         officeState.allEmployees.filter { emp ->
             emp.role == UserRole.EMPLOYEE &&
                 emp.isActive &&
-                (isAdmin || emp.companyName.equals(actor.companyName, ignoreCase = true))
+                (isSuperAdmin || emp.companyId == actor.companyId || emp.companyName.equals(actor.companyName, ignoreCase = true))
         }
     }
 
@@ -133,14 +137,14 @@ fun SupervisorWeeklyRosterScreen(
     val filteredEntries = remember(
         rawEntries,
         searchQuery,
-        selectedCompanyFilter,
+        effectiveCompanyFilter,
         selectedBuildingFilter,
         selectedFloorFilter
     ) {
         val q = searchQuery.trim().lowercase(Locale.US)
         rawEntries.filter { e ->
             (q.isBlank() || e.employeeCode.lowercase(Locale.US).contains(q) || e.employeeName.lowercase(Locale.US).contains(q)) &&
-                (selectedCompanyFilter == "ALL" || e.companyName.equals(selectedCompanyFilter, true)) &&
+                (effectiveCompanyFilter == "ALL" || e.companyName.equals(effectiveCompanyFilter, true)) &&
                 (selectedBuildingFilter == "ALL" || e.buildingName.equals(selectedBuildingFilter, true)) &&
                 (selectedFloorFilter == "ALL" || e.floorName.equals(selectedFloorFilter, true))
         }
@@ -158,18 +162,26 @@ fun SupervisorWeeklyRosterScreen(
         }
     }
 
-    val companies = remember(enterpriseState.companies) {
-        listOf("ALL") + enterpriseState.companies.filter { it.isActive }.map { it.name }.distinct()
+    val companies = remember(enterpriseState.companies, isSuperAdmin) {
+        if (isSuperAdmin) {
+            listOf("ALL") + enterpriseState.companies.filter { it.isActive }.map { it.name }.distinct()
+        } else {
+            emptyList()
+        }
     }
-    val buildings = remember(enterpriseState.buildings, selectedCompanyFilter) {
+    val buildings = remember(enterpriseState.buildings, effectiveCompanyFilter) {
         listOf("ALL") + enterpriseState.buildings
-            .filter { it.isActive && (selectedCompanyFilter == "ALL" || it.companyName.equals(selectedCompanyFilter, true)) }
+            .filter { it.isActive && (effectiveCompanyFilter == "ALL" || it.companyName.equals(effectiveCompanyFilter, true)) }
             .map { it.name }
             .distinct()
     }
-    val floors = remember(enterpriseState.orgFloors, selectedBuildingFilter) {
+    val floors = remember(enterpriseState.orgFloors, effectiveCompanyFilter, selectedBuildingFilter) {
         listOf("ALL") + enterpriseState.orgFloors
-            .filter { it.isActive && (selectedBuildingFilter == "ALL" || it.buildingName.equals(selectedBuildingFilter, true)) }
+            .filter {
+                it.isActive &&
+                    (effectiveCompanyFilter == "ALL" || it.companyName.equals(effectiveCompanyFilter, true)) &&
+                    (selectedBuildingFilter == "ALL" || it.buildingName.equals(selectedBuildingFilter, true))
+            }
             .map { it.name }
             .distinct()
     }
@@ -236,7 +248,7 @@ fun SupervisorWeeklyRosterScreen(
                                 enterpriseViewModel.createOrOpenWeeklyRoster(
                                     actor = actor,
                                     weekStartIso = selectedWeekStart,
-                                    companyName = if (selectedCompanyFilter == "ALL") actor.companyName else selectedCompanyFilter,
+                                    companyName = if (effectiveCompanyFilter == "ALL") actor.companyName else effectiveCompanyFilter,
                                     buildingName = if (selectedBuildingFilter == "ALL") "" else selectedBuildingFilter,
                                     floorName = if (selectedFloorFilter == "ALL") "" else selectedFloorFilter,
                                     autoPopulateEmployees = eligibleStaff
@@ -285,7 +297,7 @@ fun SupervisorWeeklyRosterScreen(
                         OutlinedButton(
                             onClick = {
                                 val scopeLabel = buildString {
-                                    append(if (selectedCompanyFilter == "ALL") "All Companies" else selectedCompanyFilter)
+                                    append(if (effectiveCompanyFilter == "ALL") "All Companies" else effectiveCompanyFilter)
                                     if (selectedBuildingFilter != "ALL") append(" / $selectedBuildingFilter")
                                     if (selectedFloorFilter != "ALL") append(" / $selectedFloorFilter")
                                 }
@@ -341,7 +353,7 @@ fun SupervisorWeeklyRosterScreen(
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth().testTag("weekly_roster_search_input")
                     )
-                    if (companies.size > 2) {
+                    if (isSuperAdmin && companies.size > 2) {
                         Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             companies.forEach { c ->
                                 FilterChip(selected = selectedCompanyFilter == c, onClick = { selectedCompanyFilter = c; selectedBuildingFilter = "ALL"; selectedFloorFilter = "ALL" }, label = { Text(if (c == "ALL") "All Companies" else c) })

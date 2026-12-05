@@ -15,6 +15,8 @@ import com.example.data.local.WorkplaceModeDao
 import com.example.data.local.LocationPingEntity
 import com.example.data.local.ManagedDeviceEntity
 import com.example.data.local.OfficeOsDao
+import com.example.data.local.OverdueShiftRecordEntity
+import com.example.data.local.OverdueShiftSessionStatus
 import com.example.data.local.SecureVault
 import com.example.data.local.SecurityAuditEntity
 import com.example.data.local.SessionPreferences
@@ -101,6 +103,7 @@ class OfficeOsRepository(
     val geofenceSitesFlow: Flow<List<GeofenceSiteEntity>> = dao.observeGeofenceSites()
     val allDevicesFlow: Flow<List<ManagedDeviceEntity>> = dao.observeAllDevices()
     val auditLogsFlow: Flow<List<SecurityAuditEntity>> = dao.observeAuditLogs()
+    val overdueShiftRecordsFlow: Flow<List<OverdueShiftRecordEntity>> = dao.observeAllOverdueShiftRecords()
     val pendingSyncCountFlow: Flow<Int> = dao.observePendingSyncCount()
 
     fun startLiveCloudSync(companyId: String, companyCode: String, companyName: String, portalRole: String? = null) {
@@ -1058,23 +1061,196 @@ class OfficeOsRepository(
     }
 
     /**
-     * Ends active shift, unlocks DPC Work Launcher, and returns to the saved Shift Login screen
-     * while preserving the staff member's saved ID & password.
+     * Ends active shift, unlocks DPC Work Launcher, cancels background auto-exit worker,
+     * and returns to personal home launcher while preserving saved staff credentials.
      */
     suspend fun shiftLogout(actorCode: String, employee: EmployeeEntity?) = withContext(Dispatchers.IO) {
         if (employee != null && dao.getActiveSession(employee.id) != null) {
             clockOut(employee)
         }
+        com.example.device.ShiftAutoExitScheduler.cancel(context)
         secureVault.saveDutyLockCheckpoint(active = false, shiftId = null)
         dao.insertAuditLog(
             SecurityAuditEntity(
                 actorCode = actorCode,
                 action = "SHIFT_LOGOUT",
-                detail = "Completed shift logout, released Work Launcher lock, and retained saved staff credentials.",
+                detail = "Completed shift logout, released Work Launcher restrictions, and switched back to personal home launcher.",
                 severity = "INFO"
             )
         )
         secureVault.clearSession()
+    }
+
+    /**
+     * Automatic Staff Mode termination triggered when a staff member's assigned shift ends:
+     * Shift Ends -> Automatic Logout -> Staff Mode Ends -> Restrictions Released -> Personal Home Launcher Opens.
+     */
+    suspend fun autoShiftCompleteLogout(
+        employee: EmployeeEntity?,
+        reason: String = "Automatic logout on shift completion"
+    ): Result<String> = withContext(Dispatchers.IO) {
+        val now = System.currentTimeMillis()
+        val activeShift = employee?.let { dao.getActiveSession(it.id) }
+        if (employee != null && activeShift != null) {
+            val pendingBreakMinutes = if (activeShift.status == ShiftStatus.ON_BREAK && activeShift.breakStartedAt != null) {
+                ((now - activeShift.breakStartedAt) / 60_000L).toInt().coerceAtLeast(1)
+            } else 0
+            val closed = activeShift.copy(
+                clockOutAt = now,
+                breakMinutes = activeShift.breakMinutes + pendingBreakMinutes,
+                breakStartedAt = null,
+                status = ShiftStatus.COMPLETED,
+                notes = activeShift.notes.takeIf { it.isNotBlank() }?.let { "$it | $reason" } ?: reason,
+                syncStatus = SyncState.PENDING
+            )
+            dao.updateAttendance(closed)
+            recordOrResolveOverdueRecordForSession(
+                session = closed,
+                employee = employee,
+                resolvedStatus = OverdueShiftSessionStatus.AUTO_TERMINATED,
+                resolutionNotes = reason,
+                nowMillis = now
+            )
+            publishAttendanceToCloudIfConnected(closed.companyId.ifBlank { employee.companyId }, employee.employeeCode)
+        }
+        com.example.device.ShiftAutoExitScheduler.cancel(context)
+        secureVault.saveDutyLockCheckpoint(active = false, shiftId = null)
+        dao.insertAuditLog(
+            SecurityAuditEntity(
+                actorCode = employee?.employeeCode ?: "SYSTEM",
+                action = "AUTO_SHIFT_EXIT",
+                detail = "$reason. Staff Mode ended, restrictions released, and personal home launcher restored.",
+                severity = "INFO"
+            )
+        )
+        secureVault.clearSession()
+        SyncScheduler.triggerImmediateSync(context)
+        Result.success("Shift completed automatically. Returning to personal home launcher.")
+    }
+
+    /**
+     * Reconciles active staff attendance sessions against persisted overdue shift records so
+     * the Supervisor Portal highlights all staff still logged in past shift end and preserves history.
+     */
+    suspend fun reconcileOverdueShiftRecords(): Int = withContext(Dispatchers.IO) {
+        val now = System.currentTimeMillis()
+        val employees = dao.getAllEmployeesSnapshot()
+        val sessions = dao.getAllAttendanceSnapshot()
+        val existing = dao.getAllOverdueShiftRecordsSnapshot()
+        val upserts = com.example.device.OverdueShiftMonitorEngine.buildUpsertsForReconciliation(
+            employees = employees,
+            attendanceSessions = sessions,
+            existingRecords = existing,
+            nowMillis = now
+        )
+        if (upserts.isNotEmpty()) {
+            dao.upsertOverdueShiftRecords(upserts)
+        }
+        upserts.size
+    }
+
+    /**
+     * Allows a Supervisor to terminate an overdue staff session directly from the Supervisor Portal.
+     * Automatically updates the overdue record status to AUTO_TERMINATED and preserves the record.
+     */
+    suspend fun supervisorTerminateOverdueSession(
+        supervisor: EmployeeEntity,
+        attendanceSessionId: String,
+        employeeId: String
+    ): Result<String> = withContext(Dispatchers.IO) {
+        val now = System.currentTimeMillis()
+        val session = dao.getAttendanceById(attendanceSessionId)
+            ?: dao.getActiveSession(employeeId)
+            ?: return@withContext Result.failure(IllegalStateException("Active shift session not found."))
+        val employee = dao.findEmployeeById(session.employeeId)
+        val note = "Session terminated by Supervisor ${supervisor.employeeCode} after shift end."
+        val closed = if (session.status != ShiftStatus.COMPLETED || session.clockOutAt == null) {
+            val pendingBreakMinutes = if (session.status == ShiftStatus.ON_BREAK && session.breakStartedAt != null) {
+                ((now - session.breakStartedAt) / 60_000L).toInt().coerceAtLeast(1)
+            } else 0
+            session.copy(
+                clockOutAt = now,
+                breakMinutes = session.breakMinutes + pendingBreakMinutes,
+                breakStartedAt = null,
+                status = ShiftStatus.COMPLETED,
+                notes = session.notes.takeIf { it.isNotBlank() }?.let { "$it | $note" } ?: note,
+                syncStatus = SyncState.PENDING
+            ).also { dao.updateAttendance(it) }
+        } else {
+            session
+        }
+
+        recordOrResolveOverdueRecordForSession(
+            session = closed,
+            employee = employee,
+            resolvedStatus = OverdueShiftSessionStatus.AUTO_TERMINATED,
+            resolutionNotes = note,
+            nowMillis = now,
+            forcePersistIfMissing = true
+        )
+
+        dao.insertAuditLog(
+            SecurityAuditEntity(
+                actorCode = supervisor.employeeCode,
+                action = "SUPERVISOR_TERMINATE_OVERDUE_SHIFT",
+                detail = "Supervisor ${supervisor.employeeCode} terminated overdue session (${closed.id.take(8)}) for ${employee?.employeeCode ?: closed.employeeCode}.",
+                severity = "HIGH"
+            )
+        )
+        publishAttendanceToCloudIfConnected(
+            closed.companyId.ifBlank { employee?.companyId ?: supervisor.companyId },
+            supervisor.employeeCode
+        )
+        SyncScheduler.triggerImmediateSync(context)
+        Result.success("Terminated overdue session for ${employee?.fullName ?: closed.employeeName}.")
+    }
+
+    private suspend fun recordOrResolveOverdueRecordForSession(
+        session: AttendanceSessionEntity,
+        employee: EmployeeEntity?,
+        resolvedStatus: String,
+        resolutionNotes: String,
+        nowMillis: Long,
+        forcePersistIfMissing: Boolean = false
+    ) {
+        val scheduledEndAt = com.example.device.ShiftAutoExitEngine.resolveScheduledShiftEndAt(session, employee)
+        val closedAt = session.clockOutAt ?: nowMillis
+        val overdueMs = (closedAt - scheduledEndAt).coerceAtLeast(0L)
+        val existing = dao.findOverdueRecordBySessionId(session.id)
+        if (existing != null) {
+            dao.upsertOverdueShiftRecord(
+                existing.copy(
+                    resolvedAt = closedAt,
+                    overdueDurationMs = maxOf(existing.overdueDurationMs, overdueMs),
+                    sessionStatus = resolvedStatus,
+                    resolutionNotes = resolutionNotes,
+                    updatedAt = nowMillis
+                )
+            )
+        } else if (forcePersistIfMissing || overdueMs >= 60_000L) {
+            dao.upsertOverdueShiftRecord(
+                OverdueShiftRecordEntity(
+                    attendanceSessionId = session.id,
+                    companyId = session.companyId.ifBlank { employee?.companyId.orEmpty() },
+                    companyName = employee?.companyName.orEmpty(),
+                    employeeId = session.employeeId,
+                    employeeCode = employee?.employeeCode ?: session.employeeCode,
+                    employeeName = employee?.fullName ?: session.employeeName,
+                    designation = employee?.designation?.ifBlank { "Facility Staff" } ?: "Facility Staff",
+                    assignedShiftName = com.example.device.ShiftAutoExitEngine.formatAssignedShiftLabel(employee),
+                    scheduledShiftEndAt = scheduledEndAt,
+                    detectedAt = scheduledEndAt,
+                    resolvedAt = closedAt,
+                    overdueDurationMs = overdueMs,
+                    sessionStatus = resolvedStatus,
+                    resolutionNotes = resolutionNotes,
+                    buildingName = employee?.buildingName.orEmpty(),
+                    assignedFloorName = session.assignedFloorName.ifBlank { employee?.assignedFloorName.orEmpty() },
+                    contactNumber = employee?.contactNumber.orEmpty(),
+                    updatedAt = nowMillis
+                )
+            )
+        }
     }
 
     suspend fun forgetSavedStaffAccount(actorCode: String) = withContext(Dispatchers.IO) {
@@ -1483,6 +1659,14 @@ class OfficeOsRepository(
                 syncStatus = SyncState.PENDING
             )
             dao.updateAttendance(closed)
+            recordOrResolveOverdueRecordForSession(
+                session = closed,
+                employee = employee,
+                resolvedStatus = OverdueShiftSessionStatus.LOGGED_OUT,
+                resolutionNotes = "Staff logged out after shift end.",
+                nowMillis = now
+            )
+            com.example.device.ShiftAutoExitScheduler.cancel(context)
             secureVault.saveDutyLockCheckpoint(active = false, shiftId = null)
 
             dao.insertAuditLog(
@@ -1809,8 +1993,23 @@ class OfficeOsRepository(
             return@withContext Result.failure(SecurityException("Invalid administrator password."))
         }
         if (activeEmployee != null && dao.getActiveSession(activeEmployee.id) != null) {
+            val activeSessionBeforeClose = dao.getActiveSession(activeEmployee.id)
             clockOut(activeEmployee)
+            if (activeSessionBeforeClose != null) {
+                val now = System.currentTimeMillis()
+                recordOrResolveOverdueRecordForSession(
+                    session = activeSessionBeforeClose.copy(
+                        clockOutAt = now,
+                        status = ShiftStatus.COMPLETED
+                    ),
+                    employee = activeEmployee,
+                    resolvedStatus = OverdueShiftSessionStatus.ADMIN_UNLOCKED,
+                    resolutionNotes = "Released via Emergency Admin Unlock by ${admin.employeeCode}.",
+                    nowMillis = now
+                )
+            }
         }
+        com.example.device.ShiftAutoExitScheduler.cancel(context)
         dao.insertAuditLog(
             SecurityAuditEntity(
                 actorCode = admin.employeeCode,

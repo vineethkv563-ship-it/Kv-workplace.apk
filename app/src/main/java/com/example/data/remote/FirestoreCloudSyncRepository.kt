@@ -1439,6 +1439,7 @@ class FirestoreCloudSyncRepository(
                 }
             }
 
+            val roleSecretsRef = companyRef.collection("role_secrets").document("proofs")
             if (!companyExistsInCloud) {
                 try {
                     companyRef.set(
@@ -1447,14 +1448,22 @@ class FirestoreCloudSyncRepository(
                             "companyName" to cleanName,
                             "companyStatus" to "ACTIVE",
                             "ownerUid" to uid,
-                            "adminRoleProof" to adminRoleProof,
-                            "supervisorRoleProof" to supervisorRoleProof,
                             "createdAt" to FieldValue.serverTimestamp(),
                             "updatedAt" to FieldValue.serverTimestamp(),
                         )
                     ).await()
                     isOwner = true
                     companyExistsInCloud = true
+                    runCatching {
+                        roleSecretsRef.set(
+                            mapOf(
+                                "adminRoleProof" to adminRoleProof,
+                                "supervisorRoleProof" to supervisorRoleProof,
+                                "createdAt" to FieldValue.serverTimestamp(),
+                                "updatedAt" to FieldValue.serverTimestamp(),
+                            )
+                        ).await()
+                    }
                 } catch (e: FirebaseFirestoreException) {
                     if (e.code == FirebaseFirestoreException.Code.PERMISSION_DENIED) {
                         // Another user already owns /companies/{cleanCompanyId}; proceed to member join
@@ -1464,15 +1473,20 @@ class FirestoreCloudSyncRepository(
                         throw e
                     }
                 }
-            } else if (needsRoleProofBackfill) {
+            } else if (isOwner || isBootstrappedAdmin) {
+                // Ensure private role_secrets/proofs exists without exposing proofs on /companies/{companyId}
                 runCatching {
-                    companyRef.update(
-                        mapOf(
-                            "adminRoleProof" to adminRoleProof,
-                            "supervisorRoleProof" to supervisorRoleProof,
-                            "updatedAt" to FieldValue.serverTimestamp(),
-                        )
-                    ).await()
+                    val secretSnap = roleSecretsRef.get().await()
+                    if (!secretSnap.exists()) {
+                        roleSecretsRef.set(
+                            mapOf(
+                                "adminRoleProof" to adminRoleProof,
+                                "supervisorRoleProof" to supervisorRoleProof,
+                                "createdAt" to FieldValue.serverTimestamp(),
+                                "updatedAt" to FieldValue.serverTimestamp(),
+                            )
+                        ).await()
+                    }
                 }
             }
 
@@ -2150,10 +2164,18 @@ class FirestoreCloudSyncRepository(
 
     /**
      * Publishes a company registration to `/companies/{companyId}` and `/company_codes/{codeKey}`.
+     * When [previousCompanyCode] differs from the new code, retires the stale lookup document.
      */
-    suspend fun publishCompanyRegistry(company: CompanyEntity): Result<Unit> = withContext(Dispatchers.IO) {
+    suspend fun publishCompanyRegistry(
+        company: CompanyEntity,
+        previousCompanyCode: String? = null
+    ): Result<Unit> = withContext(Dispatchers.IO) {
         val cleanCompanyId = CloudSyncMapper.sanitizeFirestoreId(company.id)
         val cleanCode = CloudSyncMapper.normalizeCompanyCode(company.companyCode)
+        val cleanPreviousCode = previousCompanyCode
+            ?.takeIf { it.isNotBlank() }
+            ?.let { CloudSyncMapper.normalizeCompanyCode(it) }
+            ?.takeIf { it.isNotBlank() && !it.equals(cleanCode, ignoreCase = true) }
         val cleanName = company.name.trim().ifBlank { cleanCompanyId }.take(120)
         val cleanStatus = when (company.companyStatus.trim().uppercase(Locale.US)) {
             "ACTIVE", "INACTIVE", "SUSPENDED" -> company.companyStatus.trim().uppercase(Locale.US)
@@ -2165,6 +2187,7 @@ class FirestoreCloudSyncRepository(
             val adminRoleProof = CloudSyncMapper.deriveCompanyRoleProof(cleanCompanyId, cleanCode, "ADMIN")
             val supervisorRoleProof = CloudSyncMapper.deriveCompanyRoleProof(cleanCompanyId, cleanCode, "SUPERVISOR")
             val companyRef = db.collection("companies").document(cleanCompanyId)
+            val roleSecretsRef = companyRef.collection("role_secrets").document("proofs")
             val companySnap = companyRef.get().await()
             if (!companySnap.exists()) {
                 companyRef.set(
@@ -2173,8 +2196,6 @@ class FirestoreCloudSyncRepository(
                         "companyName" to cleanName,
                         "companyStatus" to cleanStatus,
                         "ownerUid" to uid,
-                        "adminRoleProof" to adminRoleProof,
-                        "supervisorRoleProof" to supervisorRoleProof,
                         "createdAt" to FieldValue.serverTimestamp(),
                         "updatedAt" to FieldValue.serverTimestamp(),
                     )
@@ -2185,11 +2206,31 @@ class FirestoreCloudSyncRepository(
                         "companyCode" to cleanCode,
                         "companyName" to cleanName,
                         "companyStatus" to cleanStatus,
-                        "adminRoleProof" to adminRoleProof,
-                        "supervisorRoleProof" to supervisorRoleProof,
                         "updatedAt" to FieldValue.serverTimestamp(),
                     )
                 ).await()
+            }
+            // Write role verification proofs exclusively to private role_secrets/proofs
+            runCatching {
+                val secretsSnap = roleSecretsRef.get().await()
+                if (!secretsSnap.exists()) {
+                    roleSecretsRef.set(
+                        mapOf(
+                            "adminRoleProof" to adminRoleProof,
+                            "supervisorRoleProof" to supervisorRoleProof,
+                            "createdAt" to FieldValue.serverTimestamp(),
+                            "updatedAt" to FieldValue.serverTimestamp(),
+                        )
+                    ).await()
+                } else {
+                    roleSecretsRef.update(
+                        mapOf(
+                            "adminRoleProof" to adminRoleProof,
+                            "supervisorRoleProof" to supervisorRoleProof,
+                            "updatedAt" to FieldValue.serverTimestamp(),
+                        )
+                    ).await()
+                }
             }
 
             val codeRef = db.collection("company_codes").document(cleanCode)
@@ -2214,6 +2255,23 @@ class FirestoreCloudSyncRepository(
                         "updatedAt" to FieldValue.serverTimestamp(),
                     )
                 ).await()
+            }
+
+            if (cleanPreviousCode != null) {
+                runCatching {
+                    val oldCodeRef = db.collection("company_codes").document(cleanPreviousCode)
+                    val oldSnap = oldCodeRef.get().await()
+                    if (oldSnap.exists() && oldSnap.getString("companyId") == cleanCompanyId) {
+                        runCatching { oldCodeRef.delete().await() }.onFailure {
+                            oldCodeRef.update(
+                                mapOf(
+                                    "companyStatus" to "INACTIVE",
+                                    "updatedAt" to FieldValue.serverTimestamp(),
+                                )
+                            ).await()
+                        }
+                    }
+                }
             }
             Result.success(Unit)
         } catch (e: CancellationException) {

@@ -17,9 +17,9 @@ const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
 });
 
-const BACKEND_API_VERSION = process.env.BACKEND_API_VERSION || '1.0.0';
-const ADMIN_PORTAL_VERSION = process.env.ADMIN_PORTAL_VERSION || '1.0.0';
-const DB_SCHEMA_VERSION = '011';
+const BACKEND_API_VERSION = process.env.BACKEND_API_VERSION || '1.2.0';
+const ADMIN_PORTAL_VERSION = process.env.ADMIN_PORTAL_VERSION || '1.2.0';
+const DB_SCHEMA_VERSION = '013';
 const DEFAULT_PLAY_STORE_URL =
   'https://play.google.com/store/apps/details?id=com.aistudio.kvworkplace.mrxqzt';
 
@@ -88,12 +88,14 @@ export class VersionAndSystemController {
 
   @Get('app/version-check')
   async checkAppVersion(
-    @Query('currentVersion') currentVersion = '1.0.0',
+    @Query('currentVersion') currentVersion = '1.2.0',
     @Query('deviceModel') deviceModel = 'Android Device',
     @Query('androidVersion') androidVersion = 'Android',
+    @Query('currentVersionCode') currentVersionCode?: string,
     @Headers('authorization') authHeader?: string,
   ) {
-    const installed = (currentVersion || '1.0.0').trim();
+    const installed = (currentVersion || '1.2.0').trim();
+    const installedCode = Number(currentVersionCode || '0') || 0;
 
     // Optionally record installed version for Admin fleet visibility if authenticated
     if (authHeader?.startsWith('Bearer ')) {
@@ -101,14 +103,22 @@ export class VersionAndSystemController {
         const claims = verifyBearerToken(authHeader);
         await pool.query(
           `INSERT INTO device_version_reports
-             (employee_id, employee_code, device_model, android_version, installed_version, last_checked_at)
-           VALUES ($1, $2, $3, $4, $5, NOW())
+             (employee_id, employee_code, company_id, device_model, android_version, installed_version, last_checked_at)
+           VALUES ($1, $2, $3, $4, $5, $6, NOW())
            ON CONFLICT (employee_code, device_model)
            DO UPDATE SET
+             company_id = COALESCE(EXCLUDED.company_id, device_version_reports.company_id),
              android_version = EXCLUDED.android_version,
              installed_version = EXCLUDED.installed_version,
              last_checked_at = NOW()`,
-          [claims.sub, claims.code, deviceModel.slice(0, 110), androidVersion.slice(0, 30), installed],
+          [
+            claims.sub,
+            claims.code,
+            claims.companyId || null,
+            deviceModel.slice(0, 110),
+            androidVersion.slice(0, 30),
+            installed,
+          ],
         );
       } catch {
         // Never fail version check on reporting error
@@ -143,7 +153,9 @@ export class VersionAndSystemController {
     );
     const latest = sorted[0];
 
-    const newerAvailable = compareSemVer(latest.version_name, installed) > 0;
+    const newerAvailable =
+      compareSemVer(latest.version_name, installed) > 0 ||
+      (installedCode > 0 && Number(latest.version_code || 0) > installedCode);
     const belowMinimum = compareSemVer(installed, latest.min_supported_version) < 0;
     const isMandatory = belowMinimum || (newerAvailable && latest.update_type === 'MANDATORY');
 
@@ -200,8 +212,10 @@ export class VersionAndSystemController {
       pool.query(
         `SELECT employee_code, device_model, android_version, installed_version, last_checked_at
          FROM device_version_reports
+         WHERE ($1::boolean = TRUE OR company_id = $2)
          ORDER BY last_checked_at DESC
          LIMIT 200`,
+        [Boolean(claims.isSuperAdmin), claims.companyId || ''],
       ),
     ]);
 
@@ -233,7 +247,7 @@ export class VersionAndSystemController {
     },
   ) {
     const claims = verifyBearerToken(authHeader);
-    requireRoles(claims, ['ADMIN']);
+    requireSuperAdminClaim(claims);
 
     const versionName = (body.versionName || '').trim();
     const releaseTitle = (body.releaseTitle || '').trim();
@@ -321,7 +335,7 @@ export class VersionAndSystemController {
     },
   ) {
     const claims = verifyBearerToken(authHeader);
-    requireRoles(claims, ['ADMIN']);
+    requireSuperAdminClaim(claims);
 
     const existing = await pool.query(`SELECT * FROM app_versions WHERE id = $1`, [id]);
     if (existing.rows.length === 0) {
@@ -363,7 +377,7 @@ export class VersionAndSystemController {
     @Param('id') id: string,
   ) {
     const claims = verifyBearerToken(authHeader);
-    requireRoles(claims, ['ADMIN']);
+    requireSuperAdminClaim(claims);
 
     const res = await pool.query(
       `UPDATE app_versions
@@ -396,7 +410,7 @@ export class VersionAndSystemController {
     @Param('id') id: string,
   ) {
     const claims = verifyBearerToken(authHeader);
-    requireRoles(claims, ['ADMIN']);
+    requireSuperAdminClaim(claims);
 
     const res = await pool.query(
       `UPDATE app_versions

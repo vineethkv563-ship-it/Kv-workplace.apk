@@ -167,11 +167,13 @@ fun OfficeOsAppShell(
         )
     }
 
-    // Strictly guarantee Staff Mode Notification Blocking NEVER affects Admin, Super Admin,
-    // Supervisor, or signed-out sessions inside MainActivity / OfficeOsAppShell.
-    LaunchedEffect(uiState.currentUser?.role) {
-        if (uiState.currentUser?.role != UserRole.EMPLOYEE) {
+    // Strictly guarantee Staff Mode Notification Blocking and WorkHomeAlias NEVER affect
+    // Admin, Super Admin, Supervisor, or signed-out sessions — ONLY after initial state loads
+    // so reopening the app during an active Staff session never prematurely disarms Staff Mode.
+    LaunchedEffect(uiState.isLoading, uiState.currentUser?.role) {
+        if (!uiState.isLoading && uiState.currentUser?.role != UserRole.EMPLOYEE) {
             StaffNotificationGuard.deactivate(context)
+            KioskLauncherController.disableHomeLauncherComponent(context)
         }
     }
 
@@ -383,12 +385,18 @@ fun OfficeOsAppShell(
         return
     }
 
-    LaunchedEffect(uiState.isLoading, currentUser?.id, currentUser?.role, currentUser?.mustChangePassword) {
+    LaunchedEffect(
+        uiState.isLoading,
+        currentUser?.id,
+        currentUser?.role,
+        currentUser?.mustChangePassword,
+        uiState.preferences.authToken
+    ) {
         if (!uiState.isLoading && activity != null) {
             if (currentUser != null && currentUser.role == UserRole.EMPLOYEE && !currentUser.mustChangePassword) {
                 if (!launchedWorkLauncher) {
-                    launchedWorkLauncher = true
-                    KioskLauncherController.openWorkLauncher(activity)
+                    val opened = KioskLauncherController.openWorkLauncher(activity)
+                    launchedWorkLauncher = opened
                 }
             } else {
                 launchedWorkLauncher = false
@@ -689,6 +697,8 @@ fun OfficeOsAppShell(
                 },
                 companyRequests = companyRequests,
                 onDecideOperationalRequest = viewModel::decideStaffOperationalRequest,
+                onTerminateOverdueSession = viewModel::supervisorTerminateOverdueSession,
+                onReconcileOverdueShifts = viewModel::reconcileOverdueShiftRecords,
                 onShowMessage = housekeepingViewModel::showMessage,
                 modifier = Modifier.fillMaxSize()
             )
@@ -1029,7 +1039,14 @@ fun OfficeOsAppShell(
 
                         showBatteryDashboardSubView -> AdminBatteryDashboardScreen(
                             actor = currentUser,
-                            companies = companyState.companies,
+                            companies = if (isSuperAdmin) {
+                                companyState.companies
+                            } else {
+                                companyState.companies.filter {
+                                    it.id == currentUser.companyId ||
+                                        it.name.equals(currentUser.companyName, ignoreCase = true)
+                                }
+                            },
                             batteryState = batteryState,
                             batteryViewModel = batteryViewModel
                         )
@@ -1147,8 +1164,23 @@ fun OfficeOsAppShell(
                                     adminHousekeepingSubTab = 2
                                     selectedRoute = "admin_housekeeping"
                                 },
-                                pendingPasswordResetCount = enterpriseState.passwordResetRequests.count {
-                                    it.status == PasswordResetStatus.PENDING
+                                pendingPasswordResetCount = if (isSuperAdmin) {
+                                    enterpriseState.passwordResetRequests.count {
+                                        it.status == PasswordResetStatus.PENDING
+                                    }
+                                } else {
+                                    val ownEmpIds = uiState.allEmployees
+                                        .filter {
+                                            it.role != UserRole.ADMIN && (
+                                                (currentUser.companyId.isNotBlank() && it.companyId == currentUser.companyId) ||
+                                                    it.companyName.equals(currentUser.companyName, ignoreCase = true)
+                                                )
+                                        }
+                                        .map { it.id }
+                                        .toSet()
+                                    enterpriseState.passwordResetRequests.count {
+                                        it.status == PasswordResetStatus.PENDING && it.employeeId in ownEmpIds
+                                    }
                                 },
                                 onOpenAiChatbot = { showAiChatbotSubView = true },
                                 onOpenOrgAndShifts = { showOrgAndShiftsSubView = true },
@@ -1156,8 +1188,19 @@ fun OfficeOsAppShell(
                                 onOpenWeeklyRoster = { showWeeklyRosterSubView = true },
                                 isSuperAdmin = isSuperAdmin,
                                 currentAdmin = currentUser,
-                                registeredCompanies = companyState.companies,
-                                companyDevices = companyState.companyDevices,
+                                registeredCompanies = if (isSuperAdmin) {
+                                    companyState.companies
+                                } else {
+                                    companyState.companies.filter {
+                                        it.id == currentUser.companyId ||
+                                            it.name.equals(currentUser.companyName, ignoreCase = true)
+                                    }
+                                },
+                                companyDevices = if (isSuperAdmin) {
+                                    companyState.companyDevices
+                                } else {
+                                    companyState.companyDevices.filter { it.companyId == currentUser.companyId }
+                                },
                                 isCompanyOpsBusy = companyState.isBusy,
                                 onGenerateCompanyCode = companyViewModel::generateSuggestedCode,
                                 onSyncOrganizations = { companyViewModel.syncOrganizationsSuperAdmin(currentUser) },
@@ -1185,9 +1228,25 @@ fun OfficeOsAppShell(
                                 onUpdateOrganizationLogoUrl = { company, url ->
                                     companyViewModel.updateCompanyLogoUrlSuperAdmin(currentUser, company, url)
                                 },
+                                onUpdateOrganizationCode = { company, updatedName, updatedCode, onSaved ->
+                                    companyViewModel.updateCompanySuperAdmin(
+                                        actor = currentUser,
+                                        company = company,
+                                        updatedName = updatedName,
+                                        updatedAddress = company.address,
+                                        updatedPhone = company.contactPhone,
+                                        updatedLogoPath = company.logoPath,
+                                        isActive = company.effectiveActive,
+                                        geofenceRequired = company.geofenceRequired,
+                                        allowCompanySwitchWhenIdle = company.allowCompanySwitchWhenIdle,
+                                        maxDevices = company.maxDevices,
+                                        updatedCompanyCode = updatedCode,
+                                        onSaved = onSaved
+                                    )
+                                },
                                 verifiedCompanyName = verifiedCompanyName,
                                 verifiedCompanyCode = verifiedCompanyCode,
-                                registeredCompanyCount = companyState.companies.size,
+                                registeredCompanyCount = if (isSuperAdmin) companyState.companies.size else 1,
                                 activeBatteryAlertCount = batteryState.alerts.count { alert ->
                                     alert.status == BatteryAlertStatus.ACTIVE &&
                                         (isSuperAdmin || alert.companyId == currentUser.companyId ||

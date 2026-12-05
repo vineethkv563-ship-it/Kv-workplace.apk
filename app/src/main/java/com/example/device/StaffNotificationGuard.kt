@@ -1,5 +1,6 @@
 package com.example.device
 
+import android.app.Notification
 import android.content.Context
 import android.content.Intent
 import android.provider.Settings
@@ -12,12 +13,17 @@ import kotlinx.coroutines.flow.update
 
 /**
  * Live observable telemetry for Staff Mode Notification Blocking & Application Access Shield.
+ *
+ * Policy Guarantee:
+ * - Automatic Do Not Disturb (DND) is NEVER activated by KV Workplace (`isDndSuppressionActive` is
+ *   always `false`). Incoming calls ring, vibrate, and show normally per device settings.
  */
 data class StaffNotificationGuardState(
     val isStaffModeBlockingActive: Boolean = false,
     val isNotificationListenerEnabled: Boolean = false,
     val isListenerServiceConnected: Boolean = false,
     val isDndSuppressionActive: Boolean = false,
+    val isIncomingCallsAlwaysAllowed: Boolean = true,
     val approvedPackageCount: Int = 0,
     val blockedNotificationsCount: Int = 0,
     val lastBlockedPackage: String? = null,
@@ -37,31 +43,41 @@ data class StaffNotificationGuardState(
  * - NEVER activates for `UserRole.ADMIN`, `UserRole.SUPER_ADMIN`, `UserRole.SUPERVISOR`,
  *   or signed-out sessions. Any non-employee role immediately disarms the guard and restores
  *   normal Android notification delivery.
- * - Persists armed state and Admin-approved package allowlist in private SharedPreferences so
- *   `StaffNotificationBlockerService` remains synchronized across service reconnects during
- *   an active Staff shift, and clears cleanly upon Shift Logout, Emergency Unlock, or policy release.
+ * - NEVER activates Android Do Not Disturb (DND) or alters the device's ringer/vibration/call
+ *   alert settings. Incoming calls from supervisors, managers, and authorized contacts always
+ *   ring and vibrate normally.
+ * - Blocks unauthorized third-party app notifications (WhatsApp, Instagram, Facebook, etc.),
+ *   preventing tap-to-open escapes, inline quick replies, shortcuts, and pop-ups without DND.
  */
 object StaffNotificationGuard {
+
+    /** Explicitly guarantees KV Workplace never automatically activates Do Not Disturb (DND). */
+    const val AUTOMATIC_DND_ENABLED: Boolean = false
 
     private const val PREFS_NAME = "kv_staff_notification_guard_prefs"
     private const val KEY_IS_ACTIVE = "is_staff_blocking_active"
     private const val KEY_ACTIVE_ROLE = "active_role"
     private const val KEY_APPROVED_PACKAGES = "approved_packages"
     private const val KEY_BLOCKED_COUNT = "blocked_count"
-    private const val KEY_SAVED_INTERRUPTION_FILTER = "saved_interruption_filter"
+    private const val KEY_LEGACY_SAVED_INTERRUPTION_FILTER = "saved_interruption_filter"
     private const val NO_SAVED_FILTER = -1
 
     /**
-     * Minimal OS telecom & clock packages always permitted so incoming work/emergency calls
-     * and system alarms are never disrupted during Staff Mode.
+     * Essential OS telecom, dialer, in-call UI, and clock packages always permitted so incoming
+     * phone calls and system alarms are NEVER suppressed or hidden during Staff Mode.
      */
     val ESSENTIAL_SYSTEM_NOTIFICATION_PACKAGES: Set<String> = setOf(
         "com.android.server.telecom",
         "com.android.phone",
         "com.android.incallui",
+        "com.android.dialer",
         "com.google.android.dialer",
         "com.samsung.android.incallui",
         "com.samsung.android.dialer",
+        "com.oplus.dialer",
+        "com.oneplus.dialer",
+        "com.vivo.dialer",
+        "com.asus.dialer",
         "com.android.deskclock",
         "com.google.android.deskclock",
         "com.sec.android.app.clockpackage"
@@ -74,24 +90,33 @@ object StaffNotificationGuard {
     private var liveServiceRef: StaffNotificationBlockerService? = null
 
     /**
-     * Pure deterministic policy check — strictly enforces Staff-only scope and allowlist rules.
+     * Pure deterministic policy check — strictly enforces Staff-only scope, call preservation,
+     * and allowlist rules without relying on DND.
      *
      * Returns `true` ONLY when:
      * 1. Staff Mode blocking is actively armed,
      * 2. Active role is strictly `UserRole.EMPLOYEE`,
-     * 3. Notification source package is not KV Workplace itself,
-     * 4. Notification source package is not an essential telecom/alarm system component, AND
-     * 5. Notification source package is not in the Admin-approved corporate allowlist.
+     * 3. Notification is NOT an incoming/ongoing call (`Notification.CATEGORY_CALL`) or alarm,
+     * 4. Notification source package is not KV Workplace itself,
+     * 5. Notification source package is not an essential telecom/dialer/alarm component, AND
+     * 6. Notification source package is not in the Admin-approved corporate allowlist.
      */
     fun shouldBlockNotification(
         isStaffModeBlockingActive: Boolean,
         activeRole: String?,
         sourcePackage: String?,
         hostPackage: String,
-        approvedPackages: Set<String>
+        approvedPackages: Set<String>,
+        notificationCategory: String? = null
     ): Boolean {
         if (!isStaffModeBlockingActive) return false
         if (activeRole != UserRole.EMPLOYEE) return false
+        // Incoming & active phone calls and system alarms must ALWAYS remain noticeable
+        if (notificationCategory == Notification.CATEGORY_CALL ||
+            notificationCategory == Notification.CATEGORY_ALARM
+        ) {
+            return false
+        }
         val pkg = sourcePackage?.trim()?.takeIf { it.isNotEmpty() } ?: return false
         if (pkg == hostPackage) return false
         if (pkg in ESSENTIAL_SYSTEM_NOTIFICATION_PACKAGES) return false
@@ -102,6 +127,7 @@ object StaffNotificationGuard {
     /**
      * Arms Staff Mode notification blocking strictly for `UserRole.EMPLOYEE`.
      * For Admin, Super Admin, Supervisor, or disabled notification policy, immediately disarms.
+     * Never activates DND or alters call ringtone/vibration settings.
      */
     fun activateForStaffMode(
         context: Context,
@@ -139,6 +165,8 @@ object StaffNotificationGuard {
             it.copy(
                 isStaffModeBlockingActive = true,
                 isNotificationListenerEnabled = listenerEnabled,
+                isDndSuppressionActive = false,
+                isIncomingCallsAlwaysAllowed = true,
                 approvedPackageCount = normalizedAllowed.size,
                 blockedNotificationsCount = existingCount
             )
@@ -149,8 +177,8 @@ object StaffNotificationGuard {
 
     /**
      * Completely disarms Staff Mode notification blocking and restores standard Android
-     * notification delivery. Always called on Shift Logout, Emergency Unlock, Festival Mode
-     * release, and whenever Admin, Super Admin, or Supervisor is active.
+     * notification delivery. Always called on Automatic Shift Exit, Shift Logout, Emergency Unlock,
+     * Festival Mode release, and whenever Admin, Super Admin, or Supervisor is active.
      */
     fun deactivate(context: Context) {
         val appContext = context.applicationContext
@@ -168,6 +196,7 @@ object StaffNotificationGuard {
                 isStaffModeBlockingActive = false,
                 isNotificationListenerEnabled = listenerEnabled,
                 isDndSuppressionActive = false,
+                isIncomingCallsAlwaysAllowed = true,
                 approvedPackageCount = 0,
                 blockedNotificationsCount = 0,
                 lastBlockedPackage = null,
@@ -193,6 +222,8 @@ object StaffNotificationGuard {
                 isStaffModeBlockingActive = isActive,
                 isNotificationListenerEnabled = listenerEnabled,
                 isListenerServiceConnected = liveServiceRef != null,
+                isDndSuppressionActive = false,
+                isIncomingCallsAlwaysAllowed = true,
                 approvedPackageCount = allowed.size,
                 blockedNotificationsCount = count
             )
@@ -201,7 +232,11 @@ object StaffNotificationGuard {
     }
 
     /** Checks persisted state directly (safe across cold service restarts). */
-    fun shouldBlockPackage(context: Context, sourcePackage: String?): Boolean {
+    fun shouldBlockPackage(
+        context: Context,
+        sourcePackage: String?,
+        notificationCategory: String? = null
+    ): Boolean {
         val appContext = context.applicationContext
         val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val isActive = prefs.getBoolean(KEY_IS_ACTIVE, false)
@@ -212,7 +247,8 @@ object StaffNotificationGuard {
             activeRole = activeRole,
             sourcePackage = sourcePackage,
             hostPackage = appContext.packageName,
-            approvedPackages = approved
+            approvedPackages = approved,
+            notificationCategory = notificationCategory
         )
     }
 
@@ -235,7 +271,8 @@ object StaffNotificationGuard {
         _state.update {
             it.copy(
                 isListenerServiceConnected = true,
-                isNotificationListenerEnabled = true
+                isNotificationListenerEnabled = true,
+                isDndSuppressionActive = false
             )
         }
     }
@@ -250,10 +287,6 @@ object StaffNotificationGuard {
                 isDndSuppressionActive = false
             )
         }
-    }
-
-    internal fun updateDndSuppressionStatus(active: Boolean) {
-        _state.update { it.copy(isDndSuppressionActive = active) }
     }
 
     internal fun recordBlockedNotification(context: Context, packageName: String) {
@@ -271,18 +304,16 @@ object StaffNotificationGuard {
         }
     }
 
-    internal fun savePriorInterruptionFilterIfUnset(context: Context, filter: Int) {
+    /**
+     * One-time migration cleanup: if an older KV Workplace version saved a prior interruption filter
+     * before automatic DND was removed, return it once so the service can restore normal calls and
+     * clear the legacy key permanently.
+     */
+    internal fun consumeLegacySavedInterruptionFilter(context: Context): Int? {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        if (prefs.getInt(KEY_SAVED_INTERRUPTION_FILTER, NO_SAVED_FILTER) == NO_SAVED_FILTER) {
-            prefs.edit().putInt(KEY_SAVED_INTERRUPTION_FILTER, filter).apply()
-        }
-    }
-
-    internal fun consumeSavedInterruptionFilter(context: Context): Int? {
-        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val saved = prefs.getInt(KEY_SAVED_INTERRUPTION_FILTER, NO_SAVED_FILTER)
+        val saved = prefs.getInt(KEY_LEGACY_SAVED_INTERRUPTION_FILTER, NO_SAVED_FILTER)
         if (saved == NO_SAVED_FILTER) return null
-        prefs.edit().remove(KEY_SAVED_INTERRUPTION_FILTER).apply()
+        prefs.edit().remove(KEY_LEGACY_SAVED_INTERRUPTION_FILTER).apply()
         return saved
     }
 

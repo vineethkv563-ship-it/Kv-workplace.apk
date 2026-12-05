@@ -431,13 +431,19 @@ async function seedMultiDeviceCarelonAndBeta(ts) {
   const staffDb = authDb('phone-d-staff', { email: 'staff.carelon@gmail.com', email_verified: true });
   const betaDb = authDb('phone-e-beta', { email: 'admin.beta@gmail.com', email_verified: true });
 
-  // Phone A (Super Admin) creates Carelon & Company B centralized workspaces with role proofs
+  // Phone A (Super Admin) creates Carelon & Company B centralized workspaces with isolated role_secrets/proofs
   await assertSucceeds(
     superDb.doc('companies/comp-carelon').set({
       companyCode: 'CARELONDTSS',
       companyName: 'Carelon',
       companyStatus: 'ACTIVE',
       ownerUid: 'phone-a-super',
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+  await assertSucceeds(
+    superDb.doc('companies/comp-carelon/role_secrets/proofs').set({
       adminRoleProof: adminProof,
       supervisorRoleProof: supervisorProof,
       createdAt: ts,
@@ -450,6 +456,12 @@ async function seedMultiDeviceCarelonAndBeta(ts) {
       companyName: 'Beta Facilities',
       companyStatus: 'ACTIVE',
       ownerUid: 'phone-a-super',
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+  await assertSucceeds(
+    superDb.doc('companies/comp-beta/role_secrets/proofs').set({
       adminRoleProof: deriveRoleProof('comp-beta', 'BETACORP2026', 'ADMIN'),
       supervisorRoleProof: deriveRoleProof('comp-beta', 'BETACORP2026', 'SUPERVISOR'),
       createdAt: ts,
@@ -1024,106 +1036,40 @@ test('Test G – Strict Multi-Company Isolation: Company B Admin (Phone E) is DE
     })
   );
 });
-
-test('Test H – Live Admin-to-Staff Broadcast Communication, Supervisor Shift Reports & Device Heartbeat First-Read', async () => {
+test('Test I – Security Hardening: Role Proofs Isolated in Unreadable role_secrets/proofs & Staff Escalation Blocked', async () => {
   const ts = pastDate(5000);
-  const { adminDb, supervisorDb, staffDb, betaDb } = await seedMultiDeviceCarelonAndBeta(ts);
+  const { superDb, staffDb, betaDb } = await seedMultiDeviceCarelonAndBeta(ts);
 
-  // 1. Fresh Staff phone reads non-existent device_sync doc before first heartbeat (MUST succeed without PERMISSION_DENIED)
-  const freshHeartbeatSnap = await assertSucceeds(
-    staffDb.doc('companies/comp-carelon/device_sync/DEV-NEW-STAFF_phone-d').get()
-  );
-  assert.equal(freshHeartbeatSnap.exists, false);
+  // 1. Staff reads company workspace metadata -> NEVER receives adminRoleProof or supervisorRoleProof
+  const compSnap = await assertSucceeds(staffDb.doc('companies/comp-carelon').get());
+  assert.equal(compSnap.data().companyCode, 'CARELONDTSS');
+  assert.equal(compSnap.data().adminRoleProof, undefined);
+  assert.equal(compSnap.data().supervisorRoleProof, undefined);
 
-  // 2. Admin (Phone B) publishes Live Broadcast communication event -> Staff (Phone D) & Supervisor (Phone C) read it
-  await assertSucceeds(
-    adminDb.doc('companies/comp-carelon/sync_state/live_broadcast').set({
-      companyId: 'comp-carelon',
-      eventId: 'evt-duty-mode-01',
-      module: 'WORKPLACE_MODE',
-      title: 'Workplace Mode Updated',
-      message: 'Admin switched Carelon to Festival Mode (Annual Celebration).',
-      actorName: 'Carelon Admin',
-      actorRole: 'ADMIN',
-      eventTimestampMillis: Date.now(),
-      recentEvents: [
-        {
-          eventId: 'evt-duty-mode-01',
-          module: 'WORKPLACE_MODE',
-          title: 'Workplace Mode Updated',
-          message: 'Admin switched Carelon to Festival Mode (Annual Celebration).',
-          actorName: 'Carelon Admin',
-          timestampMillis: Date.now(),
-        },
-      ],
-      revision: 1,
-      updatedByCode: 'ADM_CARELON',
-      updatedByUid: 'phone-b-admin',
-      createdAt: ts,
-      updatedAt: ts,
-    })
-  );
+  // 2. Staff and cross-company Admin are strictly DENIED reading role_secrets/proofs
+  await assertFails(staffDb.doc('companies/comp-carelon/role_secrets/proofs').get());
+  await assertFails(betaDb.doc('companies/comp-carelon/role_secrets/proofs').get());
 
-  const staffBroadcastSnap = await assertSucceeds(
-    staffDb.doc('companies/comp-carelon/sync_state/live_broadcast').get()
-  );
-  assert.equal(staffBroadcastSnap.data().title, 'Workplace Mode Updated');
-  assert.equal(staffBroadcastSnap.data().module, 'WORKPLACE_MODE');
+  // 3. Super Admin (owner) CAN read role_secrets/proofs
+  const secretSnap = await assertSucceeds(superDb.doc('companies/comp-carelon/role_secrets/proofs').get());
+  assert.equal(typeof secretSnap.data().adminRoleProof, 'string');
 
-  // Staff CANNOT forge Admin broadcast announcements; Beta company CANNOT read Carelon broadcasts
+  // 4. Staff attempting to self-escalate to ADMIN or SUPERVISOR without valid secret proof is DENIED
   await assertFails(
-    staffDb.doc('companies/comp-carelon/sync_state/live_broadcast').update({
-      title: 'Forged Notice',
-      updatedByUid: 'phone-d-staff',
-      updatedAt: pastDate(1000),
+    staffDb.doc('companies/comp-carelon/members/phone-d-staff').update({
+      syncRole: 'ADMIN',
+      roleProof: 'guessed-proof-value-0123456789abcdef',
+      updatedAt: pastDate(500),
     })
   );
   await assertFails(
-    betaDb.doc('companies/comp-carelon/sync_state/live_broadcast').get()
-  );
-
-  // 3. Supervisor/Admin publishes Supervisor Shift Reports -> Staff reads live On-Duty board
-  await assertSucceeds(
-    supervisorDb.doc('companies/comp-carelon/sync_state/supervisor_shift_reports').set({
-      companyId: 'comp-carelon',
-      reports: [
-        {
-          id: 'rep-1',
-          companyId: 'comp-carelon',
-          supervisorCode: 'SUP01',
-          supervisorName: 'Ananya Rao',
-          reportedShiftName: '1st Shift',
-          status: 'ON_DUTY',
-          rosterDate: '2026-12-04',
-        },
-      ],
-      revision: 1,
-      updatedByCode: 'SUP01',
-      updatedByUid: 'phone-c-sup',
-      createdAt: ts,
-      updatedAt: ts,
+    staffDb.doc('companies/comp-carelon/members/phone-d-staff').update({
+      syncRole: 'SUPERVISOR',
+      roleProof: 'guessed-proof-value-0123456789abcdef',
+      updatedAt: pastDate(500),
     })
-  );
-
-  const staffShiftBoardSnap = await assertSucceeds(
-    staffDb.doc('companies/comp-carelon/sync_state/supervisor_shift_reports').get()
-  );
-  assert.equal(staffShiftBoardSnap.data().reports[0].supervisorName, 'Ananya Rao');
-
-  // Staff CANNOT alter Supervisor Shift Reports; Beta company CANNOT read
-  await assertFails(
-    staffDb.doc('companies/comp-carelon/sync_state/supervisor_shift_reports').update({
-      revision: 2,
-      updatedByUid: 'phone-d-staff',
-      updatedAt: pastDate(1000),
-    })
-  );
-  await assertFails(
-    betaDb.doc('companies/comp-carelon/sync_state/supervisor_shift_reports').get()
   );
 });
-
-
 test('Test H – Live Admin-to-Staff Broadcast Communication, Supervisor Shift Reports & Device Heartbeat First-Read', async () => {
   const ts = pastDate(5000);
   const { adminDb, supervisorDb, staffDb, betaDb } = await seedMultiDeviceCarelonAndBeta(ts);

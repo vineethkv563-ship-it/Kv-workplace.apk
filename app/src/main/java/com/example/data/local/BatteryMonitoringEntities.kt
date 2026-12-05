@@ -3,6 +3,7 @@ package com.example.data.local
 import androidx.room.Entity
 import androidx.room.Index
 import androidx.room.PrimaryKey
+import java.util.Locale
 import java.util.UUID
 
 object BatteryAttributionStatus {
@@ -72,11 +73,11 @@ data class BatteryUsageRecordEntity(
     val displayBatteryValue: String
         get() = when {
             attributionStatus == BatteryAttributionStatus.REPORTED && batteryPercent != null -> {
-                val mahSuffix = estimatedMah?.let { " (${String.format("%.0f", it)} mAh)" } ?: ""
-                "${String.format("%.1f", batteryPercent)}%$mahSuffix"
+                val mahSuffix = estimatedMah?.let { " (${String.format(Locale.US, "%.0f", it)} mAh)" } ?: ""
+                "${String.format(Locale.US, "%.1f", batteryPercent)}%$mahSuffix"
             }
             attributionStatus == BatteryAttributionStatus.REPORTED && estimatedMah != null ->
-                "${String.format("%.0f", estimatedMah)} mAh"
+                "${String.format(Locale.US, "%.0f", estimatedMah)} mAh"
             else -> "Data Unavailable"
         }
 
@@ -121,8 +122,8 @@ data class BatteryAlertEntity(
     val displayBatteryValue: String
         get() = when {
             attributionStatus == BatteryAttributionStatus.REPORTED && batteryPercent != null -> {
-                val mahSuffix = estimatedMah?.let { " (${String.format("%.0f", it)} mAh)" } ?: ""
-                "${String.format("%.1f", batteryPercent)}%$mahSuffix"
+                val mahSuffix = estimatedMah?.let { " (${String.format(Locale.US, "%.0f", it)} mAh)" } ?: ""
+                "${String.format(Locale.US, "%.1f", batteryPercent)}%$mahSuffix"
             }
             else -> "Data Unavailable"
         }

@@ -12,6 +12,7 @@ import com.example.data.local.EmployeeEntity
 import com.example.data.local.GeofenceSiteEntity
 import com.example.data.local.LocationPingEntity
 import com.example.data.local.ManagedDeviceEntity
+import com.example.data.local.OverdueShiftRecordEntity
 import com.example.data.local.SecurityAuditEntity
 import com.example.data.local.SessionPreferences
 import com.example.data.local.CompanyEntity
@@ -56,6 +57,7 @@ data class OfficeOsUiState(
     val geofenceSites: List<GeofenceSiteEntity> = emptyList(),
     val managedDevices: List<ManagedDeviceEntity> = emptyList(),
     val auditLogs: List<SecurityAuditEntity> = emptyList(),
+    val overdueShiftRecords: List<OverdueShiftRecordEntity> = emptyList(),
     val pendingSyncCount: Int = 0,
     val devicePosture: DevicePostureSnapshot? = null,
     val telephonyState: TelephonyMonitorState = TelephonyMonitorState(),
@@ -82,7 +84,8 @@ private data class CoreRecordsBundle(
     val audits: List<SecurityAuditEntity>,
     val pendingSync: Int,
     val supervisors: List<SupervisorDeploymentEntity>,
-    val allowedApps: List<AllowedAppEntity>
+    val allowedApps: List<AllowedAppEntity>,
+    val overdueShiftRecords: List<OverdueShiftRecordEntity>
 )
 
 private data class TransientUiState(
@@ -160,11 +163,12 @@ class OfficeOsViewModel(
         },
         combine(
             repository.allSupervisorsFlow.distinctUntilChanged(),
-            repository.allowedWorkAppsFlow.distinctUntilChanged()
-        ) { supervisors, apps ->
-            supervisors to apps
+            repository.allowedWorkAppsFlow.distinctUntilChanged(),
+            repository.overdueShiftRecordsFlow.distinctUntilChanged()
+        ) { supervisors, apps, overdueRecords ->
+            Triple(supervisors, apps, overdueRecords)
         }
-    ) { first, second, (supervisors, apps) ->
+    ) { first, second, (supervisors, apps, overdueRecords) ->
         @Suppress("UNCHECKED_CAST")
         CoreRecordsBundle(
             employees = first[0] as List<EmployeeEntity>,
@@ -176,7 +180,8 @@ class OfficeOsViewModel(
             audits = second[2] as List<SecurityAuditEntity>,
             pendingSync = second[3] as Int,
             supervisors = supervisors,
-            allowedApps = apps
+            allowedApps = apps,
+            overdueShiftRecords = overdueRecords
         )
     }.distinctUntilChanged()
 
@@ -236,6 +241,7 @@ class OfficeOsViewModel(
             geofenceSites = core.sites,
             managedDevices = core.devices,
             auditLogs = core.audits,
+            overdueShiftRecords = core.overdueShiftRecords,
             pendingSyncCount = core.pendingSync,
             devicePosture = posture,
             telephonyState = telephony,
@@ -558,9 +564,50 @@ class OfficeOsViewModel(
         viewModelScope.launch {
             repository.shiftLogout(actor, user)
             transientState.value = TransientUiState(
-                statusBanner = "Shift logged out. Returned to normal UI."
+                statusBanner = "Shift logged out. Returning to personal home launcher."
             )
             onCompleted()
+        }
+    }
+
+    fun autoShiftCompleteLogout(
+        reason: String = "Automatic logout on shift completion",
+        onCompleted: () -> Unit = {}
+    ) {
+        val user = uiState.value.currentUser
+        callDurationMonitor.stopMonitoring()
+        viewModelScope.launch {
+            repository.autoShiftCompleteLogout(user, reason)
+            transientState.value = TransientUiState(
+                statusBanner = "Shift completed. Returning to personal home launcher."
+            )
+            onCompleted()
+        }
+    }
+
+    fun reconcileOverdueShiftRecords() {
+        viewModelScope.launch {
+            runCatching { repository.reconcileOverdueShiftRecords() }
+        }
+    }
+
+    fun supervisorTerminateOverdueSession(
+        attendanceSessionId: String,
+        employeeId: String
+    ) {
+        val supervisor = uiState.value.currentUser ?: return
+        viewModelScope.launch {
+            val res = repository.supervisorTerminateOverdueSession(
+                supervisor = supervisor,
+                attendanceSessionId = attendanceSessionId,
+                employeeId = employeeId
+            )
+            transientState.value = transientState.value.copy(
+                statusBanner = res.fold(
+                    onSuccess = { it },
+                    onFailure = { it.message ?: "Unable to terminate overdue session." }
+                )
+            )
         }
     }
 

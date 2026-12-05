@@ -525,4 +525,99 @@ class CompanyVerificationModuleTest {
         assertEquals("", clearedUrl)
         assertEquals("", db.enterprisePortalDao().findCompanyByCode("VERTEX01")!!.logoPath)
     }
+
+    @Test
+    fun superAdminCanEditCompanyCode_syncsDevicesAndVault_andBlocksDuplicatesOrNonSuperAdmin() = runTest {
+        officeRepo.ensureBootstrapData()
+        enterpriseRepo.ensureEnterpriseBootstrapData()
+        vault.clearVerifiedCompany()
+
+        val superAdmin = db.officeOsDao().findEmployeeByCode("admin")!!
+        val normalAdmin = db.officeOsDao().findEmployeeByCode("CAR-ADMIN")!!
+        val carelon = db.enterprisePortalDao().findCompanyByCode("CARELONDTSS")!!
+
+        // Verify & bind Carelon on this device so we can confirm vault & device rows stay in sync
+        val verified = (companyRepo.verifyCompanyCode("CARELONDTSS") as CompanyVerifyOutcome.Verified).company
+        assertTrue(companyRepo.confirmAndBindVerifiedCompany(verified).isSuccess)
+        assertEquals("CARELONDTSS", vault.getSnapshot().verifiedCompanyCode)
+
+        // Normal Company Admin is strictly denied from editing company code
+        val deniedEdit = companyRepo.updateCompanyAsSuperAdmin(
+            actor = normalAdmin,
+            company = carelon,
+            updatedName = carelon.name,
+            updatedAddress = carelon.address,
+            updatedPhone = carelon.contactPhone,
+            updatedLogoPath = carelon.logoPath,
+            isActive = true,
+            geofenceRequired = carelon.geofenceRequired,
+            allowCompanySwitchWhenIdle = carelon.allowCompanySwitchWhenIdle,
+            maxDevices = carelon.maxDevices,
+            updatedCompanyCode = "CARELONNEW"
+        )
+        assertTrue(deniedEdit.isFailure)
+        assertTrue(deniedEdit.exceptionOrNull() is SecurityException)
+
+        // Short (< 3 chars) company code is rejected
+        val shortCodeEdit = companyRepo.updateCompanyAsSuperAdmin(
+            actor = superAdmin,
+            company = carelon,
+            updatedName = carelon.name,
+            updatedAddress = carelon.address,
+            updatedPhone = carelon.contactPhone,
+            updatedLogoPath = carelon.logoPath,
+            isActive = true,
+            geofenceRequired = carelon.geofenceRequired,
+            allowCompanySwitchWhenIdle = carelon.allowCompanySwitchWhenIdle,
+            maxDevices = carelon.maxDevices,
+            updatedCompanyCode = "AB"
+        )
+        assertTrue(shortCodeEdit.isFailure)
+
+        // Duplicate code belonging to another company (ABCFACILITY) is rejected
+        val duplicateEdit = companyRepo.updateCompanyAsSuperAdmin(
+            actor = superAdmin,
+            company = carelon,
+            updatedName = carelon.name,
+            updatedAddress = carelon.address,
+            updatedPhone = carelon.contactPhone,
+            updatedLogoPath = carelon.logoPath,
+            isActive = true,
+            geofenceRequired = carelon.geofenceRequired,
+            allowCompanySwitchWhenIdle = carelon.allowCompanySwitchWhenIdle,
+            maxDevices = carelon.maxDevices,
+            updatedCompanyCode = "ABCFACILITY"
+        )
+        assertTrue(duplicateEdit.isFailure)
+
+        // Super Admin successfully changes Carelon's company code (normalized uppercase, trimmed)
+        val updated = companyRepo.updateCompanyAsSuperAdmin(
+            actor = superAdmin,
+            company = carelon,
+            updatedName = "Carelon Global",
+            updatedAddress = carelon.address,
+            updatedPhone = carelon.contactPhone,
+            updatedLogoPath = carelon.logoPath,
+            isActive = true,
+            geofenceRequired = carelon.geofenceRequired,
+            allowCompanySwitchWhenIdle = carelon.allowCompanySwitchWhenIdle,
+            maxDevices = carelon.maxDevices,
+            updatedCompanyCode = "  carelon-2026 "
+        ).getOrThrow()
+
+        assertEquals("CARELON-2026", updated.companyCode)
+        assertEquals("Carelon Global", updated.name)
+
+        // Old code no longer resolves; new code resolves cleanly
+        assertNull(db.enterprisePortalDao().findCompanyByCode("CARELONDTSS"))
+        assertEquals(carelon.id, db.enterprisePortalDao().findCompanyByCode("CARELON-2026")?.id)
+
+        // Device associations and encrypted SecureVault reflect the new code immediately
+        val prefsAfter = vault.getSnapshot()
+        assertEquals("CARELON-2026", prefsAfter.verifiedCompanyCode)
+        assertEquals("Carelon Global", prefsAfter.verifiedCompanyName)
+        val devices = db.enterprisePortalDao().getDevicesForCompany(carelon.id)
+        assertTrue(devices.isNotEmpty())
+        assertTrue(devices.all { it.companyCode == "CARELON-2026" && it.companyName == "Carelon Global" })
+    }
 }

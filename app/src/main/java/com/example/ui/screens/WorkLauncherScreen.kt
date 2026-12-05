@@ -190,7 +190,8 @@ fun LockedWorkLauncherHost(
     onRefreshDpcState: () -> Unit,
     onLogoutAndUnlock: () -> Unit,
     onAppLogoutPreservingShift: () -> Unit,
-    onEmergencyAdminUnlock: (adminId: String, adminPassword: String, onError: (String) -> Unit) -> Unit
+    onEmergencyAdminUnlock: (adminId: String, adminPassword: String, onError: (String) -> Unit) -> Unit,
+    sessionActivationKey: String = ""
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val hkState by housekeepingViewModel.uiState.collectAsStateWithLifecycle()
@@ -208,24 +209,23 @@ fun LockedWorkLauncherHost(
         workplaceModeViewModel.setActiveCompanyScope(scopedCompanyId)
     }
 
+    val effectiveSessionKey = remember(
+        sessionActivationKey,
+        uiState.currentUser?.id,
+        uiState.preferences.authToken
+    ) {
+        sessionActivationKey.ifBlank {
+            "${uiState.currentUser?.id.orEmpty()}|${uiState.preferences.authToken.orEmpty()}"
+        }
+    }
+
     var activeTab by rememberSaveable { mutableStateOf(LauncherDockTab.PLAIN_HOME) }
     var showStaffMenuSheet by rememberSaveable { mutableStateOf(false) }
-    var lastStaffUserId by rememberSaveable { mutableStateOf<String?>(null) }
+    var lastStaffSessionKey by rememberSaveable { mutableStateOf<String?>(null) }
     var showGlobalSearch by rememberSaveable { mutableStateOf(false) }
     var callsSubTabShowLog by rememberSaveable { mutableStateOf(false) }
     var homeScrollRequestKey by remember { mutableStateOf<String?>(null) }
     var homeExternalCameraTrigger by remember { mutableStateOf(0) }
-
-    // Always land on the plain pure-black safe Home screen right after login
-    LaunchedEffect(uiState.currentUser?.id) {
-        val uid = uiState.currentUser?.id ?: return@LaunchedEffect
-        if (lastStaffUserId != uid) {
-            lastStaffUserId = uid
-            activeTab = LauncherDockTab.PLAIN_HOME
-            showStaffMenuSheet = false
-            showGlobalSearch = false
-        }
-    }
     var showEmergencyUnlockDialog by rememberSaveable { mutableStateOf(false) }
     var showAppLogoutOtpDialog by rememberSaveable { mutableStateOf(false) }
     var showEssentialControlsDialog by rememberSaveable { mutableStateOf(false) }
@@ -233,8 +233,25 @@ fun LockedWorkLauncherHost(
     var showStaffChangePasswordDialog by rememberSaveable { mutableStateOf(false) }
     var showQuickQrScanner by rememberSaveable { mutableStateOf(false) }
     var quickScanType by rememberSaveable { mutableStateOf(QrScanType.CHECK_IN) }
-    var autoActivatedSessionUserId by rememberSaveable { mutableStateOf<String?>(null) }
-    var autoPinActivatedForUserId by rememberSaveable { mutableStateOf<String?>(null) }
+    var autoActivatedSessionKey by rememberSaveable { mutableStateOf<String?>(null) }
+    var autoPinActivatedSessionKey by rememberSaveable { mutableStateOf<String?>(null) }
+
+    // Always land on the plain pure-black safe Home screen and clear stale dialogs on EVERY fresh login
+    LaunchedEffect(uiState.currentUser?.id, effectiveSessionKey) {
+        val uid = uiState.currentUser?.id ?: return@LaunchedEffect
+        if (uid.isNotBlank() && lastStaffSessionKey != effectiveSessionKey) {
+            lastStaffSessionKey = effectiveSessionKey
+            activeTab = LauncherDockTab.PLAIN_HOME
+            showStaffMenuSheet = false
+            showGlobalSearch = false
+            showEmergencyUnlockDialog = false
+            showAppLogoutOtpDialog = false
+            showEssentialControlsDialog = false
+            showStaffFeedbackDialog = false
+            showStaffChangePasswordDialog = false
+            showQuickQrScanner = false
+        }
+    }
     val notificationGuardState by StaffNotificationGuard.state.collectAsStateWithLifecycle()
     val companyRequests by viewModel.companyRequests.collectAsStateWithLifecycle()
     val latestAdminUpdate by viewModel.latestAdminUpdate.collectAsStateWithLifecycle()
@@ -253,9 +270,8 @@ fun LockedWorkLauncherHost(
         contract = ActivityResultContracts.StartActivityForResult()
     ) {
         onRefreshDpcState()
-        val uid = uiState.currentUser?.id
-        if (uid != null && autoPinActivatedForUserId != uid) {
-            autoPinActivatedForUserId = uid
+        if (uiState.currentUser != null && autoPinActivatedSessionKey != effectiveSessionKey) {
+            autoPinActivatedSessionKey = effectiveSessionKey
             onRequestLockTask()
         }
     }
@@ -395,23 +411,32 @@ fun LockedWorkLauncherHost(
         }
     }
 
-    LaunchedEffect(uiState.isLoading, uiState.currentUser?.id) {
+    LaunchedEffect(uiState.isLoading, uiState.currentUser?.id, effectiveSessionKey) {
         val user = uiState.currentUser ?: return@LaunchedEffect
         if (uiState.isLoading) return@LaunchedEffect
-        if (autoActivatedSessionUserId == user.id) return@LaunchedEffect
-        autoActivatedSessionUserId = user.id
+        if (autoActivatedSessionKey == effectiveSessionKey) return@LaunchedEffect
+        autoActivatedSessionKey = effectiveSessionKey
 
-        if (!dpcState.isDefaultHomeLauncher) {
+        // Ensure WorkHomeAlias is enabled and give PackageManager/RoleManager a brief moment
+        // to index the re-enabled HOME alias after a prior logout before requesting ROLE_HOME.
+        KioskLauncherController.enableHomeLauncherComponent(context)
+        delay(250L)
+        onRefreshDpcState()
+
+        val isAlreadyDefaultHome = KioskLauncherController.isDefaultHomeLauncher(context)
+        if (!isAlreadyDefaultHome) {
             val intent = KioskLauncherController.createRequestDefaultHomeIntent(context)
             runCatching { homeRoleLauncher.launch(intent) }
                 .onFailure {
-                    if (autoPinActivatedForUserId != user.id) {
-                        autoPinActivatedForUserId = user.id
+                    if (autoPinActivatedSessionKey != effectiveSessionKey) {
+                        autoPinActivatedSessionKey = effectiveSessionKey
                         onRequestLockTask()
                     }
                 }
-        } else if (!dpcState.isLockTaskActive && autoPinActivatedForUserId != user.id) {
-            autoPinActivatedForUserId = user.id
+        } else if (!KioskLauncherController.isLockTaskActive(context) &&
+            autoPinActivatedSessionKey != effectiveSessionKey
+        ) {
+            autoPinActivatedSessionKey = effectiveSessionKey
             onRequestLockTask()
         }
     }
@@ -1538,13 +1563,13 @@ fun WorkLauncherScreen(
                     Text(
                         text = when {
                             !restrictionsActive ->
-                                "Notification restrictions are temporarily paused per Admin policy (Festival Mode or Emergency Unlock)."
+                                "Notification restrictions are temporarily paused per Admin policy (Festival Mode or Emergency Unlock). Incoming calls ring normally."
                             dpcState.isDeviceOwner ->
-                                "Android Enterprise Device Owner is blocking the notification shade, lock-screen notifications, floating bubbles, quick replies, and unauthorized social apps (WhatsApp, Instagram, Facebook, etc.) during Staff Mode."
+                                "Android Enterprise Device Owner is blocking the notification panel, lock-screen notifications, floating bubbles, quick replies, and unauthorized social apps (WhatsApp, Instagram, Facebook, etc.) during Staff Mode. Do Not Disturb is NOT activated — incoming supervisor and manager calls ring and vibrate normally."
                             notificationGuardState.isActiveProtectionOperational ->
-                                "Real-time Staff Notification Shield is actively intercepting and suppressing notifications, inline replies, and tap-to-open escapes from WhatsApp, Instagram, Facebook, and unauthorized third-party apps (${notificationGuardState.blockedNotificationsCount} blocked this shift)."
+                                "Staff Notification Shield is blocking notifications, inline replies, and tap-to-open escapes from WhatsApp, Instagram, Facebook, and unauthorized apps (${notificationGuardState.blockedNotificationsCount} blocked this shift). Do Not Disturb is NOT activated — incoming phone calls ring and vibrate normally."
                             else ->
-                                "Enable Notification Access for KV Workplace to block WhatsApp, Instagram, Facebook, and unauthorized app notifications, quick replies, and notification-panel app launches during Staff Mode."
+                                "Enable Notification Access for KV Workplace to block WhatsApp, Instagram, Facebook, and unauthorized app notifications, quick replies, and notification-panel escapes during Staff Mode (without enabling Do Not Disturb — incoming calls always ring normally)."
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = IceText

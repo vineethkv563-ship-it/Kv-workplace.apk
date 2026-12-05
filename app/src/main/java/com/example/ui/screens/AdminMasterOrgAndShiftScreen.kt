@@ -79,6 +79,8 @@ fun AdminMasterOrgAndShiftScreen(
     enterpriseViewModel: EnterprisePortalViewModel,
     modifier: Modifier = Modifier
 ) {
+    val isSuperAdmin = admin.role == UserRole.ADMIN &&
+        (admin.isSuperAdmin || admin.employeeCode.equals("admin", ignoreCase = true))
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
 
     Column(modifier = modifier.fillMaxSize()) {
@@ -86,7 +88,7 @@ fun AdminMasterOrgAndShiftScreen(
             Tab(
                 selected = selectedTab == 0,
                 onClick = { selectedTab = 0 },
-                text = { Text("Companies, Buildings & Floors") },
+                text = { Text(if (isSuperAdmin) "Companies, Buildings & Floors" else "Buildings & Floors") },
                 icon = { Icon(Icons.Outlined.Business, contentDescription = null, modifier = Modifier.size(18.dp)) },
                 modifier = Modifier.testTag("org_tab_hierarchy")
             )
@@ -107,9 +109,9 @@ fun AdminMasterOrgAndShiftScreen(
         }
 
         when (selectedTab) {
-            0 -> OrgHierarchySubTab(admin, enterpriseState, enterpriseViewModel)
+            0 -> OrgHierarchySubTab(admin, isSuperAdmin, enterpriseState, enterpriseViewModel)
             1 -> ShiftsAndMasterOptionsSubTab(admin, enterpriseState, enterpriseViewModel)
-            else -> EmployeeMasterAndTransfersSubTab(admin, officeState, enterpriseState, enterpriseViewModel)
+            else -> EmployeeMasterAndTransfersSubTab(admin, isSuperAdmin, officeState, enterpriseState, enterpriseViewModel)
         }
     }
 }
@@ -117,6 +119,7 @@ fun AdminMasterOrgAndShiftScreen(
 @Composable
 private fun OrgHierarchySubTab(
     admin: EmployeeEntity,
+    isSuperAdmin: Boolean,
     state: EnterprisePortalUiState,
     vm: EnterprisePortalViewModel
 ) {
@@ -124,49 +127,82 @@ private fun OrgHierarchySubTab(
     var showAddBuilding by rememberSaveable { mutableStateOf(false) }
     var showAddFloor by rememberSaveable { mutableStateOf(false) }
 
-    val activeCompanies = state.companies.filter { it.isActive }
-    val activeBuildings = state.buildings.filter { it.isActive }
+    val scopedCompanies = remember(state.companies, isSuperAdmin, admin.companyId, admin.companyName) {
+        if (isSuperAdmin) {
+            state.companies
+        } else {
+            state.companies.filter { c ->
+                (admin.companyId.isNotBlank() && c.id == admin.companyId) ||
+                    c.name.equals(admin.companyName, ignoreCase = true)
+            }
+        }
+    }
+    val scopedBuildings = remember(state.buildings, isSuperAdmin, admin.companyId, admin.companyName) {
+        if (isSuperAdmin) {
+            state.buildings
+        } else {
+            state.buildings.filter { b ->
+                (admin.companyId.isNotBlank() && b.companyId == admin.companyId) ||
+                    b.companyName.equals(admin.companyName, ignoreCase = true)
+            }
+        }
+    }
+    val scopedFloors = remember(state.orgFloors, isSuperAdmin, admin.companyId, admin.companyName) {
+        if (isSuperAdmin) {
+            state.orgFloors
+        } else {
+            state.orgFloors.filter { f ->
+                (admin.companyId.isNotBlank() && f.companyId == admin.companyId) ||
+                    f.companyName.equals(admin.companyName, ignoreCase = true)
+            }
+        }
+    }
+
+    val activeCompanies = scopedCompanies.filter { it.isActive }
+    val activeBuildings = scopedBuildings.filter { it.isActive }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        item {
-            SectionHeader(
-                title = "1. Companies (${state.companies.size})",
-                subtitle = "Dynamic multi-company root configuration"
-            )
-            Spacer(modifier = Modifier.height(6.dp))
-            Button(
-                onClick = { showAddCompany = true },
-                modifier = Modifier.testTag("org_add_company_button")
-            ) {
-                Icon(Icons.Outlined.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-                Text(" Add Company")
-            }
-        }
-
-        items(state.companies, key = { "company_${it.id}" }) { company ->
-            OfficeCard {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
+        if (isSuperAdmin) {
+            item {
+                SectionHeader(
+                    title = "1. Companies (${scopedCompanies.size})",
+                    subtitle = "Dynamic multi-company root configuration"
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                Button(
+                    onClick = { showAddCompany = true },
+                    modifier = Modifier.testTag("org_add_company_button")
                 ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("${company.name} (${company.companyCode})", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-                        if (company.address.isNotBlank()) {
-                            Text(company.address, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Icon(Icons.Outlined.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Text(" Add Company")
+                }
+            }
+
+            items(scopedCompanies, key = { "company_${it.id}" }) { company ->
+                OfficeCard {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("${company.name} (${company.companyCode})", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                            if (company.address.isNotBlank()) {
+                                Text(company.address, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
                         }
-                    }
-                    StatusPill(
-                        label = if (company.isActive) "ACTIVE" else "INACTIVE",
-                        containerColor = if (company.isActive) EmeraldSoft else AmberSoft,
-                        contentColor = if (company.isActive) EmeraldLive else AmberShift
-                    )
-                    IconButton(onClick = { vm.deleteOrDeactivateCompany(admin, company) }) {
-                        Icon(Icons.Outlined.DeleteOutline, contentDescription = "Deactivate or remove company")
+                        StatusPill(
+                            label = if (company.isActive) "ACTIVE" else "INACTIVE",
+                            containerColor = if (company.isActive) EmeraldSoft else AmberSoft,
+                            contentColor = if (company.isActive) EmeraldLive else AmberShift
+                        )
+                        IconButton(onClick = { vm.deleteOrDeactivateCompany(admin, company) }) {
+                            Icon(Icons.Outlined.DeleteOutline, contentDescription = "Deactivate or remove company")
+                        }
                     }
                 }
             }
@@ -174,8 +210,8 @@ private fun OrgHierarchySubTab(
 
         item {
             SectionHeader(
-                title = "2. Buildings (${state.buildings.size})",
-                subtitle = "Multiple buildings under each company"
+                title = if (isSuperAdmin) "2. Buildings (${scopedBuildings.size})" else "1. Buildings (${scopedBuildings.size})",
+                subtitle = if (isSuperAdmin) "Multiple buildings under each company" else "Buildings under ${admin.companyName}"
             )
             Spacer(modifier = Modifier.height(6.dp))
             Button(
@@ -188,7 +224,7 @@ private fun OrgHierarchySubTab(
             }
         }
 
-        items(state.buildings, key = { "building_${it.id}" }) { bldg ->
+        items(scopedBuildings, key = { "building_${it.id}" }) { bldg ->
             OfficeCard {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -197,7 +233,11 @@ private fun OrgHierarchySubTab(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text("${bldg.name} (${bldg.buildingCode})", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-                        Text(bldg.companyName, style = MaterialTheme.typography.bodySmall, color = CobaltPrimary)
+                        if (isSuperAdmin) {
+                            Text(bldg.companyName, style = MaterialTheme.typography.bodySmall, color = CobaltPrimary)
+                        } else if (bldg.address.isNotBlank()) {
+                            Text(bldg.address, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
                     }
                     StatusPill(
                         label = if (bldg.isActive) "ACTIVE" else "INACTIVE",
@@ -213,7 +253,7 @@ private fun OrgHierarchySubTab(
 
         item {
             SectionHeader(
-                title = "3. Dynamic Floors (${state.orgFloors.size})",
+                title = if (isSuperAdmin) "3. Dynamic Floors (${scopedFloors.size})" else "2. Dynamic Floors (${scopedFloors.size})",
                 subtitle = "Supports Basement 2, Basement 1, Ground Floor, First Floor, or any custom name"
             )
             Spacer(modifier = Modifier.height(6.dp))
@@ -227,7 +267,7 @@ private fun OrgHierarchySubTab(
             }
         }
 
-        items(state.orgFloors, key = { "floor_${it.id}" }) { fl ->
+        items(scopedFloors, key = { "floor_${it.id}" }) { fl ->
             OfficeCard {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -236,7 +276,11 @@ private fun OrgHierarchySubTab(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text("${fl.name} (${fl.floorCode})", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-                        Text("${fl.companyName} • ${fl.buildingName}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text(
+                            text = if (isSuperAdmin) "${fl.companyName} • ${fl.buildingName}" else fl.buildingName,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                     }
                     StatusPill(
                         label = if (fl.isActive) "ACTIVE" else "INACTIVE",
@@ -251,7 +295,7 @@ private fun OrgHierarchySubTab(
         }
     }
 
-    if (showAddCompany) {
+    if (isSuperAdmin && showAddCompany) {
         var code by rememberSaveable { mutableStateOf("") }
         var name by rememberSaveable { mutableStateOf("") }
         var address by rememberSaveable { mutableStateOf("") }
@@ -278,7 +322,7 @@ private fun OrgHierarchySubTab(
     }
 
     if (showAddBuilding && activeCompanies.isNotEmpty()) {
-        var selectedCompany by remember { mutableStateOf(activeCompanies.first()) }
+        var selectedCompany by remember(activeCompanies) { mutableStateOf(activeCompanies.first()) }
         var code by rememberSaveable { mutableStateOf("") }
         var name by rememberSaveable { mutableStateOf("") }
         var address by rememberSaveable { mutableStateOf("") }
@@ -287,10 +331,12 @@ private fun OrgHierarchySubTab(
             title = { Text("Add Building") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Company", style = MaterialTheme.typography.labelMedium)
-                    Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        activeCompanies.forEach { c ->
-                            FilterChip(selected = selectedCompany.id == c.id, onClick = { selectedCompany = c }, label = { Text(c.name) })
+                    if (isSuperAdmin && activeCompanies.size > 1) {
+                        Text("Company", style = MaterialTheme.typography.labelMedium)
+                        Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            activeCompanies.forEach { c ->
+                                FilterChip(selected = selectedCompany.id == c.id, onClick = { selectedCompany = c }, label = { Text(c.name) })
+                            }
                         }
                     }
                     OutlinedTextField(value = code, onValueChange = { code = it }, label = { Text("Building Code") }, singleLine = true, modifier = Modifier.fillMaxWidth())
@@ -484,6 +530,7 @@ private fun ShiftsAndMasterOptionsSubTab(
 @Composable
 private fun EmployeeMasterAndTransfersSubTab(
     admin: EmployeeEntity,
+    isSuperAdmin: Boolean,
     officeState: OfficeOsUiState,
     state: EnterprisePortalUiState,
     vm: EnterprisePortalViewModel
@@ -492,19 +539,57 @@ private fun EmployeeMasterAndTransfersSubTab(
     var fullName by rememberSaveable { mutableStateOf("") }
     var mobile by rememberSaveable { mutableStateOf("") }
     var selectedRole by rememberSaveable { mutableStateOf(UserRole.EMPLOYEE) }
-    val companies = state.companies.filter { it.isActive }.map { it.name }.ifEmpty { listOf("KV Workplace Enterprise Pvt. Ltd.") }
+    val companies = remember(state.companies, isSuperAdmin, admin.companyId, admin.companyName) {
+        if (isSuperAdmin) {
+            state.companies.filter { it.isActive }.map { it.name }.ifEmpty { listOf(admin.companyName.ifBlank { "KV Workplace Enterprise Pvt. Ltd." }) }
+        } else {
+            listOf(admin.companyName.ifBlank { "KV Workplace Enterprise Pvt. Ltd." })
+        }
+    }
     val departments = state.masterOptions.filter { it.optionType == MasterOptionType.DEPARTMENT && it.isActive }.map { it.value }.ifEmpty { listOf("Operations") }
     val designations = state.masterOptions.filter { it.optionType == MasterOptionType.DESIGNATION && it.isActive }.map { it.value }.ifEmpty { listOf("Staff Associate") }
 
-    var selectedCompany by rememberSaveable { mutableStateOf(companies.first()) }
-    val buildingsForComp = state.buildings.filter { it.isActive && it.companyName.equals(selectedCompany, true) }.map { it.name }.ifEmpty { listOf("Tower A (HQ)") }
-    var selectedBuilding by rememberSaveable(selectedCompany) { mutableStateOf(buildingsForComp.first()) }
-    val floorsForBldg = state.orgFloors.filter { it.isActive && it.buildingName.equals(selectedBuilding, true) }.map { it.name }.ifEmpty { listOf("Ground Floor") }
-    var selectedFloor by rememberSaveable(selectedBuilding) { mutableStateOf(floorsForBldg.first()) }
+    var selectedCompany by rememberSaveable(isSuperAdmin, admin.companyName) { mutableStateOf(companies.first()) }
+    val effectiveCompany = if (isSuperAdmin) selectedCompany else admin.companyName.ifBlank { companies.first() }
+    val buildingsForComp = state.buildings
+        .filter { it.isActive && it.companyName.equals(effectiveCompany, true) }
+        .map { it.name }
+        .ifEmpty { listOf("Tower A (HQ)") }
+    var selectedBuilding by rememberSaveable(effectiveCompany) { mutableStateOf(buildingsForComp.first()) }
+    val floorsForBldg = state.orgFloors
+        .filter { it.isActive && it.companyName.equals(effectiveCompany, true) && it.buildingName.equals(selectedBuilding, true) }
+        .map { it.name }
+        .ifEmpty { listOf("Ground Floor") }
+    var selectedFloor by rememberSaveable(effectiveCompany, selectedBuilding) { mutableStateOf(floorsForBldg.first()) }
     var selectedDept by rememberSaveable { mutableStateOf(departments.first()) }
     var selectedDesig by rememberSaveable { mutableStateOf(designations.first()) }
-    val supervisors = officeState.allEmployees.filter { it.role == UserRole.SUPERVISOR && it.isActive }
-    var selectedSupervisor by rememberSaveable { mutableStateOf(supervisors.firstOrNull()?.let { "${it.fullName} (${it.employeeCode})" } ?: "Rajesh Verma (SUP-101)") }
+    val supervisors = remember(officeState.allEmployees, isSuperAdmin, effectiveCompany) {
+        officeState.allEmployees.filter {
+            it.role == UserRole.SUPERVISOR && it.isActive &&
+                (isSuperAdmin || it.companyName.equals(effectiveCompany, ignoreCase = true))
+        }
+    }
+    var selectedSupervisor by rememberSaveable(effectiveCompany) {
+        mutableStateOf(supervisors.firstOrNull()?.let { "${it.fullName} (${it.employeeCode})" } ?: "")
+    }
+    val scopedTransfers = remember(state.transferHistory, isSuperAdmin, admin.companyName) {
+        if (isSuperAdmin) {
+            state.transferHistory
+        } else {
+            state.transferHistory.filter { tr ->
+                tr.previousCompany.equals(admin.companyName, ignoreCase = true) ||
+                    tr.newCompany.equals(admin.companyName, ignoreCase = true)
+            }
+        }
+    }
+
+    val roleOptions = remember(isSuperAdmin) {
+        if (isSuperAdmin) {
+            listOf(UserRole.EMPLOYEE to "Staff", UserRole.SUPERVISOR to "Supervisor", UserRole.ADMIN to "Admin")
+        } else {
+            listOf(UserRole.EMPLOYEE to "Staff", UserRole.SUPERVISOR to "Supervisor")
+        }
+    }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -519,7 +604,7 @@ private fun EmployeeMasterAndTransfersSubTab(
             OfficeCard {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        listOf(UserRole.EMPLOYEE to "Staff", UserRole.SUPERVISOR to "Supervisor", UserRole.ADMIN to "Admin").forEach { (r, lbl) ->
+                        roleOptions.forEach { (r, lbl) ->
                             FilterChip(selected = selectedRole == r, onClick = { selectedRole = r }, label = { Text(lbl) })
                         }
                     }
@@ -527,9 +612,14 @@ private fun EmployeeMasterAndTransfersSubTab(
                     OutlinedTextField(value = fullName, onValueChange = { fullName = it }, label = { Text("Employee Full Name") }, singleLine = true, modifier = Modifier.fillMaxWidth().testTag("emp_master_name_input"))
                     OutlinedTextField(value = mobile, onValueChange = { mobile = it }, label = { Text("Registered Mobile Number (Initial Password)") }, singleLine = true, modifier = Modifier.fillMaxWidth().testTag("emp_master_mobile_input"))
 
-                    Text("Company -> Building -> Floor", style = MaterialTheme.typography.labelMedium)
-                    Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        companies.forEach { c -> FilterChip(selected = selectedCompany == c, onClick = { selectedCompany = c }, label = { Text(c) }) }
+                    Text(
+                        text = if (isSuperAdmin) "Company -> Building -> Floor" else "Building -> Floor",
+                        style = MaterialTheme.typography.labelMedium
+                    )
+                    if (isSuperAdmin) {
+                        Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            companies.forEach { c -> FilterChip(selected = selectedCompany == c, onClick = { selectedCompany = c }, label = { Text(c) }) }
+                        }
                     }
                     Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         buildingsForComp.forEach { b -> FilterChip(selected = selectedBuilding == b, onClick = { selectedBuilding = b }, label = { Text(b) }) }
@@ -554,7 +644,7 @@ private fun EmployeeMasterAndTransfersSubTab(
                                 fullName = fullName,
                                 designation = selectedDesig,
                                 department = selectedDept,
-                                companyName = selectedCompany,
+                                companyName = effectiveCompany,
                                 buildingName = selectedBuilding,
                                 floorName = selectedFloor,
                                 mobileNumber = mobile,
@@ -579,25 +669,48 @@ private fun EmployeeMasterAndTransfersSubTab(
 
         item {
             SectionHeader(
-                title = "Employee Transfer & Assignment History (${state.transferHistory.size})",
-                subtitle = "Immutable audit trail of company, building, floor, and supervisor changes"
+                title = "Employee Transfer & Assignment History (${scopedTransfers.size})",
+                subtitle = if (isSuperAdmin) {
+                    "Immutable audit trail of company, building, floor, and supervisor changes"
+                } else {
+                    "Immutable audit trail of building, floor, and supervisor changes"
+                }
             )
         }
 
-        if (state.transferHistory.isEmpty()) {
+        if (scopedTransfers.isEmpty()) {
             item {
                 EmptyLedgerCard(
                     icon = Icons.Outlined.Layers,
                     title = "No Transfer History Yet",
-                    description = "Reassigning an employee's company, building, or floor records an audit entry here."
+                    description = if (isSuperAdmin) {
+                        "Reassigning an employee's company, building, or floor records an audit entry here."
+                    } else {
+                        "Reassigning an employee's building or floor records an audit entry here."
+                    }
                 )
             }
         } else {
-            items(state.transferHistory, key = { it.id }) { tr ->
+            items(scopedTransfers, key = { it.id }) { tr ->
                 OfficeCard {
                     Text("${tr.employeeName} (${tr.employeeCode})", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-                    Text("From: ${tr.previousCompany} / ${tr.previousBuilding} / ${tr.previousFloor}", style = MaterialTheme.typography.bodySmall)
-                    Text("To: ${tr.newCompany} / ${tr.newBuilding} / ${tr.newFloor}", style = MaterialTheme.typography.bodySmall, color = CobaltPrimary)
+                    Text(
+                        text = if (isSuperAdmin) {
+                            "From: ${tr.previousCompany} / ${tr.previousBuilding} / ${tr.previousFloor}"
+                        } else {
+                            "From: ${tr.previousBuilding} / ${tr.previousFloor}"
+                        },
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    Text(
+                        text = if (isSuperAdmin) {
+                            "To: ${tr.newCompany} / ${tr.newBuilding} / ${tr.newFloor}"
+                        } else {
+                            "To: ${tr.newBuilding} / ${tr.newFloor}"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = CobaltPrimary
+                    )
                     Text("By ${tr.changedByCode} • ${tr.reason}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }

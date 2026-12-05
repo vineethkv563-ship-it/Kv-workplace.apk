@@ -626,25 +626,6 @@ fun AuthScreen(
                     onCallClick = { supervisor -> triggerSupervisorCall(supervisor) }
                 )
 
-                if (isDefaultHomeLauncher) {
-                    OutlinedButton(
-                        onClick = onSwitchToPersonalHome,
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(48.dp)
-                            .testTag("switch_personal_home_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Outlined.Home,
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text("Off Shift • Switch Back to Personal Home App")
-                    }
-                }
-
                 // Clean BYOD privacy note
                 Row(
                     modifier = Modifier

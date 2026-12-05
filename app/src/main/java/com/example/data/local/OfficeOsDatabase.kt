@@ -64,9 +64,11 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         BatteryMonitorPolicyEntity::class,
         // Centralized Supervisor Shift Reporting & Field-Level Activity Audits
         SupervisorShiftReportEntity::class,
-        FieldActivityAuditEntity::class
+        FieldActivityAuditEntity::class,
+        // Overdue Shift Monitoring & Supervisor History (Staff Not Logged Out After Shift)
+        OverdueShiftRecordEntity::class
     ],
-    version = 11,
+    version = 12,
     exportSchema = false
 )
 abstract class OfficeOsDatabase : RoomDatabase() {
@@ -336,6 +338,45 @@ abstract class OfficeOsDatabase : RoomDatabase() {
             }
         }
 
+        /**
+         * Strictly non-destructive schema upgrade from version 11 -> 12.
+         * Adds `overdue_shift_records` table for Supervisor Portal "Staff Not Logged Out After Shift"
+         * live monitoring and historical compliance records.
+         */
+        val MIGRATION_11_12 = object : Migration(11, 12) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `overdue_shift_records` (
+                        `id` TEXT NOT NULL PRIMARY KEY,
+                        `attendanceSessionId` TEXT NOT NULL,
+                        `companyId` TEXT NOT NULL,
+                        `companyName` TEXT NOT NULL,
+                        `employeeId` TEXT NOT NULL,
+                        `employeeCode` TEXT NOT NULL,
+                        `employeeName` TEXT NOT NULL,
+                        `designation` TEXT NOT NULL,
+                        `assignedShiftName` TEXT NOT NULL,
+                        `scheduledShiftEndAt` INTEGER NOT NULL,
+                        `detectedAt` INTEGER NOT NULL,
+                        `resolvedAt` INTEGER,
+                        `overdueDurationMs` INTEGER NOT NULL DEFAULT 0,
+                        `sessionStatus` TEXT NOT NULL DEFAULT 'OVERDUE_ACTIVE',
+                        `resolutionNotes` TEXT NOT NULL DEFAULT '',
+                        `buildingName` TEXT NOT NULL DEFAULT '',
+                        `assignedFloorName` TEXT NOT NULL DEFAULT '',
+                        `contactNumber` TEXT NOT NULL DEFAULT '',
+                        `updatedAt` INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_overdue_shift_records_companyId` ON `overdue_shift_records` (`companyId`)")
+                db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_overdue_shift_records_attendanceSessionId` ON `overdue_shift_records` (`attendanceSessionId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_overdue_shift_records_employeeId` ON `overdue_shift_records` (`employeeId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_overdue_shift_records_sessionStatus` ON `overdue_shift_records` (`sessionStatus`)")
+            }
+        }
+
         fun getInstance(context: Context): OfficeOsDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -343,7 +384,7 @@ abstract class OfficeOsDatabase : RoomDatabase() {
                     OfficeOsDatabase::class.java,
                     "kv_workplace_enterprise.db"
                 )
-                    .addMigrations(MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11)
+                    .addMigrations(MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11, MIGRATION_11_12)
                     .build()
                     .also { INSTANCE = it }
             }

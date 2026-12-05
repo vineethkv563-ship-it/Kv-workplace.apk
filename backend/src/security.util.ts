@@ -7,14 +7,80 @@ import { HttpException, HttpStatus } from '@nestjs/common';
 const EPHEMERAL_FALLBACK_JWT_SECRET = crypto.randomBytes(32).toString('hex');
 const LEGACY_SALT = 'OfficeOS::BYOD::2026::EnterpriseSalt';
 
+const WEAK_SECRET_VALUES = new Set([
+  'changeme',
+  'change-me',
+  'default',
+  'secret',
+  'jwt_secret',
+  'your-secret-key',
+  'kv-workplace-dev-secret',
+  'replace-with-32-byte-secret',
+]);
+
+// In-memory brute-force sliding-window tracker & session revocation cache
+interface RateLimitEntry {
+  failures: number;
+  windowStartMs: number;
+  lockedUntilMs: number;
+}
+const authRateLimiter = new Map<string, RateLimitEntry>();
+const revokedSessionIds = new Map<string, number>();
+
+export function isProductionEnv(): boolean {
+  return String(process.env.NODE_ENV || '').trim().toLowerCase() === 'production';
+}
+
+export function isDevPreviewOtpAllowed(): boolean {
+  if (isProductionEnv()) return false;
+  return String(process.env.ALLOW_DEV_OTP_PREVIEW || 'true').trim().toLowerCase() !== 'false';
+}
+
+export function validateProductionEnvironment(): { ok: boolean; errors: string[] } {
+  const errors: string[] = [];
+  if (!isProductionEnv()) {
+    return { ok: true, errors };
+  }
+
+  const dbUrl = (process.env.DATABASE_URL || '').trim();
+  if (!dbUrl) {
+    errors.push('DATABASE_URL must be configured in production.');
+  }
+
+  const jwtSecret = (process.env.JWT_SECRET || '').trim();
+  if (jwtSecret.length < 32 || WEAK_SECRET_VALUES.has(jwtSecret.toLowerCase())) {
+    errors.push('JWT_SECRET must be a strong secret of at least 32 characters in production.');
+  }
+
+  const corsRaw = (process.env.CORS_ORIGIN || process.env.CORS_ALLOWED_ORIGINS || '').trim();
+  if (!corsRaw || corsRaw === '*' || corsRaw.split(',').some((o) => o.trim() === '*')) {
+    errors.push('CORS_ORIGIN must specify explicit origin(s) and must not be "*" in production.');
+  }
+
+  return { ok: errors.length === 0, errors };
+}
+
 export function getJwtSecret(): string {
   const fromEnv = process.env.JWT_SECRET?.trim();
-  return fromEnv && fromEnv.length >= 16 ? fromEnv : EPHEMERAL_FALLBACK_JWT_SECRET;
+  if (fromEnv && fromEnv.length >= 16) return fromEnv;
+  if (isProductionEnv()) {
+    throw new HttpException('Server JWT secret is not configured.', HttpStatus.INTERNAL_SERVER_ERROR);
+  }
+  return EPHEMERAL_FALLBACK_JWT_SECRET;
 }
 
 export function getOtpExpiryMinutes(): number {
   const parsed = Number(process.env.OTP_EXPIRY_MINUTES || '5');
   return Number.isFinite(parsed) && parsed >= 1 && parsed <= 30 ? parsed : 5;
+}
+
+export function constantTimeStringEqual(a: string, b: string): boolean {
+  const bufA = Buffer.from(String(a || ''), 'utf8');
+  const bufB = Buffer.from(String(b || ''), 'utf8');
+  if (bufA.length === 0 || bufA.length !== bufB.length) {
+    return false;
+  }
+  return crypto.timingSafeEqual(bufA, bufB);
 }
 
 /**
@@ -59,7 +125,6 @@ export function phonesMatch(a: string, b: string): boolean {
   const db = normalizePhoneDigits(b);
   if (da.length < 7 || db.length < 7) return false;
   if (da === db) return true;
-  // Match last 10 digits when country codes differ (e.g., +91 9876543210 vs 9876543210)
   return da.slice(-10) === db.slice(-10);
 }
 
@@ -74,8 +139,100 @@ export function hashOtp(otp: string, phoneDigits: string): string {
     .digest('hex');
 }
 
+export function verifyOtpHashConstantTime(
+  otp: string,
+  phoneDigits: string,
+  expectedHash: string,
+): boolean {
+  if (!otp || !phoneDigits || !expectedHash) return false;
+  const computed = hashOtp(otp.trim(), normalizePhoneDigits(phoneDigits) || phoneDigits);
+  return constantTimeStringEqual(computed, expectedHash);
+}
+
 export function hashSessionToken(token: string): string {
   return crypto.createHash('sha256').update(token).digest('hex');
+}
+
+// ============================================================================
+// BRUTE-FORCE RATE LIMITER (Sliding Window + Temporary Lockout)
+// ============================================================================
+export function assertAuthRateLimitAllowed(
+  key: string,
+  maxFailures = 5,
+  windowMinutes = 15,
+): void {
+  const now = Date.now();
+  const entry = authRateLimiter.get(key);
+  if (!entry) return;
+
+  if (entry.lockedUntilMs > now) {
+    const remainingSec = Math.max(1, Math.ceil((entry.lockedUntilMs - now) / 1000));
+    throw new HttpException(
+      `Too many failed authentication attempts. Try again in ${remainingSec} seconds.`,
+      HttpStatus.TOO_MANY_REQUESTS,
+    );
+  }
+
+  const windowMs = Math.max(1, windowMinutes) * 60_000;
+  if (now - entry.windowStartMs > windowMs) {
+    authRateLimiter.delete(key);
+    return;
+  }
+
+  if (entry.failures >= maxFailures) {
+    entry.lockedUntilMs = now + windowMs;
+    const remainingSec = Math.max(1, Math.ceil(windowMs / 1000));
+    throw new HttpException(
+      `Too many failed authentication attempts. Try again in ${remainingSec} seconds.`,
+      HttpStatus.TOO_MANY_REQUESTS,
+    );
+  }
+}
+
+export function recordAuthFailure(
+  key: string,
+  maxFailures = 5,
+  lockoutMinutes = 15,
+): void {
+  const now = Date.now();
+  const windowMs = Math.max(1, lockoutMinutes) * 60_000;
+  const existing = authRateLimiter.get(key);
+  if (!existing || now - existing.windowStartMs > windowMs) {
+    const failures = 1;
+    authRateLimiter.set(key, {
+      failures,
+      windowStartMs: now,
+      lockedUntilMs: failures >= maxFailures ? now + windowMs : 0,
+    });
+    return;
+  }
+  existing.failures += 1;
+  if (existing.failures >= maxFailures) {
+    existing.lockedUntilMs = now + windowMs;
+  }
+}
+
+export function clearAuthRateLimit(key: string): void {
+  authRateLimiter.delete(key);
+}
+
+// ============================================================================
+// SESSION REVOCATION & JWT ACCESS / REFRESH TOKEN SEPARATION
+// ============================================================================
+export function revokeSessionInMemory(sessionId?: string | null): void {
+  const sid = String(sessionId || '').trim();
+  if (!sid) return;
+  revokedSessionIds.set(sid, Date.now());
+  // Keep in-memory revocation map bounded
+  if (revokedSessionIds.size > 10_000) {
+    const oldestKey = revokedSessionIds.keys().next().value;
+    if (oldestKey) revokedSessionIds.delete(oldestKey);
+  }
+}
+
+export function isSessionRevokedInMemory(sessionId?: string | null): boolean {
+  const sid = String(sessionId || '').trim();
+  return sid ? revokedSessionIds.has(sid) : false;
 }
 
 export const ADMIN_PERMISSION_KEYS = [
@@ -108,10 +265,15 @@ export interface SessionClaims {
   isSuperAdmin?: boolean;
   assignedSite?: string;
   permissions?: string[];
+  tokenType?: 'ACCESS' | 'REFRESH';
 }
 
 export function signSessionJwt(claims: SessionClaims): string {
-  return jwt.sign(claims, getJwtSecret(), { expiresIn: '24h' });
+  return jwt.sign({ ...claims, tokenType: 'ACCESS' }, getJwtSecret(), { expiresIn: '24h' });
+}
+
+export function signRefreshJwt(claims: SessionClaims): string {
+  return jwt.sign({ ...claims, tokenType: 'REFRESH' }, getJwtSecret(), { expiresIn: '30d' });
 }
 
 export function verifyBearerToken(authHeader?: string): SessionClaims {
@@ -119,11 +281,42 @@ export function verifyBearerToken(authHeader?: string): SessionClaims {
     throw new HttpException('Authentication required.', HttpStatus.UNAUTHORIZED);
   }
   const token = authHeader.slice(7).trim();
+  let decoded: SessionClaims;
   try {
-    return jwt.verify(token, getJwtSecret()) as SessionClaims;
+    decoded = jwt.verify(token, getJwtSecret()) as SessionClaims;
   } catch {
     throw new HttpException('Invalid or expired session token.', HttpStatus.UNAUTHORIZED);
   }
+  if (decoded.tokenType === 'REFRESH') {
+    throw new HttpException(
+      'Refresh tokens cannot be used as API access tokens.',
+      HttpStatus.UNAUTHORIZED,
+    );
+  }
+  if (decoded.sid && isSessionRevokedInMemory(decoded.sid)) {
+    throw new HttpException('Session has been revoked or logged out.', HttpStatus.UNAUTHORIZED);
+  }
+  return decoded;
+}
+
+export function verifyRefreshToken(refreshToken: string): SessionClaims {
+  const token = (refreshToken || '').replace(/^Bearer\s+/i, '').trim();
+  if (!token) {
+    throw new HttpException('Refresh token is required.', HttpStatus.UNAUTHORIZED);
+  }
+  let decoded: SessionClaims;
+  try {
+    decoded = jwt.verify(token, getJwtSecret()) as SessionClaims;
+  } catch {
+    throw new HttpException('Invalid or expired refresh token.', HttpStatus.UNAUTHORIZED);
+  }
+  if (decoded.tokenType !== 'REFRESH') {
+    throw new HttpException('Provided token is not a valid refresh token.', HttpStatus.UNAUTHORIZED);
+  }
+  if (decoded.sid && isSessionRevokedInMemory(decoded.sid)) {
+    throw new HttpException('Refresh session has been revoked or logged out.', HttpStatus.UNAUTHORIZED);
+  }
+  return decoded;
 }
 
 export function requireRoles(claims: SessionClaims, allowedRoles: string[]): void {
@@ -195,14 +388,6 @@ export function assertPermission(
   }
 }
 
-/**
- * Unified 5-point server-side access control validator (Section 8):
- * 1. User authentication (already verified via verifyBearerToken)
- * 2. Company ID tenant isolation
- * 3. Assigned site / location confinement
- * 4. User role verification
- * 5. Specific operation permission enforcement
- */
 export function assertFivePointAccess(
   claims: SessionClaims,
   options: {
@@ -226,12 +411,14 @@ export function assertFivePointAccess(
 export async function dispatchSmsOtp(
   phoneNumber: string,
   otpCode: string,
-  purpose: 'LOGIN' | 'APP_LOGOUT',
+  purpose: 'LOGIN' | 'APP_LOGOUT' | 'FORGOT_PASSWORD',
 ): Promise<{ delivered: boolean; channel: string }> {
   const message =
     purpose === 'APP_LOGOUT'
       ? `KV Workplace App Logout verification OTP: ${otpCode}. Expires in ${getOtpExpiryMinutes()} min.`
-      : `KV Workplace Login OTP: ${otpCode}. Expires in ${getOtpExpiryMinutes()} min.`;
+      : purpose === 'FORGOT_PASSWORD'
+        ? `KV Workplace Password Reset OTP: ${otpCode}. Expires in ${getOtpExpiryMinutes()} min.`
+        : `KV Workplace Login OTP: ${otpCode}. Expires in ${getOtpExpiryMinutes()} min.`;
 
   const twilioSid = process.env.TWILIO_ACCOUNT_SID?.trim();
   const twilioToken = process.env.TWILIO_AUTH_TOKEN?.trim();
@@ -263,7 +450,7 @@ export async function dispatchSmsOtp(
   }
 
   const webhookUrl = process.env.SMS_WEBHOOK_URL?.trim();
-  if (webhookUrl && (webhookUrl.startsWith('https://') || webhookUrl.startsWith('http://'))) {
+  if (webhookUrl && (webhookUrl.startsWith('https://') || (!isProductionEnv() && webhookUrl.startsWith('http://')))) {
     try {
       const res = await fetch(webhookUrl, {
         method: 'POST',
@@ -281,7 +468,10 @@ export async function dispatchSmsOtp(
     }
   }
 
-  return { delivered: false, channel: 'DEV_PREVIEW_CONSOLE' };
+  return {
+    delivered: false,
+    channel: isProductionEnv() ? 'SMS_GATEWAY_NOT_CONFIGURED' : 'DEV_PREVIEW_CONSOLE',
+  };
 }
 
 /**
@@ -389,9 +579,11 @@ export function saveValidatedBase64Photo(
   };
 }
 
+const ALLOWED_IMAGE_FILENAME_REGEX = /^[a-zA-Z0-9_-]+\.(jpg|jpeg|png|webp)$/i;
+
 export function resolveConfinedUploadPath(fileName: string): string {
   const safeBase = path.basename(fileName || '');
-  if (!safeBase || safeBase !== fileName) {
+  if (!safeBase || safeBase !== fileName || !ALLOWED_IMAGE_FILENAME_REGEX.test(safeBase)) {
     throw new HttpException('Invalid file name.', HttpStatus.BAD_REQUEST);
   }
   const uploadDir = path.resolve(process.env.UPLOAD_DIR || path.join(process.cwd(), 'uploads'));

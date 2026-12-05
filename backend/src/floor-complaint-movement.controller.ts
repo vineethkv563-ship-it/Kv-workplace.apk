@@ -16,6 +16,7 @@ import { Pool } from 'pg';
 import * as fs from 'fs';
 import type { Response } from 'express';
 import {
+  assertTenantScope,
   dispatchFcmPush,
   requireRoles,
   resolveConfinedUploadPath,
@@ -182,9 +183,11 @@ export class FloorComplaintMovementController {
   async getFloorStaffDetails(
     @Headers('authorization') authHeader: string,
     @Query('floorId') floorId?: string,
+    @Query('companyId') companyId?: string,
   ) {
     const claims = verifyBearerToken(authHeader);
     requireRoles(claims, ['SUPERVISOR', 'ADMIN']);
+    const scopedCompanyId = claims.isSuperAdmin && !companyId ? null : assertTenantScope(claims, companyId);
 
     const [floorsRes, areasRes, assignRes, shiftsRes, alertsRes] = await Promise.all([
       pool.query(`SELECT * FROM floors WHERE is_active = TRUE ORDER BY sort_order ASC, name ASC`),
@@ -198,17 +201,25 @@ export class FloorComplaintMovementController {
         `SELECT sfa.*, e.contact_number, e.is_active AS account_active, e.movement_monitoring_enabled
            FROM staff_floor_assignments sfa
            JOIN employees e ON e.id = sfa.employee_id
-          WHERE sfa.is_active = TRUE`,
+          WHERE sfa.is_active = TRUE
+            AND ($1::text IS NULL OR e.company_id = $1)`,
+        [scopedCompanyId],
       ),
       pool.query(
-        `SELECT DISTINCT ON (employee_id) *
-           FROM shifts
-          ORDER BY employee_id, server_login_at DESC`,
+        `SELECT DISTINCT ON (s.employee_id) s.*
+           FROM shifts s
+           JOIN employees e ON e.id = s.employee_id
+          WHERE ($1::text IS NULL OR e.company_id = $1)
+          ORDER BY s.employee_id, s.server_login_at DESC`,
+        [scopedCompanyId],
       ),
       pool.query(
-        `SELECT DISTINCT ON (employee_id) *
-           FROM movement_alerts
-          ORDER BY employee_id, alert_created_at DESC`,
+        `SELECT DISTINCT ON (ma.employee_id) ma.*
+           FROM movement_alerts ma
+           JOIN employees e ON e.id = ma.employee_id
+          WHERE ($1::text IS NULL OR e.company_id = $1)
+          ORDER BY ma.employee_id, ma.alert_created_at DESC`,
+        [scopedCompanyId],
       ),
     ]);
 
@@ -252,7 +263,30 @@ export class FloorComplaintMovementController {
             });
           return { areaId: ar.id, areaName: ar.name, staff };
         });
-      return { floorId: fl.id, floorName: fl.name, sortOrder: fl.sort_order, areas: floorAreas };
+
+      const uniqueAssignedIds = new Set<string>();
+      const uniqueActiveIds = new Set<string>();
+      for (const ar of floorAreas) {
+        for (const member of ar.staff) {
+          uniqueAssignedIds.add(String(member.employeeId));
+          if (member.shiftStatus === 'Working') {
+            uniqueActiveIds.add(String(member.employeeId));
+          }
+        }
+      }
+      const totalAssignedCount = uniqueAssignedIds.size;
+      const activeStaffCount = uniqueActiveIds.size;
+      const summaryLabel = `${activeStaffCount}/${totalAssignedCount} Active Staff`;
+
+      return {
+        floorId: fl.id,
+        floorName: fl.name,
+        sortOrder: fl.sort_order,
+        totalAssignedCount,
+        activeStaffCount,
+        summaryLabel,
+        areas: floorAreas,
+      };
     });
 
     return { floors, serverTimestampMs: Date.now() };
@@ -1127,43 +1161,66 @@ export class FloorComplaintMovementController {
   // PART 12.1: ADMIN DASHBOARD SUMMARY & REPORTS & PHOTO SERVING
   // ============================================================
   @Get('admin/dashboard/summary')
-  async adminDashboardSummary(@Headers('authorization') authHeader: string) {
+  async adminDashboardSummary(
+    @Headers('authorization') authHeader: string,
+    @Query('companyId') companyId?: string,
+  ) {
     const claims = verifyBearerToken(authHeader);
     requireRoles(claims, ['ADMIN']);
+    const scopedCompanyId = claims.isSuperAdmin && !companyId ? null : assertTenantScope(claims, companyId);
+
     const [empStats, shiftStats, compStats, unlockStats, moveStats] = await Promise.all([
       pool.query(
         `SELECT
            COUNT(*) FILTER (WHERE role = 'EMPLOYEE')::int AS total_employees,
            COUNT(*) FILTER (WHERE role = 'SUPERVISOR')::int AS total_supervisors,
            COUNT(*) FILTER (WHERE role = 'EMPLOYEE' AND is_active = TRUE)::int AS active_staff
-         FROM employees`,
+         FROM employees
+         WHERE ($1::text IS NULL OR company_id = $1)`,
+        [scopedCompanyId],
       ),
       pool.query(
         `SELECT
-           COUNT(*) FILTER (WHERE status = 'ACTIVE')::int AS active_shifts,
-           COUNT(*) FILTER (WHERE status = 'COMPLETED')::int AS completed_shifts
-         FROM shifts`,
+           COUNT(*) FILTER (WHERE s.status = 'ACTIVE')::int AS active_shifts,
+           COUNT(*) FILTER (WHERE s.status = 'COMPLETED')::int AS completed_shifts
+         FROM shifts s
+         JOIN employees e ON e.id = s.employee_id
+         WHERE ($1::text IS NULL OR e.company_id = $1)`,
+        [scopedCompanyId],
       ),
       pool.query(
         `SELECT
            COUNT(*)::int AS total_complaints,
-           COUNT(*) FILTER (WHERE status = 'SUBMITTED')::int AS new_complaints,
-           COUNT(*) FILTER (WHERE status IN ('PENDING','ASSIGNED'))::int AS pending_complaints,
-           COUNT(*) FILTER (WHERE status = 'IN_PROGRESS')::int AS in_progress_complaints,
-           COUNT(*) FILTER (WHERE status = 'RESOLVED')::int AS resolved_complaints,
-           COUNT(*) FILTER (WHERE status = 'START_TIME_OVERDUE')::int AS start_overdue_complaints,
-           COUNT(*) FILTER (WHERE status = 'COMPLETION_TIME_OVERDUE')::int AS completion_overdue_complaints
-         FROM complaints`,
+           COUNT(*) FILTER (WHERE c.status = 'SUBMITTED')::int AS new_complaints,
+           COUNT(*) FILTER (WHERE c.status IN ('PENDING','ASSIGNED'))::int AS pending_complaints,
+           COUNT(*) FILTER (WHERE c.status = 'IN_PROGRESS')::int AS in_progress_complaints,
+           COUNT(*) FILTER (WHERE c.status = 'RESOLVED')::int AS resolved_complaints,
+           COUNT(*) FILTER (WHERE c.status = 'START_TIME_OVERDUE')::int AS start_overdue_complaints,
+           COUNT(*) FILTER (WHERE c.status = 'COMPLETION_TIME_OVERDUE')::int AS completion_overdue_complaints
+         FROM complaints c
+         LEFT JOIN employees e ON e.id = c.reported_by_id
+         WHERE ($1::text IS NULL OR COALESCE(c.company_id, e.company_id) = $1)`,
+        [scopedCompanyId],
       ),
-      pool.query(`SELECT COUNT(*)::int AS emergency_unlocks FROM emergency_unlocks`),
+      pool.query(
+        `SELECT COUNT(*)::int AS emergency_unlocks
+           FROM emergency_unlocks eu
+           JOIN shifts s ON s.id = eu.shift_id
+           JOIN employees e ON e.id = s.employee_id
+          WHERE ($1::text IS NULL OR e.company_id = $1)`,
+        [scopedCompanyId],
+      ),
       pool.query(
         `SELECT
            COUNT(*)::int AS total_movement_alerts,
-           COUNT(*) FILTER (WHERE status = 'ACKNOWLEDGED')::int AS acknowledged_alerts,
-           COUNT(*) FILTER (WHERE status IN ('MOVEMENT_ALERT','ACKNOWLEDGED','ESCALATED'))::int AS unresolved_alerts,
-           COUNT(*) FILTER (WHERE status = 'MOVEMENT_RESUMED')::int AS movement_resumed_alerts,
-           COUNT(*) FILTER (WHERE status = 'ESCALATED')::int AS escalated_alerts
-         FROM movement_alerts`,
+           COUNT(*) FILTER (WHERE ma.status = 'ACKNOWLEDGED')::int AS acknowledged_alerts,
+           COUNT(*) FILTER (WHERE ma.status IN ('MOVEMENT_ALERT','ACKNOWLEDGED','ESCALATED'))::int AS unresolved_alerts,
+           COUNT(*) FILTER (WHERE ma.status = 'MOVEMENT_RESUMED')::int AS movement_resumed_alerts,
+           COUNT(*) FILTER (WHERE ma.status = 'ESCALATED')::int AS escalated_alerts
+         FROM movement_alerts ma
+         JOIN employees e ON e.id = ma.employee_id
+         WHERE ($1::text IS NULL OR COALESCE(ma.company_id, e.company_id) = $1)`,
+        [scopedCompanyId],
       ),
     ]);
 
@@ -1178,8 +1235,34 @@ export class FloorComplaintMovementController {
   }
 
   @Get('uploads/:fileName')
-  async serveConfinedUpload(@Param('fileName') fileName: string, @Res() res: Response) {
+  async serveConfinedUpload(
+    @Param('fileName') fileName: string,
+    @Headers('authorization') authHeader: string | undefined,
+    @Res() res: Response,
+  ) {
     const resolved = resolveConfinedUploadPath(fileName);
+    const registryRes = await pool
+      .query(
+        `SELECT company_id, is_public FROM upload_file_registry WHERE file_name = $1 LIMIT 1`,
+        [fileName],
+      )
+      .catch(() => ({ rows: [] as Array<{ company_id?: string; is_public?: boolean }> }));
+    const meta = registryRes.rows[0];
+
+    const isPublicLogo = Boolean(meta?.is_public) || fileName.startsWith('logo_');
+    if (!isPublicLogo) {
+      const claims = verifyBearerToken(authHeader);
+      if (meta?.company_id && !claims.isSuperAdmin && claims.companyId !== meta.company_id) {
+        throw new HttpException(
+          'Forbidden: cross-company photo access is strictly prohibited.',
+          HttpStatus.FORBIDDEN,
+        );
+      }
+      res.setHeader('Cache-Control', 'private, max-age=300');
+    } else {
+      res.setHeader('Cache-Control', 'public, max-age=3600');
+    }
+
     if (!fs.existsSync(resolved)) {
       throw new HttpException('Photo not found.', HttpStatus.NOT_FOUND);
     }

@@ -145,8 +145,16 @@ fun AdminHousekeepingTab(
             subTab = initialSubTab
         }
     }
-    val housekeepingStaff = remember(officeState.allEmployees) {
-        officeState.allEmployees.filter { it.role == UserRole.EMPLOYEE && it.isActive }
+    val isSuperAdmin = admin.role == UserRole.ADMIN &&
+        (admin.isSuperAdmin || admin.employeeCode.equals("admin", ignoreCase = true))
+    val housekeepingStaff = remember(officeState.allEmployees, isSuperAdmin, admin.companyId, admin.companyName) {
+        officeState.allEmployees.filter { emp ->
+            emp.role == UserRole.EMPLOYEE && emp.isActive && (
+                isSuperAdmin ||
+                    (admin.companyId.isNotBlank() && emp.companyId == admin.companyId) ||
+                    emp.companyName.equals(admin.companyName, ignoreCase = true)
+                )
+        }
     }
     val openMovementAlertsCount = remember(masterState.movementAlerts) {
         masterState.movementAlerts.count {

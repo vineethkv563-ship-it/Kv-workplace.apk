@@ -31,6 +31,7 @@ data class DpcPolicyState(
     val isKeyguardNotificationsBlocked: Boolean = false,
     val isUninstallBlocked: Boolean = false,
     val isClockTamperProtected: Boolean = false,
+    val isDndDisabledForIncomingCalls: Boolean = true,
     val activeUserRestrictionsCount: Int = 0,
     val resolvedApprovedPackages: List<String> = emptyList(),
     val blockedPackagesCount: Int = 0,
@@ -52,29 +53,26 @@ data class DpcPolicyState(
 
 /**
  * Real Android Enterprise Device Policy Controller (DPC) & Samsung Knox-aware enforcement engine
- * for KV Workplace Duty Hours Phone Restrictions.
+ * for KV Workplace Staff Mode Duty Hours Phone Restrictions.
  *
- * When provisioned as Company-Owned Android Enterprise Device Owner (Dedicated Device):
- *  - Binds WorkLauncherActivity as persistent preferred HOME screen (blocks system home escape)
- *  - Locks Lock Task features to `LOCK_TASK_FEATURE_SYSTEM_INFO` only (blocks Home, Recents, Notifications, Global Actions)
- *  - Disables notification panel & Quick Settings shade (`setStatusBarDisabled(true)`)
- *  - Blocks lock-screen notification shortcuts (`setKeyguardDisabledFeatures(KEYGUARD_DISABLE_UNREDACTED_NOTIFICATIONS)`)
- *  - Suspends Android Settings, Play Store, browsers, YouTube, Instagram & social/media apps (`setPackagesSuspended`)
- *  - Prevents uninstalling KV Workplace (`setUninstallBlocked`), clearing app data/cache/force-stop (`DISALLOW_APPS_CONTROL`),
- *    and system date/time tampering (`DISALLOW_CONFIG_DATE_TIME` + `setAutoTimeEnabled`)
- *  - Blocks safe boot, adding users, physical USB media, floating windows (`DISALLOW_CREATE_WINDOWS`), and unknown installs
- *  - Always preserves Android Telecom & Emergency Dialer packages so emergency calls remain accessible
- *
- * On personal BYOD devices without Device Owner provisioning:
- *  - Honestly reports personal-device Android OS boundaries (cannot silently block system notification shade,
- *    uninstall, or system Airplane Mode / Mobile Data without Device Owner or Samsung Knox MDM enrollment)
- *  - Applies Screen Pinning / Default Home Launcher guard, monotonic clock-tamper detection, and in-app navigation locks.
+ * Role & Reachability Guarantees:
+ * - Enforced EXCLUSIVELY for Staff Mode (`UserRole.EMPLOYEE`). Admin, Super Admin, and Supervisor
+ *   sessions are NEVER restricted by DPC, Lock Task, status-bar blocking, or package suspension.
+ * - NEVER activates Do Not Disturb (DND). Incoming phone calls from supervisors, managers, and
+ *   authorized contacts always ring, vibrate, and display the native call screen normally.
+ * - Blocks the Android notification panel & Quick Settings shade (`setStatusBarDisabled(true)`),
+ *   lock-screen notification shortcuts & inline replies (`setKeyguardDisabledFeatures`),
+ *   floating pop-ups (`DISALLOW_CREATE_WINDOWS`), Lock Task Recents/Home/Notifications
+ *   (`LOCK_TASK_FEATURE_SYSTEM_INFO`), and OS-level launch of unauthorized apps (`setPackagesSuspended`)
+ *   such as WhatsApp, Instagram, Facebook, browsers, Settings, and Play Store.
+ * - Automatically releases all restrictions and returns the phone directly to the personal Android
+ *   home launcher upon Automatic Shift Exit, Shift Logout, or Admin Emergency Unlock.
  */
 object KvDevicePolicyController {
 
     /**
      * Unauthorized consumer, social, browser, app-store, and settings packages suspended via DPC
-     * `setPackagesSuspended` during Duty Mode (unless explicitly whitelisted by Admin).
+     * `setPackagesSuspended` during Staff Mode (unless explicitly whitelisted by Admin).
      */
     val BLOCKED_CONSUMER_PACKAGES = listOf(
         // System Settings & App Stores
@@ -99,6 +97,7 @@ object KvDevicePolicyController {
         "com.facebook.katana",
         "com.facebook.lite",
         "com.facebook.orca",
+        "com.facebook.mlite",
         "com.zhiliaoapp.musically",
         "com.ss.android.ugc.trill",
         "com.snapchat.android",
@@ -108,6 +107,7 @@ object KvDevicePolicyController {
         "com.whatsapp.w4b",
         "org.telegram.messenger",
         "org.telegram.messenger.web",
+        "org.thoughtcrime.securesms",
         "com.viber.voip",
         "jp.naver.line.android",
         "com.imo.android.imoim",
@@ -126,16 +126,23 @@ object KvDevicePolicyController {
     )
 
     /**
-     * Essential emergency & telecom packages kept accessible so emergency calling is never disabled.
+     * Essential emergency, telecom, dialer, and in-call UI packages kept allowlisted in Lock Task
+     * and never suspended so incoming calls from supervisors/managers remain completely noticeable
+     * and answerable during Staff Mode without DND.
      */
     val EMERGENCY_TELECOM_PACKAGES = listOf(
         "com.android.phone",
         "com.android.server.telecom",
         "com.android.incallui",
-        "com.samsung.android.incallui",
+        "com.android.dialer",
         "com.android.emergency",
         "com.google.android.dialer",
-        "com.samsung.android.dialer"
+        "com.samsung.android.incallui",
+        "com.samsung.android.dialer",
+        "com.oplus.dialer",
+        "com.oneplus.dialer",
+        "com.vivo.dialer",
+        "com.asus.dialer"
     )
 
     private fun buildKioskUserRestrictions(policy: DutyRestrictionPolicyEntity): List<String> {
@@ -148,22 +155,24 @@ object KvDevicePolicyController {
             UserManager.DISALLOW_INSTALL_UNKNOWN_SOURCES,
             UserManager.DISALLOW_CREATE_WINDOWS
         )
-        if (policy.blockClockTampering) {
+        if (policy.blockClockTampering && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             list.add(UserManager.DISALLOW_CONFIG_DATE_TIME)
         }
         return list
     }
 
-    private val allManagedUserRestrictions = listOf(
-        UserManager.DISALLOW_SAFE_BOOT,
-        UserManager.DISALLOW_ADD_USER,
-        UserManager.DISALLOW_MOUNT_PHYSICAL_MEDIA,
-        UserManager.DISALLOW_APPS_CONTROL,
-        UserManager.DISALLOW_UNINSTALL_APPS,
-        UserManager.DISALLOW_INSTALL_UNKNOWN_SOURCES,
-        UserManager.DISALLOW_CREATE_WINDOWS,
-        UserManager.DISALLOW_CONFIG_DATE_TIME
-    )
+    private fun allManagedUserRestrictions(): List<String> = buildList {
+        add(UserManager.DISALLOW_SAFE_BOOT)
+        add(UserManager.DISALLOW_ADD_USER)
+        add(UserManager.DISALLOW_MOUNT_PHYSICAL_MEDIA)
+        add(UserManager.DISALLOW_APPS_CONTROL)
+        add(UserManager.DISALLOW_UNINSTALL_APPS)
+        add(UserManager.DISALLOW_INSTALL_UNKNOWN_SOURCES)
+        add(UserManager.DISALLOW_CREATE_WINDOWS)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            add(UserManager.DISALLOW_CONFIG_DATE_TIME)
+        }
+    }
 
     private fun dpm(context: Context): DevicePolicyManager? =
         context.getSystemService(Context.DEVICE_POLICY_SERVICE) as? DevicePolicyManager
@@ -172,7 +181,10 @@ object KvDevicePolicyController {
         KvDeviceAdminReceiver.getComponentName(context)
 
     private fun workLauncherComponent(context: Context): ComponentName =
-        ComponentName(context.applicationContext, WorkLauncherActivity::class.java)
+        KioskLauncherController.homeAliasComponent(context)
+
+    /** Pure role check ensuring DPC restrictions apply strictly to Staff Mode. */
+    fun isRoleSubjectToStaffRestrictions(role: String?): Boolean = role == UserRole.EMPLOYEE
 
     fun isSamsungHardware(): Boolean =
         Build.MANUFACTURER.equals("samsung", ignoreCase = true) ||
@@ -216,13 +228,13 @@ object KvDevicePolicyController {
 
         val capabilitySummary = when {
             isDeviceOwner && isKnoxPresent ->
-                "Company-Owned Device Owner + Samsung Knox detected. Full OS lockdown active: notification shade, Quick Settings, Recents, Settings, unauthorized apps, uninstall, clear-data, and clock tampering are enforced at the OS level."
+                "Company-Owned Device Owner + Samsung Knox active. Notification panel, Quick Settings, Recents, Settings, floating pop-ups, and unauthorized apps are blocked at the OS level WITHOUT DND so incoming calls ring normally."
             isDeviceOwner ->
-                "Android Enterprise Device Owner active. Full OS lockdown active: notification panel, Quick Settings, Recents, Settings, unauthorized apps, uninstall, clear-data, and date/time tampering are blocked."
+                "Android Enterprise Device Owner active. Notification panel, Quick Settings, Recents, Settings, floating pop-ups, and unauthorized apps are blocked WITHOUT DND so incoming calls ring and vibrate normally."
             isProfileOwner ->
-                "Work Profile Owner active. Work apps are isolated and Lock Task allowlist is managed; full status-bar and device-wide Quick Settings lockdown requires Dedicated Device Owner provisioning."
+                "Work Profile Owner active. Work apps are isolated and Lock Task allowlist is managed; full status-bar lockdown requires Dedicated Device Owner provisioning. Incoming calls remain completely unrestricted."
             else ->
-                "Personal BYOD device (non-Device Owner). App-level Duty Mode guard, Screen Pinning, monotonic shift-lock timer, and Essential Phone Controls are active. OS-level notification shade blocking, Settings lockdown, and silent Mobile Data/Airplane Mode control require a company-owned Android Enterprise Device Owner or Samsung Knox enrolled device."
+                "Personal BYOD device (non-Device Owner). Staff Mode Notification Shield, Screen Pinning, and monotonic shift timer are active WITHOUT DND so incoming calls ring normally. Full OS status-bar lockdown requires Android Enterprise Device Owner enrollment."
         }
 
         return DpcPolicyState(
@@ -238,6 +250,7 @@ object KvDevicePolicyController {
             isKeyguardNotificationsBlocked = isDeviceOwner && policy.restrictionsEnabled && policy.blockNotificationShade,
             isUninstallBlocked = uninstallBlocked,
             isClockTamperProtected = policy.blockClockTampering,
+            isDndDisabledForIncomingCalls = true,
             activeUserRestrictionsCount = if (isDeviceOwner && policy.restrictionsEnabled) restrictionsList.size else 0,
             resolvedApprovedPackages = approved,
             blockedPackagesCount = blocked.size,
@@ -251,14 +264,14 @@ object KvDevicePolicyController {
             putExtra(DevicePolicyManager.EXTRA_DEVICE_ADMIN, adminComponent(context))
             putExtra(
                 DevicePolicyManager.EXTRA_ADD_EXPLANATION,
-                "Enable KV Workplace Device Policy Controller to enforce Duty Hours phone restrictions and allow only approved work apps until authorized shift logout."
+                "Enable KV Workplace Device Policy Controller to restrict the notification panel and unauthorized apps during Staff Mode while keeping incoming phone calls active."
             )
         }
     }
 
     /**
      * Resolves concrete Android package names for KV Workplace, every Admin-enabled corporate app,
-     * and emergency telecom packages so emergency calling is never disabled.
+     * and essential telecom/dialer packages so incoming calls are always noticeable and answerable.
      */
     fun resolveApprovedPackages(
         context: Context,
@@ -268,9 +281,9 @@ object KvDevicePolicyController {
         val pm = context.packageManager
         val packages = linkedSetOf(context.packageName)
 
-        if (policy.allowEmergencyCalls) {
-            packages.addAll(EMERGENCY_TELECOM_PACKAGES)
-        }
+        // Always keep telecom & in-call UI accessible so incoming calls from supervisors/managers
+        // remain noticeable and answerable during Staff Mode without DND.
+        packages.addAll(EMERGENCY_TELECOM_PACKAGES)
 
         allowedApps.filter { it.isEnabled }.forEach { app ->
             if (app.packageName.isNotBlank()) {
@@ -349,28 +362,40 @@ object KvDevicePolicyController {
 
     /**
      * Context-only Device Owner enforcement used by BootRecoveryReceiver immediately after reboot
-     * so restrictions are re-applied before the user can interact with the launcher or Settings.
+     * strictly for active Staff Mode (`UserRole.EMPLOYEE`) sessions.
      */
     fun reapplyPersistentDeviceOwnerPolicy(
         context: Context,
         allowedApps: List<AllowedAppEntity>,
-        policy: DutyRestrictionPolicyEntity
+        policy: DutyRestrictionPolicyEntity,
+        activeRole: String? = UserRole.EMPLOYEE
     ): DpcPolicyState {
+        if (!isRoleSubjectToStaffRestrictions(activeRole)) {
+            releaseDeviceOwnerPolicyFromBackground(context, switchToPersonalHome = false)
+            return inspectState(context, allowedApps, policy)
+        }
         KioskLauncherController.enableHomeLauncherComponent(context)
-        applyDevicePolicyCore(context, allowedApps, policy)
+        applyDevicePolicyCore(context, allowedApps, policy, activeRole)
         return inspectState(context, allowedApps, policy)
     }
 
     /**
-     * Enforces full DPC Duty Mode lockdown upon Staff Login / Duty Mode activation.
+     * Enforces full DPC Staff Mode lockdown strictly for `UserRole.EMPLOYEE`.
+     * Never activates DND; keeps incoming calls noticeable while blocking the notification panel
+     * and unauthorized third-party apps.
      */
     fun enforceKioskPolicy(
         activity: Activity,
         allowedApps: List<AllowedAppEntity>,
-        policy: DutyRestrictionPolicyEntity = DutyRestrictionPolicyEntity()
+        policy: DutyRestrictionPolicyEntity = DutyRestrictionPolicyEntity(),
+        activeRole: String? = UserRole.EMPLOYEE
     ): DpcPolicyState {
+        if (!isRoleSubjectToStaffRestrictions(activeRole)) {
+            releaseKioskPolicy(activity, exitToLogin = false, switchToPersonalHome = false)
+            return inspectState(activity, allowedApps, policy)
+        }
         KioskLauncherController.enableHomeLauncherComponent(activity)
-        applyDevicePolicyCore(activity, allowedApps, policy)
+        applyDevicePolicyCore(activity, allowedApps, policy, activeRole)
 
         val manager = dpm(activity)
         if (manager != null && runCatching { manager.isLockTaskPermitted(activity.packageName) }.getOrDefault(false)) {
@@ -383,11 +408,17 @@ object KvDevicePolicyController {
     private fun applyDevicePolicyCore(
         context: Context,
         allowedApps: List<AllowedAppEntity>,
-        policy: DutyRestrictionPolicyEntity
+        policy: DutyRestrictionPolicyEntity,
+        activeRole: String?
     ) {
+        if (!isRoleSubjectToStaffRestrictions(activeRole)) {
+            StaffNotificationGuard.deactivate(context)
+            return
+        }
+
         val approvedPackages = resolveApprovedPackages(context, allowedApps, policy)
 
-        // Arm Staff-Mode-only OS Notification Shield (works on both Device Owner and BYOD phones)
+        // Arm Staff-Mode-only OS Notification Shield (NO DND; incoming calls always allowed)
         StaffNotificationGuard.activateForStaffMode(
             context = context,
             role = UserRole.EMPLOYEE,
@@ -441,10 +472,11 @@ object KvDevicePolicyController {
                 manager.addPersistentPreferredActivity(admin, homeFilter, workLauncherComponent(context))
             }
             runCatching {
+                // Blocks pulling down the Android notification panel & Quick Settings shade WITHOUT DND
                 manager.setStatusBarDisabled(admin, policy.blockNotificationShade)
             }
             runCatching {
-                // Completely suppress lock-screen notifications, inline replies, and tap-to-open shortcuts
+                // Suppresses lock-screen notification shortcuts, inline replies, and tap-to-open escapes
                 val keyguardFlags = if (policy.blockNotificationShade) {
                     DevicePolicyManager.KEYGUARD_DISABLE_SECURE_NOTIFICATIONS or
                         DevicePolicyManager.KEYGUARD_DISABLE_UNREDACTED_NOTIFICATIONS
@@ -466,22 +498,53 @@ object KvDevicePolicyController {
     }
 
     /**
-     * Reverses all DPC Duty Mode restrictions cleanly upon authorized Shift Logout,
-     * Admin Emergency Unlock (local or remote), or Festival Mode release (with `exitToLogin = false`).
+     * Releases all OS-level DPC restrictions without requiring an Activity reference.
+     * Used by `ShiftAutoExitWorker` and `BootRecoveryReceiver` when a shift expires automatically.
+     */
+    fun releaseDeviceOwnerPolicyFromBackground(
+        context: Context,
+        switchToPersonalHome: Boolean = true
+    ) {
+        val appContext = context.applicationContext
+        StaffNotificationGuard.deactivate(appContext)
+        clearDeviceOwnerPoliciesCore(appContext)
+        if (switchToPersonalHome) {
+            KioskLauncherController.switchBackToPersonalHomeLauncherFromBackground(appContext)
+        } else {
+            KioskLauncherController.disableHomeLauncherComponent(appContext)
+        }
+    }
+
+    /**
+     * Reverses all DPC Staff Mode restrictions cleanly upon Automatic Shift Exit, Shift Logout,
+     * Admin Emergency Unlock, or Festival Mode release.
+     *
+     * When `switchToPersonalHome = true` (default on shift completion/logout), automatically
+     * disables KV Workplace's HOME launcher component and opens the personal Android home launcher
+     * without requiring the staff member to tap "Off Shift / Switch Back to Personal Home App".
      */
     fun releaseKioskPolicy(
         activity: Activity,
-        exitToLogin: Boolean = true
+        exitToLogin: Boolean = true,
+        switchToPersonalHome: Boolean = exitToLogin
     ) {
         StaffNotificationGuard.deactivate(activity)
         KioskLauncherController.stopKioskLockTask(activity)
+        clearDeviceOwnerPoliciesCore(activity)
 
-        val manager = dpm(activity)
-        val admin = adminComponent(activity)
-        val isDeviceOwner = runCatching { manager?.isDeviceOwnerApp(activity.packageName) == true }.getOrDefault(false)
-        val isProfileOwner = runCatching { manager?.isProfileOwnerApp(activity.packageName) == true }.getOrDefault(false)
+        when {
+            switchToPersonalHome -> KioskLauncherController.switchBackToPersonalHomeLauncher(activity)
+            exitToLogin -> KioskLauncherController.exitWorkLauncherToLogin(activity)
+        }
+    }
 
-        if (manager != null && (isDeviceOwner || isProfileOwner)) {
+    private fun clearDeviceOwnerPoliciesCore(context: Context) {
+        val manager = dpm(context) ?: return
+        val admin = adminComponent(context)
+        val isDeviceOwner = runCatching { manager.isDeviceOwnerApp(context.packageName) }.getOrDefault(false)
+        val isProfileOwner = runCatching { manager.isProfileOwnerApp(context.packageName) }.getOrDefault(false)
+
+        if (isDeviceOwner || isProfileOwner) {
             runCatching {
                 manager.setPackagesSuspended(admin, BLOCKED_CONSUMER_PACKAGES.toTypedArray(), false)
             }
@@ -490,9 +553,9 @@ object KvDevicePolicyController {
             }
         }
 
-        if (manager != null && isDeviceOwner) {
+        if (isDeviceOwner) {
             runCatching {
-                manager.clearPackagePersistentPreferredActivities(admin, activity.packageName)
+                manager.clearPackagePersistentPreferredActivities(admin, context.packageName)
             }
             runCatching {
                 manager.setStatusBarDisabled(admin, false)
@@ -501,15 +564,11 @@ object KvDevicePolicyController {
                 manager.setKeyguardDisabledFeatures(admin, DevicePolicyManager.KEYGUARD_DISABLE_FEATURES_NONE)
             }
             runCatching {
-                manager.setUninstallBlocked(admin, activity.packageName, false)
+                manager.setUninstallBlocked(admin, context.packageName, false)
             }
-            allManagedUserRestrictions.forEach { restriction ->
+            allManagedUserRestrictions().forEach { restriction ->
                 runCatching { manager.clearUserRestriction(admin, restriction) }
             }
-        }
-
-        if (exitToLogin) {
-            KioskLauncherController.exitWorkLauncherToLogin(activity)
         }
     }
 

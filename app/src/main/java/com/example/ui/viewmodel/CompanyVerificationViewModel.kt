@@ -356,6 +356,7 @@ class CompanyVerificationViewModel(
         geofenceRequired: Boolean,
         allowCompanySwitchWhenIdle: Boolean,
         maxDevices: Int,
+        updatedCompanyCode: String = company.companyCode,
         onSaved: () -> Unit = {}
     ) {
         viewModelScope.launch {
@@ -370,14 +371,20 @@ class CompanyVerificationViewModel(
                 isActive = isActive,
                 geofenceRequired = geofenceRequired,
                 allowCompanySwitchWhenIdle = allowCompanySwitchWhenIdle,
-                maxDevices = maxDevices
+                maxDevices = maxDevices,
+                updatedCompanyCode = updatedCompanyCode
             )
             result.fold(
                 onSuccess = { updated ->
+                    val codeChanged = !updated.companyCode.equals(company.companyCode, ignoreCase = true)
                     transient.update {
                         it.copy(
                             isBusy = false,
-                            statusMessage = "Updated '${updated.name}' (${updated.companyStatus})."
+                            statusMessage = if (codeChanged) {
+                                "Updated '${updated.name}' — Company Code changed to ${updated.companyCode}."
+                            } else {
+                                "Updated '${updated.name}' (${updated.companyCode} • ${updated.companyStatus})."
+                            }
                         )
                     }
                     onSaved()

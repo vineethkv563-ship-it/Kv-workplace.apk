@@ -413,6 +413,15 @@ export class CompanyTenantController {
     await this.assertDbSuperAdmin(claims.sub, claims.code);
 
     const saved = saveValidatedBase64Photo(body.base64Image || '', 'report');
+    await pool
+      .query(
+        `INSERT INTO upload_file_registry
+          (file_name, company_id, uploaded_by_id, uploaded_by_code, mime_type, byte_size, is_public)
+         VALUES ($1, $2, $3, $4, $5, $6, TRUE)
+         ON CONFLICT (file_name) DO UPDATE SET is_public = TRUE`,
+        [saved.fileName, companyId, claims.sub, claims.code, saved.mimeType, saved.byteSize],
+      )
+      .catch(() => undefined);
     const { rows } = await pool.query(
       `UPDATE companies SET company_logo = $1, updated_at = NOW() WHERE id = $2 RETURNING *`,
       [saved.relativeUrl, companyId],

@@ -94,18 +94,40 @@ service cloud.firestore {
              (isCompanyMember(companyId) && memberSyncRole(companyId) in ['ADMIN', 'SUPERVISOR']);
     }
 
-    // Server-side Role Proof verification so Company Admins & Supervisors signing in with
-    // ANY personal Google account receive exact role-based cloud write access while blocking
-    // unauthorized Staff self-escalation.
+    // Server-side Role Proof verification stored in /companies/{companyId}/role_secrets/proofs
+    // (unreadable by regular Staff members, closing self-escalation while preserving multi-device sync).
+    function roleSecretsExists(companyId) {
+      return exists(/databases/$(database)/documents/companies/$(companyId)/role_secrets/proofs);
+    }
+
+    function roleSecretsData(companyId) {
+      return get(/databases/$(database)/documents/companies/$(companyId)/role_secrets/proofs).data;
+    }
+
+    function isValidCompanyRoleSecrets(data) {
+      return data.adminRoleProof is string && data.adminRoleProof.size() >= 16 && data.adminRoleProof.size() <= 128 &&
+             data.supervisorRoleProof is string && data.supervisorRoleProof.size() >= 16 && data.supervisorRoleProof.size() <= 128 &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
     function hasValidAdminRoleProof(companyId, data) {
       return ('roleProof' in data) &&
              data.roleProof is string &&
              data.roleProof.size() >= 16 &&
              data.roleProof.size() <= 128 &&
-             ('adminRoleProof' in companyData(companyId)) &&
-             companyData(companyId).adminRoleProof is string &&
-             companyData(companyId).adminRoleProof.size() >= 16 &&
-             data.roleProof == companyData(companyId).adminRoleProof;
+             (
+               (roleSecretsExists(companyId) &&
+                ('adminRoleProof' in roleSecretsData(companyId)) &&
+                roleSecretsData(companyId).adminRoleProof is string &&
+                roleSecretsData(companyId).adminRoleProof.size() >= 16 &&
+                data.roleProof == roleSecretsData(companyId).adminRoleProof) ||
+               (!roleSecretsExists(companyId) &&
+                ('adminRoleProof' in companyData(companyId)) &&
+                companyData(companyId).adminRoleProof is string &&
+                companyData(companyId).adminRoleProof.size() >= 16 &&
+                data.roleProof == companyData(companyId).adminRoleProof)
+             );
     }
 
     function hasValidSupervisorRoleProof(companyId, data) {
@@ -113,10 +135,18 @@ service cloud.firestore {
              data.roleProof is string &&
              data.roleProof.size() >= 16 &&
              data.roleProof.size() <= 128 &&
-             ('supervisorRoleProof' in companyData(companyId)) &&
-             companyData(companyId).supervisorRoleProof is string &&
-             companyData(companyId).supervisorRoleProof.size() >= 16 &&
-             data.roleProof == companyData(companyId).supervisorRoleProof;
+             (
+               (roleSecretsExists(companyId) &&
+                ('supervisorRoleProof' in roleSecretsData(companyId)) &&
+                roleSecretsData(companyId).supervisorRoleProof is string &&
+                roleSecretsData(companyId).supervisorRoleProof.size() >= 16 &&
+                data.roleProof == roleSecretsData(companyId).supervisorRoleProof) ||
+               (!roleSecretsExists(companyId) &&
+                ('supervisorRoleProof' in companyData(companyId)) &&
+                companyData(companyId).supervisorRoleProof is string &&
+                companyData(companyId).supervisorRoleProof.size() >= 16 &&
+                data.roleProof == companyData(companyId).supervisorRoleProof)
+             );
     }
 
     // 3. Entity Validation Blueprints (Anti-Update-Gap)
@@ -340,34 +370,6 @@ service cloud.firestore {
       return data.companyId is string && data.companyId == companyId && isValidId(data.companyId) &&
              data.assignments is list && data.assignments.size() <= 300 &&
              data.qrScans is list && data.qrScans.size() <= 200 &&
-             data.revision is int && data.revision >= 1 && data.revision <= 1000000000 &&
-             data.updatedByCode is string && data.updatedByCode.size() >= 1 && data.updatedByCode.size() <= 60 &&
-             data.updatedByUid is string && data.updatedByUid == request.auth.uid && isValidId(data.updatedByUid) &&
-             data.createdAt is timestamp && data.createdAt <= request.time &&
-             data.updatedAt is timestamp && data.updatedAt <= request.time;
-    }
-
-    function isValidSupervisorShiftReportsSyncState(data, companyId) {
-      return data.companyId is string && data.companyId == companyId && isValidId(data.companyId) &&
-             data.reports is list && data.reports.size() <= 200 &&
-             (data.reports.size() == 0 || data.reports[0] is map) &&
-             data.revision is int && data.revision >= 1 && data.revision <= 1000000000 &&
-             data.updatedByCode is string && data.updatedByCode.size() >= 1 && data.updatedByCode.size() <= 60 &&
-             data.updatedByUid is string && data.updatedByUid == request.auth.uid && isValidId(data.updatedByUid) &&
-             data.createdAt is timestamp && data.createdAt <= request.time &&
-             data.updatedAt is timestamp && data.updatedAt <= request.time;
-    }
-
-    function isValidLiveBroadcastSyncState(data, companyId) {
-      return data.companyId is string && data.companyId == companyId && isValidId(data.companyId) &&
-             data.eventId is string && isValidId(data.eventId) &&
-             data.module is string && data.module.size() >= 1 && data.module.size() <= 60 &&
-             data.title is string && data.title.size() >= 1 && data.title.size() <= 140 &&
-             data.message is string && data.message.size() >= 1 && data.message.size() <= 320 &&
-             data.actorName is string && data.actorName.size() >= 1 && data.actorName.size() <= 120 &&
-             data.actorRole is string && data.actorRole.size() >= 1 && data.actorRole.size() <= 30 &&
-             data.eventTimestampMillis is int && data.eventTimestampMillis > 0 &&
-             data.recentEvents is list && data.recentEvents.size() <= 25 &&
              data.revision is int && data.revision >= 1 && data.revision <= 1000000000 &&
              data.updatedByCode is string && data.updatedByCode.size() >= 1 && data.updatedByCode.size() <= 60 &&
              data.updatedByUid is string && data.updatedByUid == request.auth.uid && isValidId(data.updatedByUid) &&
@@ -709,6 +711,33 @@ service cloud.firestore {
       allow delete: if isSignedIn() &&
                        isValidId(companyId) &&
                        (isAuthorizedSuperAdmin() || existing().ownerUid == request.auth.uid);
+
+      // Private Role Verification Proofs (Owner & Super Admin ONLY — NEVER readable by regular Staff/Members)
+      match /role_secrets/proofs {
+        allow get: if isSignedIn() &&
+                      isValidId(companyId) &&
+                      (isAuthorizedSuperAdmin() || isCompanyOwner(companyId));
+        allow list: if false;
+
+        allow create: if isSignedIn() &&
+                         isValidId(companyId) &&
+                         companyExists(companyId) &&
+                         (isAuthorizedSuperAdmin() || isCompanyOwner(companyId)) &&
+                         incoming().keys().hasAll(['adminRoleProof', 'supervisorRoleProof', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['adminRoleProof', 'supervisorRoleProof', 'createdAt', 'updatedAt']) &&
+                         isValidCompanyRoleSecrets(incoming());
+
+        allow update: if isSignedIn() &&
+                         isValidId(companyId) &&
+                         (isAuthorizedSuperAdmin() || isCompanyOwner(companyId)) &&
+                         isValidCompanyRoleSecrets(incoming()) &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['adminRoleProof', 'supervisorRoleProof', 'updatedAt']);
+
+        allow delete: if isSignedIn() &&
+                         isValidId(companyId) &&
+                         (isAuthorizedSuperAdmin() || isCompanyOwner(companyId));
+      }
 
       // Verified Company Members (joins require matching parent companyCode; role escalation blocked without verified proof)
       match /members/{memberUid} {
@@ -1093,66 +1122,6 @@ service cloud.firestore {
                          incoming().createdAt == existing().createdAt &&
                          incoming().diff(existing()).affectedKeys().hasOnly(['assignments', 'qrScans', 'revision', 'updatedByCode', 'updatedByUid', 'updatedAt']) &&
                          canAccessCompany(companyId);
-
-        allow delete: if isSignedIn() && isValidId(companyId) && isCompanyAdmin(companyId);
-      }
-
-      // Real-Time Sync State: Supervisor Shift Reports (On-Duty / Upcoming / Completed Board)
-      match /sync_state/supervisor_shift_reports {
-        allow get: if canAccessCompany(companyId);
-        allow list: if false;
-
-        allow create: if isSignedIn() &&
-                         isValidId(companyId) &&
-                         incoming().keys().hasAll(['companyId', 'reports', 'revision', 'updatedByCode', 'updatedByUid', 'createdAt', 'updatedAt']) &&
-                         incoming().keys().hasOnly(['companyId', 'reports', 'revision', 'updatedByCode', 'updatedByUid', 'createdAt', 'updatedAt']) &&
-                         isValidSupervisorShiftReportsSyncState(incoming(), companyId) &&
-                         companyExists(companyId) &&
-                         isCompanySupervisorOrAdmin(companyId);
-
-        allow update: if isSignedIn() &&
-                         isValidId(companyId) &&
-                         isValidSupervisorShiftReportsSyncState(incoming(), companyId) &&
-                         incoming().companyId == existing().companyId &&
-                         incoming().createdAt == existing().createdAt &&
-                         incoming().diff(existing()).affectedKeys().hasOnly(['reports', 'revision', 'updatedByCode', 'updatedByUid', 'updatedAt']) &&
-                         isCompanySupervisorOrAdmin(companyId);
-
-        allow delete: if isSignedIn() && isValidId(companyId) && isCompanyAdmin(companyId);
-      }
-
-      // Real-Time Sync State: Live Admin-to-Staff Update Communication Broadcast Channel
-      match /sync_state/live_broadcast {
-        allow get: if canAccessCompany(companyId);
-        allow list: if false;
-
-        allow create: if isSignedIn() &&
-                         isValidId(companyId) &&
-                         incoming().keys().hasAll([
-                           'companyId', 'eventId', 'module', 'title', 'message', 'actorName', 'actorRole',
-                           'eventTimestampMillis', 'recentEvents', 'revision', 'updatedByCode', 'updatedByUid',
-                           'createdAt', 'updatedAt'
-                         ]) &&
-                         incoming().keys().hasOnly([
-                           'companyId', 'eventId', 'module', 'title', 'message', 'actorName', 'actorRole',
-                           'eventTimestampMillis', 'recentEvents', 'revision', 'updatedByCode', 'updatedByUid',
-                           'createdAt', 'updatedAt'
-                         ]) &&
-                         isValidLiveBroadcastSyncState(incoming(), companyId) &&
-                         companyExists(companyId) &&
-                         isCompanySupervisorOrAdmin(companyId);
-
-        allow update: if isSignedIn() &&
-                         isValidId(companyId) &&
-                         isValidLiveBroadcastSyncState(incoming(), companyId) &&
-                         incoming().companyId == existing().companyId &&
-                         incoming().createdAt == existing().createdAt &&
-                         incoming().diff(existing()).affectedKeys().hasOnly([
-                           'eventId', 'module', 'title', 'message', 'actorName', 'actorRole',
-                           'eventTimestampMillis', 'recentEvents', 'revision', 'updatedByCode', 'updatedByUid',
-                           'updatedAt'
-                         ]) &&
-                         isCompanySupervisorOrAdmin(companyId);
 
         allow delete: if isSignedIn() && isValidId(companyId) && isCompanyAdmin(companyId);
       }

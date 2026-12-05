@@ -23,19 +23,23 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.OpenInNew
 import androidx.compose.material.icons.outlined.AccountTree
 import androidx.compose.material.icons.outlined.AddBusiness
+import androidx.compose.material.icons.outlined.AutoFixHigh
 import androidx.compose.material.icons.outlined.Business
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Devices
+import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.Groups
 import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.outlined.Search
+import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -122,6 +126,7 @@ fun AdminOrgManagementPanel(
     onToggleCompanyActive: (CompanyEntity, Boolean) -> Unit,
     onUploadCompanyLogo: (CompanyEntity, Uri) -> Unit,
     onUpdateCompanyLogoUrl: (CompanyEntity, String) -> Unit = { _, _ -> },
+    onUpdateCompanyCode: ((company: CompanyEntity, updatedName: String, updatedCode: String, onSaved: () -> Unit) -> Unit)? = null,
     onOpenFullManagement: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
@@ -144,6 +149,9 @@ fun AdminOrgManagementPanel(
     var editingLogoCompanyId by rememberSaveable { mutableStateOf<String?>(null) }
     var editingLogoUriString by rememberSaveable { mutableStateOf<String?>(null) }
     var editingLogoUrlInput by rememberSaveable { mutableStateOf("") }
+    var editingCodeCompanyId by rememberSaveable { mutableStateOf<String?>(null) }
+    var editingCodeNameInput by rememberSaveable { mutableStateOf("") }
+    var editingCodeValueInput by rememberSaveable { mutableStateOf("") }
 
     val editingLogoUri = remember(editingLogoUriString) {
         editingLogoUriString?.let { runCatching { Uri.parse(it) }.getOrNull() }
@@ -377,6 +385,13 @@ fun AdminOrgManagementPanel(
                             departmentCount = wizardSummary.departments.size,
                             isBusy = isBusy,
                             onToggleActive = { checked -> onToggleCompanyActive(company, checked) },
+                            onEditCodeClick = if (onUpdateCompanyCode != null) {
+                                {
+                                    editingCodeCompanyId = company.id
+                                    editingCodeNameInput = company.name
+                                    editingCodeValueInput = company.companyCode
+                                }
+                            } else null,
                             onUpdateLogoClick = {
                                 editingLogoCompanyId = company.id
                                 editingLogoUriString = null
@@ -484,6 +499,85 @@ fun AdminOrgManagementPanel(
             }
         )
     }
+
+    val editingCodeCompany = remember(companies, editingCodeCompanyId) {
+        editingCodeCompanyId?.let { id -> companies.firstOrNull { it.id == id } }
+    }
+    if (editingCodeCompany != null && onUpdateCompanyCode != null) {
+        val cleanName = editingCodeNameInput.trim()
+        val cleanCode = editingCodeValueInput.trim()
+        val codeChanged = !cleanCode.equals(editingCodeCompany.companyCode, ignoreCase = true)
+        AlertDialog(
+            onDismissRequest = { editingCodeCompanyId = null },
+            title = { Text("Edit Company Code • ${editingCodeCompany.companyCode}") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedTextField(
+                        value = editingCodeNameInput,
+                        onValueChange = { editingCodeNameInput = it },
+                        label = { Text("Official Company Name") },
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("org_panel_edit_name_input")
+                    )
+                    OutlinedTextField(
+                        value = editingCodeValueInput,
+                        onValueChange = { raw ->
+                            editingCodeValueInput = raw.uppercase().filter { ch ->
+                                ch.isLetterOrDigit() || ch == '-' || ch == '_'
+                            }
+                        },
+                        label = { Text("Unique Company Code") },
+                        placeholder = { Text("e.g. CARELONDTSS") },
+                        isError = cleanCode.isNotEmpty() && cleanCode.length < 3,
+                        supportingText = {
+                            when {
+                                cleanCode.length < 3 -> Text("Minimum 3 characters (letters, numbers, - or _).")
+                                codeChanged -> Text("Changing from ${editingCodeCompany.companyCode} to $cleanCode updates verification & device bindings.")
+                                else -> Text("Enter a new unique company code or tap the magic wand to generate one.")
+                            }
+                        },
+                        trailingIcon = {
+                            IconButton(
+                                onClick = { editingCodeValueInput = onGenerateCode(editingCodeNameInput) },
+                                modifier = Modifier.testTag("org_panel_generate_code_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.AutoFixHigh,
+                                    contentDescription = "Auto-generate unique company code"
+                                )
+                            }
+                        },
+                        keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Characters),
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("org_panel_edit_code_input")
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = !isBusy && cleanName.length >= 2 && cleanCode.length >= 3,
+                    colors = ButtonDefaults.buttonColors(containerColor = CobaltPrimary),
+                    onClick = {
+                        onUpdateCompanyCode(editingCodeCompany, cleanName, cleanCode) {
+                            editingCodeCompanyId = null
+                        }
+                    },
+                    modifier = Modifier.testTag("org_panel_save_code_button")
+                ) {
+                    Text("Save Code")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { editingCodeCompanyId = null }) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
 }
 
 @Composable
@@ -495,6 +589,7 @@ private fun AdminOrgRowItem(
     departmentCount: Int,
     isBusy: Boolean,
     onToggleActive: (Boolean) -> Unit,
+    onEditCodeClick: (() -> Unit)? = null,
     onUpdateLogoClick: () -> Unit
 ) {
     val active = company.effectiveActive
@@ -634,6 +729,23 @@ private fun AdminOrgRowItem(
                             }
                         }
                     }
+                }
+            }
+
+            if (onEditCodeClick != null) {
+                IconButton(
+                    onClick = onEditCodeClick,
+                    enabled = !isBusy,
+                    modifier = Modifier
+                        .size(48.dp)
+                        .testTag("org_panel_edit_code_${company.companyCode}")
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.Edit,
+                        contentDescription = "Edit company code for ${company.name}",
+                        tint = CobaltPrimary,
+                        modifier = Modifier.size(20.dp)
+                    )
                 }
             }
 

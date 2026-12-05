@@ -13,10 +13,14 @@ import { Pool } from 'pg';
 import * as fs from 'fs';
 import * as path from 'path';
 import {
+  assertAuthRateLimitAllowed,
+  assertTenantScope,
   hashPasswordScrypt,
   normalizePhoneDigits,
   phonesMatch,
+  recordAuthFailure,
   requireRoles,
+  requireSuperAdminClaim,
   verifyBearerToken,
   verifyPasswordHash,
 } from './security.util';
@@ -26,15 +30,16 @@ const pool = new Pool({ connectionString: process.env.DATABASE_URL });
 @Controller('api/v1')
 export class EnterprisePortalController {
   // ===========================================================================
-  // 1. ADMIN AI CHATBOT (ADMIN ONLY, LIVE DB GROUNDED, READ-ONLY, AUDITED)
+  // 1. ADMIN AI CHATBOT (ADMIN ONLY, LIVE DB GROUNDED, READ-ONLY, TENANT-SCOPED)
   // ===========================================================================
   @Post('admin/ai-chat')
   async askAdminAiChatbot(
     @Headers('authorization') authHeader: string,
-    @Body() body: { question: string; sessionId?: string },
+    @Body() body: { question: string; sessionId?: string; companyId?: string },
   ) {
     const claims = verifyBearerToken(authHeader);
     requireRoles(claims, ['ADMIN']);
+    const tenantCompanyId = assertTenantScope(claims, body.companyId);
 
     const question = (body.question || '').trim();
     if (!question) {
@@ -43,9 +48,9 @@ export class EnterprisePortalController {
     const sessionId = (body.sessionId || `admin-${claims.code}`).slice(0, 80);
 
     await pool.query(
-      `INSERT INTO admin_chat_messages (session_id, admin_code, role, message_text, query_category)
-       VALUES ($1, $2, 'user', $3, 'ADMIN_QUERY')`,
-      [sessionId, claims.code, question],
+      `INSERT INTO admin_chat_messages (company_id, session_id, admin_code, role, message_text, query_category)
+       VALUES ($1, $2, $3, 'user', $4, 'ADMIN_QUERY')`,
+      [tenantCompanyId, sessionId, claims.code, question],
     );
 
     const todayRes = await pool.query(
@@ -59,28 +64,37 @@ export class EnterprisePortalController {
             ORDER BY a.clock_in_at DESC LIMIT 1
          ) s ON TRUE
         WHERE e.role != 'ADMIN'
+          AND e.company_id = $1
         ORDER BY e.employee_code ASC`,
+      [tenantCompanyId],
     );
 
     const resetRes = await pool.query(
-      `SELECT employee_code, employee_name, role, status, reason, requested_at
-         FROM password_reset_requests
-        ORDER BY requested_at DESC LIMIT 30`,
+      `SELECT pr.employee_code, pr.employee_name, pr.role, pr.status, pr.reason, pr.requested_at
+         FROM password_reset_requests pr
+         JOIN employees e ON e.id = pr.employee_id
+        WHERE e.company_id = $1
+        ORDER BY pr.requested_at DESC LIMIT 30`,
+      [tenantCompanyId],
     );
 
     const weekRes = await pool.query(
       `SELECT date_key, COUNT(*)::int AS total_sessions,
               COUNT(*) FILTER (WHERE is_late = TRUE)::int AS late_count
          FROM attendance_sessions
-        WHERE clock_in_at >= NOW() - INTERVAL '7 days'
+        WHERE company_id = $1
+          AND clock_in_at >= NOW() - INTERVAL '7 days'
         GROUP BY date_key ORDER BY date_key DESC`,
+      [tenantCompanyId],
     );
 
     const monthRes = await pool.query(
       `SELECT COUNT(*)::int AS sessions, COUNT(DISTINCT employee_id)::int AS unique_staff,
               COUNT(*) FILTER (WHERE is_late = TRUE)::int AS late_count
          FROM attendance_sessions
-        WHERE clock_in_at >= NOW() - INTERVAL '30 days'`,
+        WHERE company_id = $1
+          AND clock_in_at >= NOW() - INTERVAL '30 days'`,
+      [tenantCompanyId],
     );
 
     const rows = todayRes.rows;
@@ -163,9 +177,9 @@ export class EnterprisePortalController {
 
     const answer = lines.join('\n');
     await pool.query(
-      `INSERT INTO admin_chat_messages (session_id, admin_code, role, message_text, query_category)
-       VALUES ($1, $2, 'model', $3, 'DB_GROUNDED_ANSWER')`,
-      [sessionId, claims.code, answer],
+      `INSERT INTO admin_chat_messages (company_id, session_id, admin_code, role, message_text, query_category)
+       VALUES ($1, $2, $3, 'model', $4, 'DB_GROUNDED_ANSWER')`,
+      [tenantCompanyId, sessionId, claims.code, answer],
     );
     await pool.query(
       `INSERT INTO security_audit_logs (actor_code, action, detail, severity)
@@ -174,6 +188,7 @@ export class EnterprisePortalController {
     );
 
     return {
+      companyId: tenantCompanyId,
       sessionId,
       answer,
       groundedMetrics: {
@@ -186,15 +201,21 @@ export class EnterprisePortalController {
   }
 
   @Get('admin/ai-chat/history')
-  async getAdminAiChatHistory(@Headers('authorization') authHeader: string) {
+  async getAdminAiChatHistory(
+    @Headers('authorization') authHeader: string,
+    @Query('companyId') companyId?: string,
+  ) {
     const claims = verifyBearerToken(authHeader);
     requireRoles(claims, ['ADMIN']);
+    const tenantCompanyId = assertTenantScope(claims, companyId);
     const { rows } = await pool.query(
       `SELECT id, session_id, admin_code, role, message_text, query_category, created_at
          FROM admin_chat_messages
+        WHERE company_id = $1
         ORDER BY created_at DESC LIMIT 100`,
+      [tenantCompanyId],
     );
-    return { items: rows.reverse() };
+    return { companyId: tenantCompanyId, items: rows.reverse() };
   }
 
   // ===========================================================================
@@ -362,16 +383,20 @@ export class EnterprisePortalController {
     if (!code || digits.length < 10) {
       throw new HttpException('Valid EMP ID and registered mobile number are required.', HttpStatus.BAD_REQUEST);
     }
+    const rateKey = `forgot-req:${code}`;
+    assertAuthRateLimitAllowed(rateKey, 5, 15);
+
     const { rows } = await pool.query(`SELECT * FROM employees WHERE UPPER(employee_code) = $1 LIMIT 1`, [code]);
     const user = rows[0];
     if (!user || !phonesMatch(user.contact_number || '', body.registeredMobile || '')) {
+      recordAuthFailure(rateKey, 5, 15);
       throw new HttpException('EMP ID and registered mobile number did not match our directory.', HttpStatus.UNAUTHORIZED);
     }
     const ins = await pool.query(
-      `INSERT INTO password_reset_requests (employee_id, employee_code, employee_name, role, registered_phone, reason, status)
-       VALUES ($1, $2, $3, $4, $5, $6, 'PENDING')
+      `INSERT INTO password_reset_requests (company_id, employee_id, employee_code, employee_name, role, registered_phone, reason, status)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, 'PENDING')
        RETURNING *`,
-      [user.id, user.employee_code, user.full_name, user.role, user.contact_number, (body.reason || 'Forgot password').trim()],
+      [user.company_id || null, user.id, user.employee_code, user.full_name, user.role, user.contact_number, (body.reason || 'Forgot password').trim()],
     );
     await pool.query(
       `INSERT INTO password_audit_logs (employee_code, actor_code, action, detail)
@@ -382,12 +407,30 @@ export class EnterprisePortalController {
   }
 
   @Get('admin/password-resets')
-  async listPasswordResets(@Headers('authorization') authHeader: string) {
+  async listPasswordResets(
+    @Headers('authorization') authHeader: string,
+    @Query('companyId') companyId?: string,
+  ) {
     const claims = verifyBearerToken(authHeader);
     requireRoles(claims, ['ADMIN']);
-    const reqs = await pool.query(`SELECT * FROM password_reset_requests ORDER BY requested_at DESC LIMIT 100`);
-    const audits = await pool.query(`SELECT * FROM password_audit_logs ORDER BY created_at DESC LIMIT 100`);
-    return { requests: reqs.rows, auditLogs: audits.rows };
+    const tenantCompanyId = assertTenantScope(claims, companyId);
+    const reqs = await pool.query(
+      `SELECT pr.*
+         FROM password_reset_requests pr
+         JOIN employees e ON e.id = pr.employee_id
+        WHERE e.company_id = $1
+        ORDER BY pr.requested_at DESC LIMIT 100`,
+      [tenantCompanyId],
+    );
+    const audits = await pool.query(
+      `SELECT pal.*
+         FROM password_audit_logs pal
+         JOIN employees e ON UPPER(e.employee_code) = UPPER(pal.employee_code)
+        WHERE e.company_id = $1
+        ORDER BY pal.created_at DESC LIMIT 100`,
+      [tenantCompanyId],
+    );
+    return { companyId: tenantCompanyId, requests: reqs.rows, auditLogs: audits.rows };
   }
 
   @Post('admin/password-resets/:employeeId/reset')
@@ -398,11 +441,20 @@ export class EnterprisePortalController {
   ) {
     const claims = verifyBearerToken(authHeader);
     requireRoles(claims, ['ADMIN']);
+    const tenantCompanyId = assertTenantScope(claims);
     if (!body.temporaryPassword || body.temporaryPassword.length < 8) {
       throw new HttpException('Temporary password must be at least 8 characters.', HttpStatus.BAD_REQUEST);
     }
-    const { rows } = await pool.query(`SELECT employee_code FROM employees WHERE id = $1 LIMIT 1`, [employeeId]);
-    if (!rows[0]) throw new HttpException('Employee not found.', HttpStatus.NOT_FOUND);
+    const { rows } = await pool.query(
+      `SELECT employee_code, is_super_admin FROM employees
+        WHERE id = $1 AND ($2::boolean = TRUE OR company_id = $3)
+        LIMIT 1`,
+      [employeeId, Boolean(claims.isSuperAdmin), tenantCompanyId],
+    );
+    if (!rows[0]) throw new HttpException('Employee not found in your company.', HttpStatus.NOT_FOUND);
+    if (rows[0].is_super_admin && !claims.isSuperAdmin) {
+      throw new HttpException('Forbidden: cannot reset Super Admin credentials.', HttpStatus.FORBIDDEN);
+    }
 
     const hash = hashPasswordScrypt(body.temporaryPassword);
     await pool.query(
@@ -416,12 +468,17 @@ export class EnterprisePortalController {
         WHERE id = $2`,
       [hash, employeeId],
     );
+    // Revoke existing sessions so old stolen tokens cannot persist
+    await pool
+      .query(`UPDATE user_sessions SET revoked_at = NOW() WHERE employee_id = $1 AND revoked_at IS NULL`, [employeeId])
+      .catch(() => undefined);
+
     if (body.requestId) {
       await pool.query(
         `UPDATE password_reset_requests
             SET status = 'APPROVED_TEMP_ISSUED', handled_by_admin_code = $1, handled_at = NOW(), admin_notes = $2
-          WHERE id = $3`,
-        [claims.code, (body.notes || '').trim(), body.requestId],
+          WHERE id = $3 AND employee_id = $4`,
+        [claims.code, (body.notes || '').trim(), body.requestId, employeeId],
       );
     }
     await pool.query(
@@ -439,11 +496,16 @@ export class EnterprisePortalController {
   ) {
     const claims = verifyBearerToken(authHeader);
     requireRoles(claims, ['ADMIN']);
+    const tenantCompanyId = assertTenantScope(claims);
     const { rows } = await pool.query(
-      `UPDATE employees SET must_change_password = TRUE WHERE id = $1 RETURNING employee_code`,
-      [employeeId],
+      `UPDATE employees
+          SET must_change_password = TRUE
+        WHERE id = $1
+          AND ($2::boolean = TRUE OR company_id = $3)
+        RETURNING employee_code`,
+      [employeeId, Boolean(claims.isSuperAdmin), tenantCompanyId],
     );
-    if (!rows[0]) throw new HttpException('Employee not found.', HttpStatus.NOT_FOUND);
+    if (!rows[0]) throw new HttpException('Employee not found in your company.', HttpStatus.NOT_FOUND);
     await pool.query(
       `INSERT INTO password_audit_logs (employee_code, actor_code, action, detail)
        VALUES ($1, $2, 'FORCE_PASSWORD_CHANGE', 'Admin enforced mandatory password update on next login.')`,
@@ -456,16 +518,29 @@ export class EnterprisePortalController {
   // 4. DYNAMIC COMPANY -> BUILDING -> FLOOR & SHIFT MASTER CONFIGURATION
   // ===========================================================================
   @Get('master/org-and-shifts')
-  async getOrgAndShifts(@Headers('authorization') authHeader: string) {
-    verifyBearerToken(authHeader);
+  async getOrgAndShifts(
+    @Headers('authorization') authHeader: string,
+    @Query('companyId') companyId?: string,
+  ) {
+    const claims = verifyBearerToken(authHeader);
+    const tenantCompanyId = assertTenantScope(claims, companyId);
     const [companies, buildings, floors, options, shifts] = await Promise.all([
-      pool.query(`SELECT * FROM companies ORDER BY is_active DESC, name ASC`),
-      pool.query(`SELECT * FROM buildings ORDER BY is_active DESC, company_name ASC, name ASC`),
-      pool.query(`SELECT * FROM org_floors ORDER BY is_active DESC, building_name ASC, sort_order ASC, name ASC`),
+      claims.isSuperAdmin && !companyId
+        ? pool.query(`SELECT * FROM companies ORDER BY is_active DESC, name ASC`)
+        : pool.query(`SELECT * FROM companies WHERE id = $1 ORDER BY is_active DESC, name ASC`, [tenantCompanyId]),
+      pool.query(
+        `SELECT * FROM buildings WHERE company_id = $1 ORDER BY is_active DESC, company_name ASC, name ASC`,
+        [tenantCompanyId],
+      ),
+      pool.query(
+        `SELECT * FROM org_floors WHERE company_id = $1 ORDER BY is_active DESC, building_name ASC, sort_order ASC, name ASC`,
+        [tenantCompanyId],
+      ),
       pool.query(`SELECT * FROM master_options ORDER BY option_type ASC, is_active DESC, value ASC`),
       pool.query(`SELECT * FROM shift_configs ORDER BY is_active DESC, sort_order ASC, code ASC`),
     ]);
     return {
+      companyId: tenantCompanyId,
       companies: companies.rows,
       buildings: buildings.rows,
       floors: floors.rows,
@@ -480,7 +555,7 @@ export class EnterprisePortalController {
     @Body() body: { companyCode: string; name: string; address?: string; contactPhone?: string },
   ) {
     const claims = verifyBearerToken(authHeader);
-    requireRoles(claims, ['ADMIN']);
+    requireSuperAdminClaim(claims);
     const code = (body.companyCode || '').trim().toUpperCase();
     const name = (body.name || '').trim();
     if (!code || !name) throw new HttpException('Company code and name are required.', HttpStatus.BAD_REQUEST);
@@ -501,7 +576,8 @@ export class EnterprisePortalController {
   ) {
     const claims = verifyBearerToken(authHeader);
     requireRoles(claims, ['ADMIN']);
-    const comp = await pool.query(`SELECT id, name FROM companies WHERE id = $1 LIMIT 1`, [body.companyId]);
+    const tenantCompanyId = assertTenantScope(claims, body.companyId);
+    const comp = await pool.query(`SELECT id, name FROM companies WHERE id = $1 LIMIT 1`, [tenantCompanyId]);
     if (!comp.rows[0]) throw new HttpException('Company not found.', HttpStatus.NOT_FOUND);
     const { rows } = await pool.query(
       `INSERT INTO buildings (company_id, company_name, building_code, name, address)
@@ -520,8 +596,14 @@ export class EnterprisePortalController {
   ) {
     const claims = verifyBearerToken(authHeader);
     requireRoles(claims, ['ADMIN']);
-    const bldg = await pool.query(`SELECT id, company_id, company_name, name FROM buildings WHERE id = $1 LIMIT 1`, [body.buildingId]);
-    if (!bldg.rows[0]) throw new HttpException('Building not found.', HttpStatus.NOT_FOUND);
+    const tenantCompanyId = assertTenantScope(claims);
+    const bldg = await pool.query(
+      `SELECT id, company_id, company_name, name FROM buildings
+        WHERE id = $1 AND ($2::boolean = TRUE OR company_id = $3)
+        LIMIT 1`,
+      [body.buildingId, Boolean(claims.isSuperAdmin), tenantCompanyId],
+    );
+    if (!bldg.rows[0]) throw new HttpException('Building not found in your company.', HttpStatus.NOT_FOUND);
     const b = bldg.rows[0];
     const { rows } = await pool.query(
       `INSERT INTO org_floors (company_id, company_name, building_id, building_name, floor_code, name, sort_order)
@@ -560,24 +642,40 @@ export class EnterprisePortalController {
   async listWeeklyRosters(
     @Headers('authorization') authHeader: string,
     @Query('weekStartDate') weekStartDate?: string,
+    @Query('companyId') companyId?: string,
   ) {
     const claims = verifyBearerToken(authHeader);
+    const tenantCompanyId = assertTenantScope(claims, companyId);
     if (claims.role === 'EMPLOYEE') {
       const { rows } = await pool.query(
         `SELECT e.*, r.status AS roster_status, r.week_end_date
            FROM weekly_roster_entries e
            JOIN weekly_rosters r ON r.id = e.roster_id
           WHERE e.employee_id = $1
+            AND (r.company_id = $2 OR e.company_id = $2)
           ORDER BY e.week_start_date DESC`,
-        [claims.sub],
+        [claims.sub, tenantCompanyId],
       );
-      return { entries: rows };
+      return { companyId: tenantCompanyId, entries: rows };
     }
     const rosters = weekStartDate
-      ? await pool.query(`SELECT * FROM weekly_rosters WHERE week_start_date = $1 ORDER BY updated_at DESC`, [weekStartDate])
-      : await pool.query(`SELECT * FROM weekly_rosters ORDER BY week_start_date DESC LIMIT 20`);
-    const entries = await pool.query(`SELECT * FROM weekly_roster_entries ORDER BY week_start_date DESC, employee_code ASC`);
-    return { rosters: rosters.rows, entries: entries.rows };
+      ? await pool.query(
+          `SELECT * FROM weekly_rosters WHERE company_id = $1 AND week_start_date = $2 ORDER BY updated_at DESC`,
+          [tenantCompanyId, weekStartDate],
+        )
+      : await pool.query(
+          `SELECT * FROM weekly_rosters WHERE company_id = $1 ORDER BY week_start_date DESC LIMIT 20`,
+          [tenantCompanyId],
+        );
+    const entries = await pool.query(
+      `SELECT wre.*
+         FROM weekly_roster_entries wre
+         JOIN weekly_rosters wr ON wr.id = wre.roster_id
+        WHERE wr.company_id = $1
+        ORDER BY wre.week_start_date DESC, wre.employee_code ASC`,
+      [tenantCompanyId],
+    );
+    return { companyId: tenantCompanyId, rosters: rosters.rows, entries: entries.rows };
   }
 
   @Post('weekly-rosters')
@@ -588,6 +686,7 @@ export class EnterprisePortalController {
       weekStartDate: string;
       weekEndDate: string;
       title?: string;
+      companyId?: string;
       companyName?: string;
       buildingName?: string;
       floorName?: string;
@@ -606,15 +705,17 @@ export class EnterprisePortalController {
   ) {
     const claims = verifyBearerToken(authHeader);
     requireRoles(claims, ['ADMIN', 'SUPERVISOR']);
+    const tenantCompanyId = assertTenantScope(claims, body.companyId);
     if (!body.weekStartDate || !body.weekEndDate) {
       throw new HttpException('weekStartDate and weekEndDate are required.', HttpStatus.BAD_REQUEST);
     }
 
     const rosterRes = await pool.query(
-      `INSERT INTO weekly_rosters (week_start_date, week_end_date, title, company_name, building_name, floor_name, status, created_by_code, created_by_name, updated_by_code)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8, $8)
+      `INSERT INTO weekly_rosters (company_id, week_start_date, week_end_date, title, company_name, building_name, floor_name, status, created_by_code, created_by_name, updated_by_code)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $9, $9)
        RETURNING *`,
       [
+        tenantCompanyId,
         body.weekStartDate,
         body.weekEndDate,
         (body.title || `Weekly Duty Roster (${body.weekStartDate})`).trim(),
@@ -628,20 +729,24 @@ export class EnterprisePortalController {
     const roster = rosterRes.rows[0];
 
     for (const item of body.entries || []) {
-      const empRes = await pool.query(`SELECT * FROM employees WHERE UPPER(employee_code) = UPPER($1) LIMIT 1`, [item.employeeCode]);
+      const empRes = await pool.query(
+        `SELECT * FROM employees WHERE UPPER(employee_code) = UPPER($1) AND company_id = $2 LIMIT 1`,
+        [item.employeeCode, tenantCompanyId],
+      );
       const emp = empRes.rows[0];
       if (!emp) continue;
       await pool.query(
         `INSERT INTO weekly_roster_entries (
-           roster_id, week_start_date, employee_id, employee_code, employee_name, designation,
+           company_id, roster_id, week_start_date, employee_id, employee_code, employee_name, designation,
            company_name, building_name, floor_name,
            mon_shift, tue_shift, wed_shift, thu_shift, fri_shift, sat_shift, sun_shift
-         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
          ON CONFLICT (roster_id, employee_code) DO UPDATE SET
            mon_shift=EXCLUDED.mon_shift, tue_shift=EXCLUDED.tue_shift, wed_shift=EXCLUDED.wed_shift,
            thu_shift=EXCLUDED.thu_shift, fri_shift=EXCLUDED.fri_shift, sat_shift=EXCLUDED.sat_shift,
            sun_shift=EXCLUDED.sun_shift, updated_at=NOW()`,
         [
+          tenantCompanyId,
           roster.id,
           body.weekStartDate,
           emp.id,

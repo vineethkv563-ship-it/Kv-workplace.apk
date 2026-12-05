@@ -108,7 +108,16 @@ fun AdminComplianceReportsTab(
         if (uri != null) onImportShiftRosterFromUri(uri)
     }
 
-    val staffCount = uiState.allEmployees.count { it.role == com.example.data.local.UserRole.EMPLOYEE }
+    val currentAdmin = uiState.currentUser
+    val isSuperAdmin = currentAdmin?.role == com.example.data.local.UserRole.ADMIN &&
+        (currentAdmin.isSuperAdmin || currentAdmin.employeeCode.equals("admin", ignoreCase = true))
+    val staffCount = uiState.allEmployees.count { emp ->
+        emp.role == com.example.data.local.UserRole.EMPLOYEE && (
+            isSuperAdmin || currentAdmin == null ||
+                (currentAdmin.companyId.isNotBlank() && emp.companyId == currentAdmin.companyId) ||
+                emp.companyName.equals(currentAdmin.companyName, ignoreCase = true)
+            )
+    }
 
     LazyColumn(
         modifier = modifier.fillMaxSize(),

@@ -10,68 +10,87 @@ All three components operate against one centralized PostgreSQL database with st
 
 | Component | Path | Technology | Purpose |
 |---|---|---|---|
-| Android App | `/app` | Kotlin, Jetpack Compose, Room v10 (offline-first cache), Retrofit/Moshi | Staff, Supervisor, Company Admin, and Super Admin mobile portals |
-| Backend API | `/backend` | Node.js 20+, NestJS, TypeScript, `pg` (parameterized SQL), JWT + scrypt | Centralized auth, multi-tenant RBAC, shift/geofence enforcement, Excel import/export, sync |
-| Admin Website | `/admin-dashboard` | Next.js (App Router), React, Tailwind CSS | Super Admin & Company Admin web management console |
-| SQL Migrations | `/database/migrations` | PostgreSQL 15+ (`001` through `011`) | Non-destructive additive schema migrations |
+| Android App | `/app` | Kotlin, Jetpack Compose, Room (offline-first cache), Retrofit/Moshi (`v1.2.0` / `versionCode 2`) | Staff, Supervisor, Company Admin, and Super Admin mobile portals |
+| Backend API | `/backend` | Node.js 20+, NestJS, TypeScript, `pg` (parameterized SQL), JWT + scrypt (`v1.2.0`) | Centralized auth, multi-tenant RBAC, shift/geofence enforcement, Excel import/export, authenticated uploads, sync |
+| Admin Website | `/admin-dashboard` | Next.js 15 (App Router), React 19, Tailwind CSS (`v1.2.0`) | Super Admin & Company Admin web management console |
+| SQL Migrations | `/database/migrations` | PostgreSQL 15+ (`000` through `013` — 15 ordered files) | Deterministic, non-destructive additive schema migrations tracked in `schema_migrations` |
+| Firebase Rules | `/firestore.rules`, `/storage.rules` | Firestore + Cloud Storage Security Rules | Multi-tenant company isolation, isolated `role_secrets/proofs`, image MIME & 8 MB caps |
 
 ---
 
-## 2. Database Setup & Migration Order
+## 2. Database Setup & Deterministic Migration Pipeline
 
 1. Provision a managed PostgreSQL 15+ instance (e.g., Cloud SQL for PostgreSQL, Amazon RDS, or Render/Neon PostgreSQL) with TLS (`sslmode=require`) enabled.
-2. Apply migrations in exact numerical order (never skip or drop tables):
+2. Verify migration ordering & checksums (zero prefix collisions across all 15 files):
+
+```bash
+node database/migrate.js --verify-only
+```
+
+3. Apply all pending migrations transactionally using the deterministic runner (which records applied SHA-256 checksums in `schema_migrations`):
 
 ```bash
 export DATABASE_URL="postgres://<user>:<password>@<host>:5432/kv_workplace?sslmode=require"
-
-psql "$DATABASE_URL" -f database/migrations/001_init_office_os.sql
-psql "$DATABASE_URL" -f database/migrations/002_housekeeping_module.sql
-psql "$DATABASE_URL" -f database/migrations/003_profile_and_authorized_apps.sql
-psql "$DATABASE_URL" -f database/migrations/004_master_staff_complaint_movement_system.sql
-psql "$DATABASE_URL" -f database/migrations/005_app_updates_version_management.sql
-psql "$DATABASE_URL" -f database/migrations/005_duty_festival_mode_and_master_roster.sql
-psql "$DATABASE_URL" -f database/migrations/006_master_staff_roster_feedback_multitenant.sql
-psql "$DATABASE_URL" -f database/migrations/007_shift_wise_calling_priority.sql
-psql "$DATABASE_URL" -f database/migrations/008_enterprise_portals_roster_ai_reset.sql
-psql "$DATABASE_URL" -f database/migrations/009_multi_tenant_company_verification.sql
-psql "$DATABASE_URL" -f database/migrations/010_multi_admin_duty_restrictions_battery.sql
-psql "$DATABASE_URL" -f database/migrations/011_centralized_master_ecosystem.sql
+node database/migrate.js
 ```
 
-Migration `011` seeds Carelon's (`comp-carelon`) initial structure non-destructively (`ON CONFLICT DO NOTHING`):
-- **Workstation Zones**: `Zone A`, `Zone B`, `Zone C`, `Zone D`
-- **Pantry Wings**: `North Wing Pantry`, `South Wing Pantry`
-- **Restroom Wings**: `East Wing Restroom` & `West Wing Restroom` (`Male`, `Female`, `Inclusive`)
-- **Campus Geofence** & **Priority-Ordered Shift Mobile Numbers**
+Exact ordered migration manifest (`000` through `013`):
+1. `000_schema_migrations.sql`
+2. `001_init_office_os.sql`
+3. `002_housekeeping_module.sql`
+4. `003_profile_and_authorized_apps.sql`
+5. `004_master_staff_complaint_movement_system.sql`
+6. `005_app_updates_version_management.sql`
+7. `005b_duty_festival_mode_and_master_roster.sql` *(renamed from colliding `005_` prefix)*
+8. `006_master_staff_roster_feedback_multitenant.sql`
+9. `007_shift_wise_calling_priority.sql`
+10. `008_enterprise_portals_roster_ai_reset.sql`
+11. `009_multi_tenant_company_verification.sql`
+12. `010_multi_admin_duty_restrictions_battery.sql`
+13. `011_centralized_master_ecosystem.sql`
+14. `012_centralized_rbac_site_and_company_themes.sql`
+15. `013_security_hardening_tenant_isolation.sql` *(adds `upload_file_registry`, `revoked_sessions`, and tenant indexes)*
 
 ---
 
 ## 3. Environment Variables (Backend & Admin Website)
 
-Configure secrets via your cloud host's Secret Manager (never commit `.env` files to source control):
+Configure secrets via your cloud host's Secret Manager (never commit `.env` files to source control). In `NODE_ENV=production`, the NestJS backend **fails closed on startup** if `DATABASE_URL` is missing, `JWT_SECRET` is weak (<32 chars), or `CORS_ORIGIN` is missing/`*`.
 
 ### Backend (`/backend`)
+- `NODE_ENV=production`
 - `PORT=4000`
 - `DATABASE_URL=postgres://...`
 - `JWT_SECRET=<minimum-32-character-random-secret>`
-- `CORS_ALLOWED_ORIGINS=https://admin.yourcompany.com`
+- `CORS_ORIGIN=https://admin.yourcompany.com` *(comma-separated explicit origins; `*` is rejected in production)*
+- `DEFAULT_STAFF_INITIAL_PASSWORD=<strong-initial-password>` *(required in production; never falls back to dev password)*
 - `UPLOAD_DIR=/var/data/kv-workplace/uploads`
 - `OTP_EXPIRY_MINUTES=5`
-- Optional SMS OTP gateway: `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_FROM_NUMBER` (or `SMS_WEBHOOK_URL` + `SMS_WEBHOOK_TOKEN`)
-- Optional Push Notifications: `FCM_SERVER_KEY`
+- Optional SMS OTP gateway (required for live SMS delivery): `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_FROM_NUMBER` (or `SMS_WEBHOOK_URL` + `SMS_WEBHOOK_TOKEN`)
+- Optional Push Notifications: `FCM_SERVER_KEY` (or FCM HTTP v1 service account credentials)
 
 ### Admin Website (`/admin-dashboard`)
 - `NEXT_PUBLIC_API_URL=https://api.yourcompany.com`
+- Optional Firebase Web SDK keys for Live Cloud Sync mode (`NEXT_PUBLIC_FIREBASE_API_KEY`, `NEXT_PUBLIC_FIREBASE_APP_ID`, etc.)
 
 ---
 
 ## 4. Production Hosting & Deployment
 
 ### Option A: Cloud Run / Docker (Recommended)
-1. Build and deploy `/backend` behind HTTPS with automatic TLS certificates and health check on `GET /api/v1/health`.
-2. Build and deploy `/admin-dashboard` (`npm ci && npm run build && npm run start`) pointing `NEXT_PUBLIC_API_URL` to the deployed backend HTTPS URL.
-3. In the Android app (Super Admin → Developer Settings), configure the Backend API Base URL (`https://api.yourcompany.com/`) and verify with **Test Connection**. All dynamic floor/zone/wing, Shift Mobile, and campus geofence updates then sync automatically via `GET /api/v1/central/sync/bundle` without needing a new APK.
+1. Build and deploy `/backend` (`npm ci && npm run build && npm run start`) behind HTTPS with automatic TLS certificates and health check on `GET /api/v1/health`.
+2. Build and deploy `/admin-dashboard` with explicit `NODE_ENV=production`:
+   ```bash
+   npm --prefix admin-dashboard ci
+   npm --prefix admin-dashboard run typecheck
+   NODE_ENV=production npm --prefix admin-dashboard run build
+   npm --prefix admin-dashboard run start
+   ```
+   *(Note: Setting `NODE_ENV=production` explicitly prevents Next.js 15 prerender failures in containers with custom `NODE_ENV` values.)*
+3. Deploy updated Firebase security rules:
+   - Firestore: `firebase deploy --only firestore:rules`
+   - Cloud Storage (after enabling Firebase Storage bucket in Firebase Console): `firebase deploy --only storage`
+4. In the Android release build (`v1.2.0` / `versionCode 2`), cleartext HTTP is blocked globally via `res/xml/network_security_config.xml`. Configure the Backend API Base URL (`https://api.yourcompany.com/`) in Super Admin → Developer Settings and verify with **Test Connection**.
 
 ### Option B: Linux VM (Ubuntu + systemd + Nginx + Certbot)
 1. Run PostgreSQL 15+ locally or on managed DB.
@@ -82,11 +101,15 @@ Configure secrets via your cloud host's Secret Manager (never commit `.env` file
 
 ## 5. Backup, Recovery & Data Preservation
 
-- **Automated Daily Backups**: Schedule encrypted `pg_dump --format=custom` snapshots every 24 hours (plus continuous WAL archiving / Point-In-Time Recovery on Cloud SQL / RDS).
-- **Retention**: Retain daily snapshots for 30 days and monthly snapshots for 12 months in an encrypted object bucket.
+- **Automated Verified Daily Backups**: Schedule `./database/backup_and_verify.sh` via cron/Cloud Scheduler:
+  ```bash
+  DATABASE_URL="postgres://..." BACKUP_DIR="/var/backups/kv-workplace" RETENTION_DAYS=30 ./database/backup_and_verify.sh
+  ```
+  The script creates a compressed `pg_dump --format=custom` dump, verifies archive readability via `pg_restore --list`, computes and checks its SHA-256 checksum, and prunes expired snapshots.
 - **Restore Procedure**:
   ```bash
-  pg_restore --clean --if-exists --no-owner --dbname="$DATABASE_URL" backup_YYYYMMDD.dump
+  sha256sum --check kv_workplace_YYYYMMDDTHHMMSSZ.dump.sha256
+  pg_restore --clean --if-exists --no-owner --dbname="$DATABASE_URL" kv_workplace_YYYYMMDDTHHMMSSZ.dump
   ```
 - **Credential Protection**: Never run destructive resets on `employees`, `admin_accounts`, or `company_floor_structures`. Deactivate obsolete zones/wings (`is_active = FALSE`) rather than deleting rows so historical attendance and complaint records remain intact.
 

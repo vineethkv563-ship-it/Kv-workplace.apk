@@ -9,6 +9,7 @@ import {
   Param,
   Post,
   Put,
+  Query,
   Res,
 } from '@nestjs/common';
 import crypto from 'crypto';
@@ -16,8 +17,13 @@ import { Pool } from 'pg';
 import ExcelJS from 'exceljs';
 import type { Response } from 'express';
 import {
+  assertAuthRateLimitAllowed,
   assertTenantScope,
+  clearAuthRateLimit,
+  hashSessionToken,
   parsePermissionsCsv,
+  recordAuthFailure,
+  signRefreshJwt,
   signSessionJwt,
   verifyBearerToken,
   verifyPasswordHash,
@@ -38,7 +44,8 @@ export class OfficeOsController {
     const dbRes = await pool.query('SELECT NOW() AS ts');
     return {
       status: 'ok',
-      service: 'Office OS NestJS API',
+      service: 'KV Workplace NestJS API',
+      version: '1.2.0',
       database: 'PostgreSQL Connected',
       timestamp: dbRes.rows[0].ts,
     };
@@ -55,6 +62,10 @@ export class OfficeOsController {
       companyId?: string;
     },
   ) {
+    const identifierKey = (body.identifier || '').trim().toUpperCase();
+    const rateKey = `portal-login:${(body.companyCode || body.companyId || 'ANY').toUpperCase()}:${identifierKey}`;
+    assertAuthRateLimitAllowed(rateKey);
+
     // 1. Verify active company before authenticating any user
     const code = (body.companyCode || '').trim().toUpperCase();
     const companyRes = body.companyId
@@ -71,6 +82,7 @@ export class OfficeOsController {
 
     const company = companyRes.rows[0];
     if (!company) {
+      recordAuthFailure(rateKey);
       throw new HttpException('Valid verified company is required before login.', HttpStatus.BAD_REQUEST);
     }
     if (!company.is_active || company.company_status !== 'ACTIVE') {
@@ -83,9 +95,11 @@ export class OfficeOsController {
     );
     const user = rows[0];
     if (!user || !user.is_active) {
+      recordAuthFailure(rateKey);
       throw new HttpException('Account not found or suspended', HttpStatus.UNAUTHORIZED);
     }
     if (user.role !== body.portal) {
+      recordAuthFailure(rateKey);
       throw new HttpException('Portal role mismatch', HttpStatus.FORBIDDEN);
     }
 
@@ -99,6 +113,7 @@ export class OfficeOsController {
         String(company.name || '').trim().toLowerCase();
 
     if (!isSuperAdmin && !belongsToCompany) {
+      recordAuthFailure(rateKey);
       throw new HttpException(
         'Forbidden: account does not belong to the verified company.',
         HttpStatus.FORBIDDEN,
@@ -106,8 +121,11 @@ export class OfficeOsController {
     }
 
     if (!verifyPasswordHash(body.password || '', user.password_hash || '')) {
+      recordAuthFailure(rateKey);
       throw new HttpException('Invalid credentials', HttpStatus.UNAUTHORIZED);
     }
+
+    clearAuthRateLimit(rateKey);
 
     const assignedSite = String(user.assigned_site_name || '').trim();
     const permissions = isSuperAdmin
@@ -116,19 +134,41 @@ export class OfficeOsController {
         ? parsePermissionsCsv(user.admin_permissions_csv)
         : [];
 
-    const accessToken = signSessionJwt({
+    const sessionId = crypto.randomUUID();
+    const tokenClaims = {
       sub: user.id,
       role: user.role,
       code: user.employee_code,
+      sid: sessionId,
       companyId: company.id,
       companyCode: company.company_code,
       isSuperAdmin,
       assignedSite,
       permissions,
-    });
+    };
+    const accessToken = signSessionJwt(tokenClaims);
+    const refreshToken = signRefreshJwt(tokenClaims);
+
+    await pool
+      .query(
+        `INSERT INTO user_sessions (id, employee_id, employee_code, role, company_id, token_hash, refresh_token_hash, device_label, expires_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, 'KV Workplace Portal Login', NOW() + INTERVAL '30 days')`,
+        [
+          sessionId,
+          user.id,
+          user.employee_code,
+          user.role,
+          company.id,
+          hashSessionToken(accessToken),
+          hashSessionToken(refreshToken),
+        ],
+      )
+      .catch(() => undefined);
 
     return {
       accessToken,
+      refreshToken,
+      sessionId,
       userId: user.id,
       employeeCode: user.employee_code,
       fullName: user.full_name,
@@ -160,7 +200,17 @@ export class OfficeOsController {
     const acceptedCallIds: string[] = [];
     const acceptedDeviceIds: string[] = [];
 
+    const assertOwnedRecord = (recordEmployeeId: unknown) => {
+      if (claims.role === 'EMPLOYEE' && String(recordEmployeeId || '') !== claims.sub) {
+        throw new HttpException(
+          'Forbidden: staff may only synchronize their own attendance and telemetry records.',
+          HttpStatus.FORBIDDEN,
+        );
+      }
+    };
+
     for (const s of payload.attendance ?? []) {
+      assertOwnedRecord(s.employeeId);
       await pool.query(
         `INSERT INTO attendance_sessions
           (id, company_id, employee_id, employee_code, date_key, clock_in_at, clock_out_at, break_minutes,
@@ -170,12 +220,13 @@ export class OfficeOsController {
            clock_out_at = EXCLUDED.clock_out_at,
            break_minutes = EXCLUDED.break_minutes,
            status = EXCLUDED.status,
-           synced_at = NOW()`,
+           synced_at = NOW()
+         WHERE attendance_sessions.company_id = EXCLUDED.company_id`,
         [
           s.id,
           tenantCompanyId,
-          s.employeeId,
-          s.employeeCode,
+          claims.role === 'EMPLOYEE' ? claims.sub : s.employeeId,
+          claims.role === 'EMPLOYEE' ? claims.code : s.employeeCode,
           s.dateKey,
           s.clockInAt,
           s.clockOutAt ?? null,
@@ -192,6 +243,7 @@ export class OfficeOsController {
     }
 
     for (const p of payload.locationPings ?? []) {
+      assertOwnedRecord(p.employeeId);
       await pool.query(
         `INSERT INTO location_pings
           (id, company_id, employee_id, session_id, latitude, longitude, accuracy_meters,
@@ -201,7 +253,7 @@ export class OfficeOsController {
         [
           p.id,
           tenantCompanyId,
-          p.employeeId,
+          claims.role === 'EMPLOYEE' ? claims.sub : p.employeeId,
           p.sessionId ?? null,
           p.latitude,
           p.longitude,
@@ -216,6 +268,7 @@ export class OfficeOsController {
     }
 
     for (const c of payload.callDurations ?? []) {
+      assertOwnedRecord(c.employeeId);
       await pool.query(
         `INSERT INTO call_duration_logs
           (id, company_id, employee_id, session_id, direction, category, duration_seconds,
@@ -225,7 +278,7 @@ export class OfficeOsController {
         [
           c.id,
           tenantCompanyId,
-          c.employeeId,
+          claims.role === 'EMPLOYEE' ? claims.sub : c.employeeId,
           c.sessionId ?? null,
           c.direction,
           c.category,
@@ -240,6 +293,7 @@ export class OfficeOsController {
     }
 
     for (const d of payload.devices ?? []) {
+      assertOwnedRecord(d.employeeId);
       await pool.query(
         `INSERT INTO managed_devices
           (id, company_id, employee_id, device_model, manufacturer, android_version, security_patch,
@@ -249,11 +303,12 @@ export class OfficeOsController {
            security_patch = EXCLUDED.security_patch,
            is_work_profile = EXCLUDED.is_work_profile,
            compliance_status = EXCLUDED.compliance_status,
-           last_seen_at = EXCLUDED.last_seen_at`,
+           last_seen_at = EXCLUDED.last_seen_at
+         WHERE managed_devices.company_id = EXCLUDED.company_id`,
         [
           d.id,
           tenantCompanyId,
-          d.employeeId,
+          claims.role === 'EMPLOYEE' ? claims.sub : d.employeeId,
           d.deviceModel,
           d.manufacturer,
           d.androidVersion,
@@ -279,12 +334,15 @@ export class OfficeOsController {
   }
 
   @Get('admin/overview')
-  async adminOverview(@Headers('authorization') authHeader: string) {
+  async adminOverview(
+    @Headers('authorization') authHeader: string,
+    @Query('companyId') companyId?: string,
+  ) {
     const claims = verifyBearer(authHeader);
     if (claims.role !== 'ADMIN') {
       throw new HttpException('Admin role required', HttpStatus.FORBIDDEN);
     }
-    const tenantCompanyId = assertTenantScope(claims);
+    const tenantCompanyId = assertTenantScope(claims, companyId);
     const [employees, attendance, devices, calls] = await Promise.all([
       pool.query(
         'SELECT id, company_id, employee_code, full_name, department, shift_name, shift_start_hour, shift_start_minute, shift_end_hour, shift_end_minute, is_active FROM employees WHERE role = $1 AND company_id = $2 ORDER BY employee_code',
@@ -304,18 +362,23 @@ export class OfficeOsController {
   }
 
   @Get('housekeeping/overview')
-  async housekeepingOverview(@Headers('authorization') authHeader: string) {
+  async housekeepingOverview(
+    @Headers('authorization') authHeader: string,
+    @Query('companyId') companyId?: string,
+  ) {
     const claims = verifyBearer(authHeader);
     if (claims.role !== 'ADMIN' && claims.role !== 'SUPERVISOR') {
       throw new HttpException('Admin or Supervisor role required', HttpStatus.FORBIDDEN);
     }
+    const tenantCompanyId = assertTenantScope(claims, companyId);
     const [zones, assignments, scans, complaints] = await Promise.all([
-      pool.query('SELECT * FROM housekeeping_zones WHERE is_active = TRUE ORDER BY qr_code ASC'),
-      pool.query('SELECT * FROM floor_assignments ORDER BY assigned_at DESC LIMIT 300'),
-      pool.query('SELECT * FROM qr_scan_logs ORDER BY scanned_at DESC LIMIT 300'),
-      pool.query('SELECT * FROM cleaning_complaints ORDER BY reported_at DESC LIMIT 300'),
+      pool.query('SELECT * FROM housekeeping_zones WHERE is_active = TRUE AND company_id = $1 ORDER BY qr_code ASC', [tenantCompanyId]),
+      pool.query('SELECT * FROM floor_assignments WHERE company_id = $1 ORDER BY assigned_at DESC LIMIT 300', [tenantCompanyId]),
+      pool.query('SELECT * FROM qr_scan_logs WHERE company_id = $1 ORDER BY scanned_at DESC LIMIT 300', [tenantCompanyId]),
+      pool.query('SELECT * FROM cleaning_complaints WHERE company_id = $1 ORDER BY reported_at DESC LIMIT 300', [tenantCompanyId]),
     ]);
     return {
+      companyId: tenantCompanyId,
       zones: zones.rows,
       assignments: assignments.rows,
       scans: scans.rows,
@@ -334,17 +397,19 @@ export class OfficeOsController {
       wing: string;
       areaType: string;
       areaName: string;
+      companyId?: string;
     },
   ) {
     const claims = verifyBearer(authHeader);
     if (claims.role !== 'ADMIN') {
       throw new HttpException('Admin role required', HttpStatus.FORBIDDEN);
     }
+    const tenantCompanyId = assertTenantScope(claims, body.companyId);
     const secret = crypto.randomBytes(6).toString('hex').toUpperCase();
     const { rows } = await pool.query(
-      `INSERT INTO housekeeping_zones (qr_code, building, floor_name, wing, area_type, area_name, verification_secret)
-       VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING *`,
-      [body.qrCode.trim().toUpperCase(), body.building, body.floorName, body.wing, body.areaType, body.areaName, secret],
+      `INSERT INTO housekeeping_zones (company_id, qr_code, building, floor_name, wing, area_type, area_name, verification_secret)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *`,
+      [tenantCompanyId, body.qrCode.trim().toUpperCase(), body.building, body.floorName, body.wing, body.areaType, body.areaName, secret],
     );
     return rows[0];
   }
@@ -364,22 +429,33 @@ export class OfficeOsController {
     if (claims.role !== 'ADMIN') {
       throw new HttpException('Admin role required', HttpStatus.FORBIDDEN);
     }
+    const tenantCompanyId = assertTenantScope(claims);
     const [zoneRes, empRes] = await Promise.all([
-      pool.query('SELECT * FROM housekeeping_zones WHERE id = $1 LIMIT 1', [body.zoneId]),
-      pool.query('SELECT * FROM employees WHERE id = $1 LIMIT 1', [body.employeeId]),
+      pool.query('SELECT * FROM housekeeping_zones WHERE id = $1 AND ($2::boolean = TRUE OR company_id = $3) LIMIT 1', [
+        body.zoneId,
+        Boolean(claims.isSuperAdmin),
+        tenantCompanyId,
+      ]),
+      pool.query('SELECT * FROM employees WHERE id = $1 AND ($2::boolean = TRUE OR company_id = $3) LIMIT 1', [
+        body.employeeId,
+        Boolean(claims.isSuperAdmin),
+        tenantCompanyId,
+      ]),
     ]);
     const zone = zoneRes.rows[0];
     const emp = empRes.rows[0];
     if (!zone || !emp) {
-      throw new HttpException('Zone or employee not found', HttpStatus.NOT_FOUND);
+      throw new HttpException('Zone or employee not found in your company', HttpStatus.NOT_FOUND);
     }
+    const effectiveCompanyId = emp.company_id || zone.company_id || tenantCompanyId;
     const todayKey = new Date().toISOString().slice(0, 10);
     const { rows } = await pool.query(
       `INSERT INTO floor_assignments
-        (zone_id, qr_code, building, floor_name, wing, area_name, employee_id, employee_code, employee_name,
+        (company_id, zone_id, qr_code, building, floor_name, wing, area_name, employee_id, employee_code, employee_name,
          schedule_type, shift_name, assignment_status, assigned_by_code, assigned_by_role, effective_date_key)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'ASSIGNED',$12,$13,$14) RETURNING *`,
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,'ASSIGNED',$13,$14,$15) RETURNING *`,
       [
+        effectiveCompanyId,
         zone.id,
         zone.qr_code,
         zone.building,
@@ -405,9 +481,13 @@ export class OfficeOsController {
     @Body() body: { qrCode: string; scanType?: string; optionalLat?: number; optionalLng?: number },
   ) {
     const claims = verifyBearer(authHeader);
+    const tenantCompanyId = assertTenantScope(claims);
     const [zoneRes, empRes] = await Promise.all([
-      pool.query('SELECT * FROM housekeeping_zones WHERE UPPER(qr_code) = UPPER($1) LIMIT 1', [body.qrCode]),
-      pool.query('SELECT * FROM employees WHERE id = $1 LIMIT 1', [claims.sub]),
+      pool.query(
+        'SELECT * FROM housekeeping_zones WHERE UPPER(qr_code) = UPPER($1) AND company_id = $2 LIMIT 1',
+        [body.qrCode, tenantCompanyId],
+      ),
+      pool.query('SELECT * FROM employees WHERE id = $1 AND company_id = $2 LIMIT 1', [claims.sub, tenantCompanyId]),
     ]);
     const zone = zoneRes.rows[0];
     const emp = empRes.rows[0];
@@ -415,18 +495,19 @@ export class OfficeOsController {
       throw new HttpException('Invalid QR code or staff session', HttpStatus.BAD_REQUEST);
     }
     const assignedRes = await pool.query(
-      'SELECT id FROM floor_assignments WHERE zone_id = $1 AND employee_id = $2 AND is_active = TRUE LIMIT 1',
-      [zone.id, emp.id],
+      'SELECT id FROM floor_assignments WHERE zone_id = $1 AND employee_id = $2 AND company_id = $3 AND is_active = TRUE LIMIT 1',
+      [zone.id, emp.id, tenantCompanyId],
     );
     const isAuthorized = assignedRes.rows.length > 0;
     const todayKey = new Date().toISOString().slice(0, 10);
     const warning = isAuthorized ? '' : `Unassigned floor QR ${zone.qr_code} scanned by ${emp.employee_code}`;
     const { rows } = await pool.query(
       `INSERT INTO qr_scan_logs
-        (employee_id, employee_code, employee_name, zone_id, qr_code, building, floor_name, wing, area_name,
+        (company_id, employee_id, employee_code, employee_name, zone_id, qr_code, building, floor_name, wing, area_name,
          scan_type, is_authorized, warning_message, date_key, optional_lat, optional_lng)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) RETURNING *`,
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) RETURNING *`,
       [
+        tenantCompanyId,
         emp.id,
         emp.employee_code,
         emp.full_name,
@@ -463,27 +544,36 @@ export class OfficeOsController {
     if (claims.role !== 'SUPERVISOR' && claims.role !== 'ADMIN') {
       throw new HttpException('Supervisor or Admin role required', HttpStatus.FORBIDDEN);
     }
+    const tenantCompanyId = assertTenantScope(claims);
     const [zoneRes, reporterRes, assignRes] = await Promise.all([
-      pool.query('SELECT * FROM housekeeping_zones WHERE id = $1 LIMIT 1', [body.zoneId]),
+      pool.query('SELECT * FROM housekeeping_zones WHERE id = $1 AND ($2::boolean = TRUE OR company_id = $3) LIMIT 1', [
+        body.zoneId,
+        Boolean(claims.isSuperAdmin),
+        tenantCompanyId,
+      ]),
       pool.query('SELECT * FROM employees WHERE id = $1 LIMIT 1', [claims.sub]),
-      pool.query('SELECT * FROM floor_assignments WHERE zone_id = $1 AND is_active = TRUE ORDER BY assigned_at DESC LIMIT 1', [body.zoneId]),
+      pool.query(
+        'SELECT * FROM floor_assignments WHERE zone_id = $1 AND company_id = $2 AND is_active = TRUE ORDER BY assigned_at DESC LIMIT 1',
+        [body.zoneId, tenantCompanyId],
+      ),
     ]);
     const zone = zoneRes.rows[0];
     const reporter = reporterRes.rows[0];
     const assigned = assignRes.rows[0] || null;
     if (!zone || !reporter) {
-      throw new HttpException('Zone not found', HttpStatus.NOT_FOUND);
+      throw new HttpException('Zone not found in your company', HttpStatus.NOT_FOUND);
     }
     const slaMinutes = body.priority === 'CRITICAL' ? 20 : body.priority === 'HIGH' ? 45 : body.priority === 'MEDIUM' ? 90 : 180;
     const dueAt = new Date(Date.now() + slaMinutes * 60_000);
     const ticketCode = `CMP-${String(Math.floor(1000 + Math.random() * 9000))}`;
     const { rows } = await pool.query(
       `INSERT INTO cleaning_complaints
-        (ticket_code, zone_id, qr_code, building, floor_name, wing, area_name, category, description, priority,
+        (company_id, ticket_code, zone_id, qr_code, building, floor_name, wing, area_name, category, description, priority,
          before_photo_url, reported_by_id, reported_by_code, reported_by_name,
          assigned_employee_id, assigned_employee_code, assigned_employee_name, status, due_at)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,'PENDING',$18) RETURNING *`,
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,'PENDING',$19) RETURNING *`,
       [
+        zone.company_id || tenantCompanyId,
         ticketCode,
         zone.id,
         zone.qr_code,
@@ -508,16 +598,33 @@ export class OfficeOsController {
   }
 
   @Get('reports/excel')
-  async exportExcel(@Headers('authorization') authHeader: string, @Res() res: Response) {
+  async exportExcel(
+    @Headers('authorization') authHeader: string,
+    @Query('companyId') companyId: string | undefined,
+    @Res() res: Response,
+  ) {
     const claims = verifyBearer(authHeader);
     if (claims.role !== 'ADMIN') {
       throw new HttpException('Admin role required', HttpStatus.FORBIDDEN);
     }
+    const tenantCompanyId = assertTenantScope(claims, companyId);
     const [attRes, assignRes, scanRes, compRes] = await Promise.all([
-      pool.query('SELECT employee_code, date_key, clock_in_at, clock_out_at, break_minutes, status, site_name, within_geofence FROM attendance_sessions ORDER BY clock_in_at DESC'),
-      pool.query('SELECT qr_code, building, floor_name, wing, area_name, employee_code, employee_name, schedule_type, shift_name, assignment_status, previous_employee_code, is_active FROM floor_assignments ORDER BY assigned_at DESC'),
-      pool.query('SELECT date_key, employee_code, employee_name, qr_code, floor_name, area_name, scan_type, is_authorized, scanned_at, check_out_at, verified_by_supervisor_code FROM qr_scan_logs ORDER BY scanned_at DESC'),
-      pool.query('SELECT ticket_code, floor_name, wing, area_name, category, priority, status, reported_by_name, assigned_employee_code, reported_at, due_at, verified_at, rejection_remarks FROM cleaning_complaints ORDER BY reported_at DESC'),
+      pool.query(
+        'SELECT employee_code, date_key, clock_in_at, clock_out_at, break_minutes, status, site_name, within_geofence FROM attendance_sessions WHERE company_id = $1 ORDER BY clock_in_at DESC',
+        [tenantCompanyId],
+      ),
+      pool.query(
+        'SELECT qr_code, building, floor_name, wing, area_name, employee_code, employee_name, schedule_type, shift_name, assignment_status, previous_employee_code, is_active FROM floor_assignments WHERE company_id = $1 ORDER BY assigned_at DESC',
+        [tenantCompanyId],
+      ),
+      pool.query(
+        'SELECT date_key, employee_code, employee_name, qr_code, floor_name, area_name, scan_type, is_authorized, scanned_at, check_out_at, verified_by_supervisor_code FROM qr_scan_logs WHERE company_id = $1 ORDER BY scanned_at DESC',
+        [tenantCompanyId],
+      ),
+      pool.query(
+        'SELECT ticket_code, floor_name, wing, area_name, category, priority, status, reported_by_name, assigned_employee_code, reported_at, due_at, verified_at, rejection_remarks FROM cleaning_complaints WHERE company_id = $1 ORDER BY reported_at DESC',
+        [tenantCompanyId],
+      ),
     ]);
 
     const workbook = new ExcelJS.Workbook();
@@ -658,6 +765,7 @@ export class OfficeOsController {
         HttpStatus.FORBIDDEN,
       );
     }
+    const tenantCompanyId = assertTenantScope(claims);
     const { rows } = await pool.query(
       `UPDATE employees
           SET full_name = $2,
@@ -671,6 +779,7 @@ export class OfficeOsController {
               reporting_supervisor = $10,
               photo_path = COALESCE($11, photo_path)
         WHERE id = $1
+          AND ($12::boolean = TRUE OR company_id = $13)
       RETURNING id, employee_code, full_name, designation, department`,
       [
         employeeId,
@@ -684,10 +793,12 @@ export class OfficeOsController {
         body.dateOfJoining,
         body.reportingSupervisor,
         body.photoPath ?? null,
+        Boolean(claims.isSuperAdmin),
+        tenantCompanyId,
       ],
     );
     if (!rows[0]) {
-      throw new HttpException('Employee not found', HttpStatus.NOT_FOUND);
+      throw new HttpException('Employee not found in verified company', HttpStatus.NOT_FOUND);
     }
     await pool.query(
       `INSERT INTO profile_change_history
@@ -722,11 +833,19 @@ export class OfficeOsController {
     },
   ) {
     const claims = verifyBearer(authHeader);
+    const tenantCompanyId = assertTenantScope(claims);
     if (claims.role !== 'ADMIN' && claims.sub !== employeeId) {
       throw new HttpException(
         'Access denied: Cannot modify another employee’s family contacts.',
         HttpStatus.FORBIDDEN,
       );
+    }
+    const targetEmp = await pool.query(
+      `SELECT id, employee_code FROM employees WHERE id = $1 AND ($2::boolean = TRUE OR company_id = $3) LIMIT 1`,
+      [employeeId, Boolean(claims.isSuperAdmin), tenantCompanyId],
+    );
+    if (!targetEmp.rows[0]) {
+      throw new HttpException('Employee not found in verified company.', HttpStatus.NOT_FOUND);
     }
     const digits = (body.emergencyPhone || '').replace(/\D/g, '');
     if (digits.length < 10 || digits.length > 15) {
@@ -747,11 +866,12 @@ export class OfficeOsController {
          additional_contact_name = EXCLUDED.additional_contact_name,
          additional_contact_phone = EXCLUDED.additional_contact_phone,
          updated_at = NOW()
+       WHERE family_emergency_contacts.employee_id = EXCLUDED.employee_id
        RETURNING *`,
       [
         contactId,
         employeeId,
-        claims.code,
+        targetEmp.rows[0].employee_code,
         body.memberName?.trim(),
         body.relationship?.trim() || 'Other',
         body.emergencyPhone?.trim(),
@@ -771,8 +891,16 @@ export class OfficeOsController {
     @Param('contactId') contactId: string,
   ) {
     const claims = verifyBearer(authHeader);
+    const tenantCompanyId = assertTenantScope(claims);
     if (claims.role !== 'ADMIN' && claims.sub !== employeeId) {
       throw new HttpException('Access denied.', HttpStatus.FORBIDDEN);
+    }
+    const targetEmp = await pool.query(
+      `SELECT id FROM employees WHERE id = $1 AND ($2::boolean = TRUE OR company_id = $3) LIMIT 1`,
+      [employeeId, Boolean(claims.isSuperAdmin), tenantCompanyId],
+    );
+    if (!targetEmp.rows[0]) {
+      throw new HttpException('Employee not found in verified company.', HttpStatus.NOT_FOUND);
     }
     await pool.query(
       'DELETE FROM family_emergency_contacts WHERE id = $1 AND employee_id = $2',

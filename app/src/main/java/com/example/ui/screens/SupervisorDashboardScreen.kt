@@ -62,6 +62,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
@@ -141,6 +142,8 @@ fun SupervisorDashboardScreen(
     onVerifyStaffPresence: (QrScanLogEntity) -> Unit,
     companyRequests: List<com.example.data.remote.SyncedStaffRequestRecord> = emptyList(),
     onDecideOperationalRequest: (String, String, String) -> Unit = { _, _, _ -> },
+    onTerminateOverdueSession: (attendanceSessionId: String, employeeId: String) -> Unit = { _, _ -> },
+    onReconcileOverdueShifts: () -> Unit = {},
     onShowMessage: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -151,6 +154,35 @@ fun SupervisorDashboardScreen(
     var focusedFloorName by rememberSaveable { mutableStateOf<String?>(null) }
     var focusedStaffId by rememberSaveable { mutableStateOf<String?>(null) }
     var includeInactiveStaff by rememberSaveable { mutableStateOf(false) }
+
+    // Periodically reconcile active staff sessions past shift end into Room so Supervisor
+    // live alerts and historical records stay automatically synchronized.
+    androidx.compose.runtime.LaunchedEffect(
+        supervisor.id,
+        officeState.allAttendance.size,
+        officeState.nowMillis / 60_000L
+    ) {
+        onReconcileOverdueShifts()
+    }
+
+    val overdueStaffItems = remember(
+        officeState.allEmployees,
+        officeState.allAttendance,
+        officeState.overdueShiftRecords,
+        officeState.nowMillis / 30_000L,
+        supervisor.companyName
+    ) {
+        com.example.device.OverdueShiftMonitorEngine.mergeLiveAndHistoricalRecords(
+            employees = officeState.allEmployees,
+            attendanceSessions = officeState.allAttendance,
+            persistedRecords = officeState.overdueShiftRecords,
+            nowMillis = officeState.nowMillis,
+            companyNameFilter = supervisor.companyName
+        )
+    }
+    val activeOverdueStaff = remember(overdueStaffItems) {
+        overdueStaffItems.filter { it.isCurrentlyActive }
+    }
 
     val staffPool = remember(officeState.allEmployees, supervisor) {
         officeState.allEmployees.filter {
@@ -403,6 +435,49 @@ fun SupervisorDashboardScreen(
             }
         }
 
+        // Highlighted Supervisor Alert Banner: Staff Not Logged Out After Shift
+        if (activeOverdueStaff.isNotEmpty() && selectedTab != 10) {
+            val topOverdue = activeOverdueStaff.first()
+            Surface(
+                color = CrimsonSoft,
+                border = BorderStroke(1.5.dp, CrimsonAlert.copy(alpha = 0.75f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 4.dp)
+                    .testTag("supervisor_overdue_shift_alert_banner"),
+                shape = RoundedCornerShape(12.dp)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "STAFF NOT LOGGED OUT AFTER SHIFT (${activeOverdueStaff.size})",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = CrimsonAlert
+                        )
+                        Text(
+                            text = "${topOverdue.employeeName} (${topOverdue.employeeCode}) • ${topOverdue.designation} • Overdue ${com.example.device.ShiftAutoExitEngine.formatOverdueDuration(topOverdue.overdueDurationMs)}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 2
+                        )
+                    }
+                    TextButton(
+                        onClick = { selectedTab = 10 },
+                        modifier = Modifier.testTag("supervisor_open_overdue_banner_btn")
+                    ) {
+                        Text("Inspect", color = CrimsonAlert, fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+        }
+
         val resolvedTabIndex = if (enterpriseViewModel == null && selectedTab > 6) {
             (selectedTab - 1).coerceAtLeast(0)
         } else {
@@ -498,9 +573,44 @@ fun SupervisorDashboardScreen(
                 icon = { Icon(Icons.Outlined.FactCheck, contentDescription = null, modifier = Modifier.size(18.dp)) },
                 modifier = Modifier.testTag("supervisor_tab_staff_requests")
             )
+            Tab(
+                selected = selectedTab == 10,
+                onClick = { selectedTab = 10 },
+                text = {
+                    val overdueCount = activeOverdueStaff.size
+                    Text(
+                        text = if (overdueCount > 0) "Not Logged Out ($overdueCount)" else "Not Logged Out",
+                        color = if (overdueCount > 0) CrimsonAlert else Color.Unspecified,
+                        fontWeight = if (overdueCount > 0) FontWeight.Bold else FontWeight.Normal
+                    )
+                },
+                icon = {
+                    Icon(
+                        imageVector = Icons.Outlined.ReportProblem,
+                        contentDescription = "Staff not logged out after shift",
+                        tint = if (activeOverdueStaff.isNotEmpty()) CrimsonAlert else MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(18.dp)
+                    )
+                },
+                modifier = Modifier.testTag("supervisor_tab_not_logged_out")
+            )
         }
 
         when (selectedTab) {
+            10 -> SupervisorOverdueShiftPanel(
+                items = overdueStaffItems,
+                onCallStaff = { phone, name ->
+                    val res = WorkAppLauncher.openPhoneDialer(context, phone, name)
+                    onShowMessage(
+                        res.fold(
+                            onSuccess = { "Opening dialer for $name ($phone)..." },
+                            onFailure = { it.message ?: "Unable to open phone dialer." }
+                        )
+                    )
+                },
+                onTerminateSession = onTerminateOverdueSession
+            )
+
             9 -> LazyColumn(
                 modifier = Modifier
                     .fillMaxSize()

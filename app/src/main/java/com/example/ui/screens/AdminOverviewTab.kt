@@ -147,6 +147,7 @@ fun AdminOverviewTab(
     onToggleOrganizationActive: (CompanyEntity, Boolean) -> Unit = { _, _ -> },
     onUploadOrganizationLogo: (CompanyEntity, Uri) -> Unit = { _, _ -> },
     onUpdateOrganizationLogoUrl: (CompanyEntity, String) -> Unit = { _, _ -> },
+    onUpdateOrganizationCode: ((CompanyEntity, String, String, () -> Unit) -> Unit)? = null,
     verifiedCompanyName: String = "",
     verifiedCompanyCode: String = "",
     registeredCompanyCount: Int = 0,
@@ -160,19 +161,34 @@ fun AdminOverviewTab(
     onOpenDeveloperSettings: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val companies = remember(uiState.allEmployees) {
-        listOf("ALL") + uiState.allEmployees
-            .filter { it.role != UserRole.ADMIN }
-            .map { it.companyName }
-            .filter { it.isNotBlank() }
-            .distinct()
-            .sorted()
+    val companies = remember(uiState.allEmployees, registeredCompanies, isSuperAdmin) {
+        if (!isSuperAdmin) {
+            emptyList()
+        } else {
+            val fromEmployees = uiState.allEmployees
+                .filter { it.role != UserRole.ADMIN }
+                .map { it.companyName }
+            val fromRegistry = registeredCompanies.map { it.name }
+            listOf("ALL") + (fromEmployees + fromRegistry)
+                .filter { it.isNotBlank() }
+                .distinct()
+                .sorted()
+        }
     }
 
-    val scopedEmployees = remember(uiState.allEmployees, selectedCompany) {
+    val effectiveSelectedCompany = if (isSuperAdmin) {
+        selectedCompany
+    } else {
+        currentAdmin?.companyName?.ifBlank { verifiedCompanyName } ?: selectedCompany
+    }
+
+    val scopedEmployees = remember(uiState.allEmployees, effectiveSelectedCompany, isSuperAdmin, currentAdmin?.companyId) {
         uiState.allEmployees.filter { emp ->
-            emp.role != UserRole.ADMIN &&
-                (selectedCompany == "ALL" || emp.companyName.equals(selectedCompany, ignoreCase = true))
+            emp.role != UserRole.ADMIN && (
+                effectiveSelectedCompany == "ALL" ||
+                    (!isSuperAdmin && !currentAdmin?.companyId.isNullOrBlank() && emp.companyId == currentAdmin?.companyId) ||
+                    emp.companyName.equals(effectiveSelectedCompany, ignoreCase = true)
+                )
         }
     }
     val activeStaff = remember(scopedEmployees) {
@@ -182,19 +198,22 @@ fun AdminOverviewTab(
         scopedEmployees.filter { it.role == UserRole.SUPERVISOR && it.isActive }
     }
     val scopedStaffIds = remember(scopedEmployees) { scopedEmployees.map { it.id }.toSet() }
-    val activeShifts = remember(uiState.allAttendance, scopedStaffIds, selectedCompany) {
-        uiState.allAttendance.filter {
-            (it.status == ShiftStatus.ACTIVE || it.status == ShiftStatus.ON_BREAK) &&
-                (selectedCompany == "ALL" || it.employeeId in scopedStaffIds)
+    val scopedAttendance = remember(uiState.allAttendance, scopedStaffIds, effectiveSelectedCompany) {
+        if (effectiveSelectedCompany == "ALL") uiState.allAttendance
+        else uiState.allAttendance.filter { it.employeeId in scopedStaffIds }
+    }
+    val activeShifts = remember(scopedAttendance) {
+        scopedAttendance.filter {
+            it.status == ShiftStatus.ACTIVE || it.status == ShiftStatus.ON_BREAK
         }
     }
-    val scopedDutyPhotos = remember(modeState.dutyPhotos, selectedCompany) {
-        if (selectedCompany == "ALL") modeState.dutyPhotos
-        else modeState.dutyPhotos.filter { it.companyName.equals(selectedCompany, ignoreCase = true) }
+    val scopedDutyPhotos = remember(modeState.dutyPhotos, effectiveSelectedCompany) {
+        if (effectiveSelectedCompany == "ALL") modeState.dutyPhotos
+        else modeState.dutyPhotos.filter { it.companyName.equals(effectiveSelectedCompany, ignoreCase = true) }
     }
-    val scopedRosters = remember(dailyRosters, selectedCompany) {
-        if (selectedCompany == "ALL") dailyRosters
-        else dailyRosters.filter { it.companyName.equals(selectedCompany, ignoreCase = true) }
+    val scopedRosters = remember(dailyRosters, effectiveSelectedCompany) {
+        if (effectiveSelectedCompany == "ALL") dailyRosters
+        else dailyRosters.filter { it.companyName.equals(effectiveSelectedCompany, ignoreCase = true) }
     }
 
     var showFestivalDialog by rememberSaveable { mutableStateOf(false) }
@@ -541,7 +560,7 @@ fun AdminOverviewTab(
                     )
                     AdminQuickTile(
                         title = "Org & Shifts",
-                        subtitle = "Companies, floors, shifts",
+                        subtitle = if (isSuperAdmin) "Companies, floors, shifts" else "Buildings, floors & shifts",
                         icon = Icons.Outlined.Business,
                         accent = EmeraldLive,
                         testTag = "quick_action_org_shifts",
@@ -660,6 +679,7 @@ fun AdminOverviewTab(
                     onToggleCompanyActive = onToggleOrganizationActive,
                     onUploadCompanyLogo = onUploadOrganizationLogo,
                     onUpdateCompanyLogoUrl = onUpdateOrganizationLogoUrl,
+                    onUpdateCompanyCode = onUpdateOrganizationCode,
                     onOpenFullManagement = onOpenCompanyManagement
                 )
             }
@@ -771,21 +791,21 @@ fun AdminOverviewTab(
             }
         }
 
-        // 6. Recent Attendance Sessions (Preserved)
+        // 6. Recent Attendance Sessions (Strictly company-scoped for Company Admins)
         item {
-            val workingAssignedCount = uiState.allAttendance.count { session ->
-                val emp = uiState.allEmployees.firstOrNull {
+            val workingAssignedCount = scopedAttendance.count { session ->
+                val emp = scopedEmployees.firstOrNull {
                     it.id == session.employeeId || it.employeeCode.equals(session.employeeCode, ignoreCase = true)
                 }
                 evaluateAssignedShiftStatus(session, emp, uiState.nowMillis).isWorkingAssignedShift
             }
             SectionHeader(
                 title = "Recent Attendance Sessions",
-                subtitle = "$workingAssignedCount on assigned shift • ${uiState.allAttendance.size} record(s)"
+                subtitle = "$workingAssignedCount on assigned shift • ${scopedAttendance.size} record(s)"
             )
         }
 
-        if (uiState.allAttendance.isEmpty()) {
+        if (scopedAttendance.isEmpty()) {
             item {
                 EmptyLedgerCard(
                     icon = Icons.Outlined.Schedule,
@@ -794,8 +814,8 @@ fun AdminOverviewTab(
                 )
             }
         } else {
-            items(uiState.allAttendance.take(10), key = { it.id }) { session ->
-                val employee = uiState.allEmployees.firstOrNull {
+            items(scopedAttendance.take(10), key = { it.id }) { session ->
+                val employee = scopedEmployees.firstOrNull {
                     it.id == session.employeeId || it.employeeCode.equals(session.employeeCode, ignoreCase = true)
                 }
                 AttendanceSessionRow(

@@ -89,13 +89,21 @@ object EssentialControlsManager {
         val hasCellularTransport = activeCaps?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true
 
         val tm = context.getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager
-        val mobileDataEnabled = runCatching {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        val hasPhoneStatePerm = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.READ_PHONE_STATE
+        ) == PackageManager.PERMISSION_GRANTED
+        val mobileDataEnabled = try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && hasPhoneStatePerm) {
                 tm?.isDataEnabled ?: hasCellularTransport
             } else {
                 hasCellularTransport
             }
-        }.getOrDefault(hasCellularTransport)
+        } catch (_: SecurityException) {
+            hasCellularTransport
+        } catch (_: Exception) {
+            hasCellularTransport
+        }
 
         val airplaneModeEnabled = runCatching {
             Settings.Global.getInt(context.contentResolver, Settings.Global.AIRPLANE_MODE_ON, 0) != 0
@@ -240,9 +248,21 @@ object EssentialControlsManager {
             )
         }
 
-        val ok = runCatching {
-            if (enable) adapter.enable() else adapter.disable()
-        }.getOrDefault(false)
+        val ok = try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED
+            ) {
+                false
+            } else if (enable) {
+                adapter.enable()
+            } else {
+                adapter.disable()
+            }
+        } catch (_: SecurityException) {
+            false
+        } catch (_: Exception) {
+            false
+        }
 
         return if (ok) {
             EssentialControlResult(true, if (enable) "Bluetooth turned ON." else "Bluetooth turned OFF.")

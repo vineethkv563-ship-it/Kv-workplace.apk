@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -31,6 +32,8 @@ import com.example.device.DpcPolicyState
 import com.example.device.HousekeepingNotificationHelper
 import com.example.device.KioskLauncherController
 import com.example.device.KvDevicePolicyController
+import com.example.device.ShiftAutoExitEngine
+import com.example.device.ShiftAutoExitScheduler
 import com.example.device.StaffNotificationGuard
 import com.example.device.configureAppCheck
 import com.example.ui.screens.LockedWorkLauncherHost
@@ -66,6 +69,8 @@ class WorkLauncherActivity : ComponentActivity() {
     private var latestAllowedApps: List<AllowedAppEntity> = emptyList()
     private var pendingAutoPinOnResume: Boolean = false
     private var pendingComplaintDeepLink by mutableStateOf<String?>(null)
+    private var launchGeneration by mutableIntStateOf(1)
+    private var lastLaunchNonce: String? = null
 
     private fun triggerPinScreenWhenReady() {
         if (lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)) {
@@ -83,6 +88,7 @@ class WorkLauncherActivity : ComponentActivity() {
         configureAppCheck(this, intent)
         enableEdgeToEdge()
         captureDeepLinks(intent)
+        captureLaunchIntent(intent, isNewIntent = false)
 
         KioskLauncherController.enableHomeLauncherComponent(this)
         refreshDpcState()
@@ -201,6 +207,24 @@ class WorkLauncherActivity : ComponentActivity() {
                 var hasExitedToLogin by remember { mutableStateOf(false) }
                 var lastEnforcedPolicyKey by remember { mutableStateOf<String?>(null) }
 
+                val sessionAuthToken = uiState.preferences.authToken.orEmpty()
+                val sessionActivationKey = remember(
+                    uiState.currentUser?.id,
+                    sessionAuthToken,
+                    launchGeneration
+                ) {
+                    "${uiState.currentUser?.id.orEmpty()}|$sessionAuthToken|$launchGeneration"
+                }
+
+                // Whenever a fresh login intent or new auth token arrives, clear any prior exit or
+                // policy-dedup guards so the launcher ALWAYS reinitializes completely.
+                LaunchedEffect(launchGeneration, sessionAuthToken, uiState.preferences.activeUserId) {
+                    if (!uiState.preferences.activeUserId.isNullOrBlank()) {
+                        hasExitedToLogin = false
+                        lastEnforcedPolicyKey = null
+                    }
+                }
+
                 val enabledAppIdsKey = remember(uiState.allowedApps) {
                     uiState.allowedApps
                         .filter { it.isEnabled }
@@ -215,14 +239,71 @@ class WorkLauncherActivity : ComponentActivity() {
                     emergencyUnlocked = isEmergencyUnlocked
                 )
 
-                // Reactive Duty Hours Phone Restriction enforcement:
-                // - Enforces full DPC restrictions during active Duty Mode
+                // Automatic Shift Completion Watcher (Foreground + Background WorkManager Guarantee):
+                // Flow: Shift Ends -> Automatic Logout -> Staff Mode Ends -> Restrictions Released -> Personal Home Launcher Opens.
+                LaunchedEffect(
+                    uiState.isLoading,
+                    uiState.currentUser?.id,
+                    uiState.currentUser?.role,
+                    uiState.activeSession?.id,
+                    uiState.activeSession?.status,
+                    uiState.activeSession?.nineHourUnlockAt,
+                    activeDutyPolicy.blockClockTampering,
+                    launchGeneration
+                ) {
+                    if (uiState.isLoading) return@LaunchedEffect
+                    val user = uiState.currentUser ?: return@LaunchedEffect
+                    if (user.role != UserRole.EMPLOYEE) return@LaunchedEffect
+                    val session = uiState.activeSession ?: return@LaunchedEffect
+
+                    while (true) {
+                        val eval = ShiftAutoExitEngine.evaluateAutoExit(
+                            session = session,
+                            employee = user,
+                            policy = activeDutyPolicy,
+                            nowWallMs = System.currentTimeMillis(),
+                            nowElapsedRealtimeMs = android.os.SystemClock.elapsedRealtime()
+                        )
+                        if (eval.shouldAutoExit && !eval.clockTamperingDetected) {
+                            if (!hasExitedToLogin) {
+                                hasExitedToLogin = true
+                                lastEnforcedPolicyKey = null
+                                masterOpsViewModel.syncShiftMovementMonitor(null, null)
+                                ShiftAutoExitScheduler.cancel(this@WorkLauncherActivity)
+                                viewModel.autoShiftCompleteLogout(
+                                    reason = "Automatic logout on shift completion"
+                                ) {
+                                    KvDevicePolicyController.releaseKioskPolicy(
+                                        activity = this@WorkLauncherActivity,
+                                        exitToLogin = false,
+                                        switchToPersonalHome = true
+                                    )
+                                }
+                            }
+                            break
+                        } else if (!eval.clockTamperingDetected && eval.remainingMillis > 0L) {
+                            // Keep WorkManager scheduled at exact shift end even if screen turns off
+                            ShiftAutoExitScheduler.scheduleForShift(
+                                context = this@WorkLauncherActivity,
+                                session = session,
+                                remainingDelayMs = eval.remainingMillis
+                            )
+                        }
+                        delay(15_000L)
+                    }
+                }
+
+                // Reactive Duty Hours Phone Restriction enforcement (Staff Mode ONLY):
+                // - Re-initializes cleanly on EVERY fresh login (keyed by sessionAuthToken + launchGeneration)
+                // - Never activates Do Not Disturb (incoming supervisor/manager calls always ring normally)
                 // - Automatically releases restrictions (without ending shift) on Festival Mode (per Admin policy),
                 //   Admin global disable, or Remote/Local Emergency Unlock
                 // - Automatically re-engages restrictions when Admin returns to Duty Mode
                 LaunchedEffect(
                     uiState.isLoading,
                     uiState.preferences.activeUserId,
+                    sessionAuthToken,
+                    launchGeneration,
                     uiState.currentUser?.id,
                     uiState.currentUser?.role,
                     enabledAppIdsKey,
@@ -239,19 +320,37 @@ class WorkLauncherActivity : ComponentActivity() {
 
                     val activeUserId = uiState.preferences.activeUserId
                     val user = uiState.currentUser
-                    val shouldExitToLogin = activeUserId == null ||
-                        (user != null && user.role != UserRole.EMPLOYEE)
+                    val isNonStaffPortalUser = user != null && user.role != UserRole.EMPLOYEE
+                    val shouldExitLauncher = activeUserId == null || isNonStaffPortalUser
 
-                    if (shouldExitToLogin) {
+                    if (shouldExitLauncher) {
                         if (!hasExitedToLogin) {
                             hasExitedToLogin = true
-                            KvDevicePolicyController.releaseKioskPolicy(this@WorkLauncherActivity, exitToLogin = true)
+                            lastEnforcedPolicyKey = null
+                            masterOpsViewModel.syncShiftMovementMonitor(null, null)
+                            ShiftAutoExitScheduler.cancel(this@WorkLauncherActivity)
+                            if (isNonStaffPortalUser) {
+                                // Admin / Super Admin / Supervisor belong in MainActivity portal, never in Staff launcher
+                                KvDevicePolicyController.releaseKioskPolicy(
+                                    activity = this@WorkLauncherActivity,
+                                    exitToLogin = true,
+                                    switchToPersonalHome = false
+                                )
+                            } else {
+                                // Staff shift ended / logged out -> release restrictions & switch directly to personal Android home
+                                KvDevicePolicyController.releaseKioskPolicy(
+                                    activity = this@WorkLauncherActivity,
+                                    exitToLogin = false,
+                                    switchToPersonalHome = true
+                                )
+                            }
                         }
                     } else if (user != null) {
                         hasExitedToLogin = false
-                        val policyKey = "${user.id}|$enabledAppIdsKey|$shouldEnforceDutyRestrictions|" +
-                            "${activeDutyPolicy.blockNotificationShade}|${activeDutyPolicy.blockSettingsApp}|" +
-                            "${activeDutyPolicy.blockRecentApps}|${activeDutyPolicy.blockClockTampering}"
+                        val policyKey = "${user.id}|$sessionAuthToken|$launchGeneration|$enabledAppIdsKey|" +
+                            "$shouldEnforceDutyRestrictions|${activeDutyPolicy.blockNotificationShade}|" +
+                            "${activeDutyPolicy.blockSettingsApp}|${activeDutyPolicy.blockRecentApps}|" +
+                            "${activeDutyPolicy.blockClockTampering}"
                         if (lastEnforcedPolicyKey != policyKey) {
                             lastEnforcedPolicyKey = policyKey
                             latestAllowedApps = uiState.allowedApps
@@ -259,14 +358,16 @@ class WorkLauncherActivity : ComponentActivity() {
                                 dpcState = KvDevicePolicyController.enforceKioskPolicy(
                                     activity = this@WorkLauncherActivity,
                                     allowedApps = uiState.allowedApps,
-                                    policy = activeDutyPolicy
+                                    policy = activeDutyPolicy,
+                                    activeRole = user.role
                                 )
                             } else {
                                 // Release OS restrictions cleanly (e.g., Festival Mode or Remote Admin Unlock)
                                 // without logging out or ending the staff member's active session.
                                 KvDevicePolicyController.releaseKioskPolicy(
                                     activity = this@WorkLauncherActivity,
-                                    exitToLogin = false
+                                    exitToLogin = false,
+                                    switchToPersonalHome = false
                                 )
                                 dpcState = KvDevicePolicyController.inspectState(
                                     context = this@WorkLauncherActivity,
@@ -296,6 +397,7 @@ class WorkLauncherActivity : ComponentActivity() {
                         workplaceModeViewModel = workplaceModeViewModel,
                         enterpriseViewModel = enterpriseViewModel,
                         dpcState = dpcState,
+                        sessionActivationKey = sessionActivationKey,
                         onRequestLockTask = {
                             if (latestShouldEnforce) {
                                 triggerPinScreenWhenReady()
@@ -313,8 +415,15 @@ class WorkLauncherActivity : ComponentActivity() {
                             if (!hasExitedToLogin) {
                                 masterOpsViewModel.attemptShiftLogoutWithNineHourGuard(uiState.currentUser) {
                                     hasExitedToLogin = true
+                                    lastEnforcedPolicyKey = null
+                                    masterOpsViewModel.syncShiftMovementMonitor(null, null)
+                                    ShiftAutoExitScheduler.cancel(this@WorkLauncherActivity)
                                     viewModel.shiftLogout {
-                                        KvDevicePolicyController.releaseKioskPolicy(this@WorkLauncherActivity, exitToLogin = true)
+                                        KvDevicePolicyController.releaseKioskPolicy(
+                                            activity = this@WorkLauncherActivity,
+                                            exitToLogin = false,
+                                            switchToPersonalHome = true
+                                        )
                                     }
                                 }
                             }
@@ -331,7 +440,12 @@ class WorkLauncherActivity : ComponentActivity() {
                                 )
                             if (canRelease && !hasExitedToLogin) {
                                 hasExitedToLogin = true
-                                KvDevicePolicyController.releaseKioskPolicy(this@WorkLauncherActivity, exitToLogin = true)
+                                lastEnforcedPolicyKey = null
+                                KvDevicePolicyController.releaseKioskPolicy(
+                                    activity = this@WorkLauncherActivity,
+                                    exitToLogin = false,
+                                    switchToPersonalHome = true
+                                )
                             }
                         },
                         onEmergencyAdminUnlock = { adminId, adminPassword, onError ->
@@ -348,7 +462,14 @@ class WorkLauncherActivity : ComponentActivity() {
                                     )
                                     if (!hasExitedToLogin) {
                                         hasExitedToLogin = true
-                                        KvDevicePolicyController.releaseKioskPolicy(this@WorkLauncherActivity, exitToLogin = true)
+                                        lastEnforcedPolicyKey = null
+                                        masterOpsViewModel.syncShiftMovementMonitor(null, null)
+                                        ShiftAutoExitScheduler.cancel(this@WorkLauncherActivity)
+                                        KvDevicePolicyController.releaseKioskPolicy(
+                                            activity = this@WorkLauncherActivity,
+                                            exitToLogin = false,
+                                            switchToPersonalHome = true
+                                        )
                                     }
                                 },
                                 onError = onError
@@ -368,7 +489,26 @@ class WorkLauncherActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         captureDeepLinks(intent)
+        captureLaunchIntent(intent, isNewIntent = true)
         refreshDpcState()
+    }
+
+    private fun captureLaunchIntent(intent: Intent?, isNewIntent: Boolean) {
+        val isFreshLogin = intent?.getBooleanExtra(KioskLauncherController.EXTRA_FRESH_STAFF_LOGIN, false) == true
+        val nonce = intent?.getStringExtra(KioskLauncherController.EXTRA_LAUNCH_NONCE)
+        if (isNewIntent && (isFreshLogin || (!nonce.isNullOrBlank() && nonce != lastLaunchNonce))) {
+            lastLaunchNonce = nonce
+            pendingAutoPinOnResume = false
+            KioskLauncherController.enableHomeLauncherComponent(this)
+            launchGeneration += 1
+        } else if (!nonce.isNullOrBlank()) {
+            lastLaunchNonce = nonce
+        }
+    }
+
+    override fun onDestroy() {
+        pendingAutoPinOnResume = false
+        super.onDestroy()
     }
 
     private fun captureDeepLinks(intent: Intent?) {

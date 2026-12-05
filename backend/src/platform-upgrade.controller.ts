@@ -14,23 +14,36 @@ import {
 import { Pool } from 'pg';
 import * as crypto from 'crypto';
 import {
+  assertAuthRateLimitAllowed,
+  clearAuthRateLimit,
+  constantTimeStringEqual,
   dispatchSmsOtp,
   generateNumericOtp,
   getOtpExpiryMinutes,
   hashOtp,
   hashPasswordScrypt,
   hashSessionToken,
+  isDevPreviewOtpAllowed,
+  isProductionEnv,
   normalizePhoneDigits,
   parsePermissionsCsv,
   phonesMatch,
+  recordAuthFailure,
   requireRoles,
+  signRefreshJwt,
   signSessionJwt,
   verifyBearerToken,
+  verifyOtpHashConstantTime,
   verifyPasswordHash,
 } from './security.util';
 
 const pool = new Pool({ connectionString: process.env.DATABASE_URL });
-const DEFAULT_STAFF_INITIAL_PASSWORD = 'KVWork@2026';
+
+function getConfiguredInitialStaffPassword(): string {
+  const configured = (process.env.DEFAULT_STAFF_INITIAL_PASSWORD || '').trim();
+  if (configured) return configured;
+  return isProductionEnv() ? '' : 'KVWork@2026';
+}
 
 function isSuperAdminUser(row: { role?: string; is_super_admin?: boolean; employee_code?: string }): boolean {
   return (
@@ -64,6 +77,9 @@ export class PlatformUpgradeController {
       throw new HttpException('Enter your Employee ID / Login ID and password.', HttpStatus.BAD_REQUEST);
     }
 
+    const rateKey = `unified-login:${(body.companyCode || 'ANY').trim().toUpperCase()}:${cleanId.toUpperCase()}`;
+    assertAuthRateLimitAllowed(rateKey);
+
     const { rows } = await pool.query(
       `SELECT e.*, c.company_code, c.company_status, c.is_active AS company_active
          FROM employees e
@@ -74,6 +90,7 @@ export class PlatformUpgradeController {
     );
     const user = rows[0];
     if (!user) {
+      recordAuthFailure(rateKey);
       throw new HttpException('Invalid Login ID or password.', HttpStatus.UNAUTHORIZED);
     }
     if (!user.is_active) {
@@ -87,19 +104,25 @@ export class PlatformUpgradeController {
         throw new HttpException('Company account is inactive or suspended. Access blocked.', HttpStatus.FORBIDDEN);
       }
       if (body.companyCode && user.company_code && user.company_code.toUpperCase() !== body.companyCode.trim().toUpperCase()) {
+        recordAuthFailure(rateKey);
         throw new HttpException('This account does not belong to the selected company.', HttpStatus.FORBIDDEN);
       }
     }
 
     const hashOk = verifyPasswordHash(rawPassword, String(user.password_hash || ''));
+    const configuredInitial = getConfiguredInitialStaffPassword();
     const initialStaffOk =
+      Boolean(configuredInitial) &&
       Boolean(user.initial_password_active) &&
       String(user.role).toUpperCase() === 'EMPLOYEE' &&
-      rawPassword === DEFAULT_STAFF_INITIAL_PASSWORD;
+      constantTimeStringEqual(rawPassword, configuredInitial);
 
     if (!hashOk && !initialStaffOk) {
+      recordAuthFailure(rateKey);
       throw new HttpException('Invalid Login ID or password.', HttpStatus.UNAUTHORIZED);
     }
+
+    clearAuthRateLimit(rateKey);
 
     await pool.query(`UPDATE employees SET last_login_at = NOW() WHERE id = $1`, [user.id]);
 
@@ -111,7 +134,7 @@ export class PlatformUpgradeController {
         : [];
 
     const sessionId = crypto.randomUUID();
-    const token = signSessionJwt({
+    const claimsPayload = {
       sub: user.id,
       role: user.role,
       code: user.employee_code,
@@ -121,12 +144,24 @@ export class PlatformUpgradeController {
       isSuperAdmin: superAdmin,
       assignedSite,
       permissions,
-    });
+    };
+    const token = signSessionJwt(claimsPayload);
+    const refreshToken = signRefreshJwt(claimsPayload);
     const ttlInterval = body.rememberMe === false ? '12 hours' : '30 days';
     await pool.query(
-      `INSERT INTO user_sessions (id, employee_id, employee_code, role, token_hash, device_label, expires_at)
-       VALUES ($1, $2, $3, $4, $5, $6, NOW() + $7::interval)`,
-      [sessionId, user.id, user.employee_code, user.role, hashSessionToken(token), 'KV Workplace Unified Login', ttlInterval],
+      `INSERT INTO user_sessions (id, employee_id, employee_code, role, company_id, token_hash, refresh_token_hash, device_label, expires_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW() + $9::interval)`,
+      [
+        sessionId,
+        user.id,
+        user.employee_code,
+        user.role,
+        user.company_id || null,
+        hashSessionToken(token),
+        hashSessionToken(refreshToken),
+        'KV Workplace Unified Login',
+        ttlInterval,
+      ],
     );
 
     if (user.role === 'ADMIN') {
@@ -147,6 +182,8 @@ export class PlatformUpgradeController {
 
     return {
       accessToken: token,
+      refreshToken,
+      sessionId,
       role: user.role,
       isSuperAdmin: superAdmin,
       mustChangePassword: Boolean(user.must_change_password),
@@ -171,19 +208,27 @@ export class PlatformUpgradeController {
       throw new HttpException('Enter your Employee ID and registered mobile number.', HttpStatus.BAD_REQUEST);
     }
 
+    const rateKey = `forgot-otp-req:${cleanCode}`;
+    assertAuthRateLimitAllowed(rateKey, 5, 15);
+
     const { rows } = await pool.query(
       `SELECT * FROM employees WHERE UPPER(employee_code) = $1 LIMIT 1`,
       [cleanCode],
     );
     const user = rows[0];
-    if (!user) {
-      throw new HttpException('Account not found for this Employee ID.', HttpStatus.NOT_FOUND);
+    if (!user || !user.is_active || !phonesMatch(String(user.contact_number || ''), body.mobileNumber || '')) {
+      recordAuthFailure(rateKey, 5, 15);
+      throw new HttpException('Account details could not be verified.', HttpStatus.UNAUTHORIZED);
     }
-    if (!user.is_active) {
-      throw new HttpException('Deactivated account cannot reset password.', HttpStatus.FORBIDDEN);
-    }
-    if (!phonesMatch(String(user.contact_number || ''), body.mobileNumber || '')) {
-      throw new HttpException('Mobile number does not match the registered mobile on file.', HttpStatus.UNAUTHORIZED);
+
+    const recentCount = await pool.query(
+      `SELECT COUNT(*)::int AS cnt FROM otp_verifications
+        WHERE employee_id = $1 AND purpose = 'FORGOT_PASSWORD'
+          AND created_at >= NOW() - INTERVAL '15 minutes'`,
+      [user.id],
+    );
+    if ((recentCount.rows[0]?.cnt || 0) >= 5) {
+      throw new HttpException('Too many OTP requests. Wait 15 minutes before retrying.', HttpStatus.TOO_MANY_REQUESTS);
     }
 
     const otp = generateNumericOtp();
@@ -203,7 +248,7 @@ export class PlatformUpgradeController {
       employeeCode: user.employee_code,
       maskedMobile: `******${digits.slice(-4)}`,
       expiresInSeconds: expiryMinutes * 60,
-      devPreviewOtp: sms.delivered ? undefined : otp,
+      devPreviewOtp: !sms.delivered && isDevPreviewOtpAllowed() ? otp : undefined,
     };
   }
 
@@ -222,9 +267,13 @@ export class PlatformUpgradeController {
     if (body.newPassword.length < 8 || !/[A-Za-z]/.test(body.newPassword) || !/\d/.test(body.newPassword)) {
       throw new HttpException('Password must be at least 8 characters with letters and digits.', HttpStatus.BAD_REQUEST);
     }
-    if (body.newPassword === DEFAULT_STAFF_INITIAL_PASSWORD) {
+    const configuredInitial = getConfiguredInitialStaffPassword();
+    if (configuredInitial && constantTimeStringEqual(body.newPassword, configuredInitial)) {
       throw new HttpException('Default onboarding password cannot be reused.', HttpStatus.BAD_REQUEST);
     }
+
+    const rateKey = `forgot-otp-verify:${cleanCode}`;
+    assertAuthRateLimitAllowed(rateKey, 5, 15);
 
     const { rows } = await pool.query(
       `SELECT ov.*, e.contact_number
@@ -239,6 +288,7 @@ export class PlatformUpgradeController {
     );
     const challenge = rows[0];
     if (!challenge) {
+      recordAuthFailure(rateKey);
       throw new HttpException('No pending OTP found. Request a new OTP.', HttpStatus.UNAUTHORIZED);
     }
     if (new Date(challenge.expires_at).getTime() < Date.now()) {
@@ -248,10 +298,13 @@ export class PlatformUpgradeController {
       throw new HttpException('Maximum OTP attempts exceeded.', HttpStatus.TOO_MANY_REQUESTS);
     }
 
-    if (hashOtp(otp, String(challenge.phone_number)) !== challenge.otp_hash) {
+    if (!verifyOtpHashConstantTime(otp, String(challenge.phone_number), String(challenge.otp_hash))) {
+      recordAuthFailure(rateKey);
       await pool.query(`UPDATE otp_verifications SET attempts = attempts + 1 WHERE id = $1`, [challenge.id]);
       throw new HttpException('Invalid OTP code.', HttpStatus.UNAUTHORIZED);
     }
+
+    clearAuthRateLimit(rateKey);
 
     const hashed = hashPasswordScrypt(body.newPassword);
     await pool.query(`UPDATE otp_verifications SET verified_at = NOW() WHERE id = $1`, [challenge.id]);
@@ -264,6 +317,12 @@ export class PlatformUpgradeController {
         WHERE id = $2`,
       [hashed, challenge.employee_id],
     );
+    // Revoke all previously issued sessions after password reset
+    await pool
+      .query(`UPDATE user_sessions SET revoked_at = NOW() WHERE employee_id = $1 AND revoked_at IS NULL`, [
+        challenge.employee_id,
+      ])
+      .catch(() => undefined);
 
     return { success: true, message: 'Password reset via OTP successfully.' };
   }
@@ -467,7 +526,9 @@ export class PlatformUpgradeController {
     );
 
     if (!nextActive) {
-      await pool.query(`DELETE FROM user_sessions WHERE employee_id = $1`, [adminId]).catch(() => undefined);
+      await pool
+        .query(`UPDATE user_sessions SET revoked_at = NOW() WHERE employee_id = $1 AND revoked_at IS NULL`, [adminId])
+        .catch(() => undefined);
     }
 
     await pool.query(
@@ -579,6 +640,9 @@ export class PlatformUpgradeController {
         WHERE id = $3`,
       [hashPasswordScrypt(body.newPassword), Boolean(body.requireChangeOnNextLogin), adminId],
     );
+    await pool
+      .query(`UPDATE user_sessions SET revoked_at = NOW() WHERE employee_id = $1 AND revoked_at IS NULL`, [adminId])
+      .catch(() => undefined);
     await pool.query(
       `INSERT INTO audit_logs (actor, action, detail) VALUES ($1, 'COMPANY_ADMIN_PASSWORD_RESET', $2)`,
       [actor.employee_code, `Reset password for Company Admin ${existing.employee_code}`],
@@ -623,8 +687,14 @@ export class PlatformUpgradeController {
     @Headers('authorization') authHeader: string,
     @Body() body: Record<string, unknown>,
   ) {
-    const { payload, actor } = await resolveAuthenticatedActor(authHeader);
+    const { payload, actor, superAdmin } = await resolveAuthenticatedActor(authHeader);
     requireRoles(payload, ['ADMIN']);
+    if (!superAdmin) {
+      throw new HttpException(
+        'Forbidden: global platform duty restriction policy can only be edited by Super Admin.',
+        HttpStatus.FORBIDDEN,
+      );
+    }
     const shiftMinutes = Math.min(1440, Math.max(30, Number(body.shiftDurationMinutes ?? 540)));
     const { rows } = await pool.query(
       `UPDATE duty_restriction_policies
@@ -735,8 +805,8 @@ export class PlatformUpgradeController {
             device_model, android_version, enforcement_capability
          ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22)`,
         [
-          actor.company_id || 'COMP-CARELON',
-          actor.company_name || 'Carelon',
+          actor.company_id || '',
+          actor.company_name || '',
           actor.id,
           actor.employee_code,
           actor.full_name,

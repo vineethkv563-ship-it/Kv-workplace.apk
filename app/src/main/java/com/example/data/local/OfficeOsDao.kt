@@ -182,6 +182,25 @@ interface OfficeOsDao {
     @Query("SELECT * FROM managed_devices ORDER BY lastSeenAt DESC")
     suspend fun getAllDevicesSnapshot(): List<ManagedDeviceEntity>
 
+    @Query("SELECT * FROM attendance_sessions WHERE id = :sessionId LIMIT 1")
+    suspend fun getAttendanceById(sessionId: String): AttendanceSessionEntity?
+
+    // Overdue Shift Records (Supervisor Portal: Staff Not Logged Out After Shift)
+    @Query("SELECT * FROM overdue_shift_records ORDER BY CASE WHEN sessionStatus = 'OVERDUE_ACTIVE' THEN 0 ELSE 1 END, updatedAt DESC")
+    fun observeAllOverdueShiftRecords(): Flow<List<OverdueShiftRecordEntity>>
+
+    @Query("SELECT * FROM overdue_shift_records ORDER BY updatedAt DESC")
+    suspend fun getAllOverdueShiftRecordsSnapshot(): List<OverdueShiftRecordEntity>
+
+    @Query("SELECT * FROM overdue_shift_records WHERE attendanceSessionId = :sessionId LIMIT 1")
+    suspend fun findOverdueRecordBySessionId(sessionId: String): OverdueShiftRecordEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertOverdueShiftRecord(record: OverdueShiftRecordEntity)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertOverdueShiftRecords(records: List<OverdueShiftRecordEntity>)
+
     @Query(
         """
         SELECT (

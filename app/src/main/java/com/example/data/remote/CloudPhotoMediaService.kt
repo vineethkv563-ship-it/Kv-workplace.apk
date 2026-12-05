@@ -17,8 +17,9 @@ import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.security.MessageDigest
-import java.util.Base64
 import java.util.Locale
+import kotlin.io.encoding.Base64
+import kotlin.io.encoding.ExperimentalEncodingApi
 
 object CloudMediaCategory {
     const val DUTY_PHOTO = "DUTY_PHOTO"
@@ -49,6 +50,7 @@ object CloudPhotoCodec {
         return "img-${hex.take(36)}"
     }
 
+    @OptIn(ExperimentalEncodingApi::class)
     fun encodeImageBytes(bytes: ByteArray): Result<String> {
         if (bytes.isEmpty()) {
             return Result.failure(IllegalArgumentException("Image byte array is empty."))
@@ -58,20 +60,21 @@ object CloudPhotoCodec {
                 IllegalArgumentException("Compressed image (${bytes.size} bytes) exceeds cloud storage limit ($MAX_IMAGE_BYTES bytes).")
             )
         }
-        val encoded = Base64.getEncoder().encodeToString(bytes)
+        val encoded = Base64.encode(bytes)
         if (encoded.length < 16 || encoded.length > MAX_BASE64_LENGTH) {
             return Result.failure(IllegalArgumentException("Encoded image payload outside allowed size bounds."))
         }
         return Result.success(encoded)
     }
 
+    @OptIn(ExperimentalEncodingApi::class)
     fun decodeImageBytes(base64Payload: String): Result<ByteArray> {
         val cleaned = base64Payload.trim()
         if (cleaned.length < 16 || cleaned.length > 920_000) {
             return Result.failure(IllegalArgumentException("Invalid encoded media payload length."))
         }
         return runCatching {
-            val decoded = Base64.getDecoder().decode(cleaned)
+            val decoded = Base64.decode(cleaned)
             require(decoded.isNotEmpty()) { "Decoded media bytes are empty." }
             decoded
         }

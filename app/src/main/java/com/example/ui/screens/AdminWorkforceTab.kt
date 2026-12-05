@@ -192,9 +192,25 @@ fun AdminWorkforceTab(
         if (uri != null) onImportShiftRosterFromUri(uri)
     }
 
-    val staff = remember(uiState.allEmployees, searchQuery) {
+    val currentAdmin = uiState.currentUser
+    val isSuperAdmin = currentAdmin?.role == UserRole.ADMIN &&
+        (currentAdmin.isSuperAdmin || currentAdmin.employeeCode.equals("admin", ignoreCase = true))
+    val effectiveCompanyFilter = if (isSuperAdmin) {
+        selectedCompanyFilter
+    } else {
+        currentAdmin?.companyName?.ifBlank { selectedCompanyFilter } ?: selectedCompanyFilter
+    }
+
+    val staff = remember(uiState.allEmployees, searchQuery, effectiveCompanyFilter, isSuperAdmin, currentAdmin?.companyId) {
         uiState.allEmployees
-            .filter { it.role == UserRole.EMPLOYEE }
+            .filter { emp ->
+                emp.role == UserRole.EMPLOYEE &&
+                    (
+                        effectiveCompanyFilter == "ALL" ||
+                            (!isSuperAdmin && !currentAdmin?.companyId.isNullOrBlank() && emp.companyId == currentAdmin?.companyId) ||
+                            emp.companyName.equals(effectiveCompanyFilter, ignoreCase = true)
+                        )
+            }
             .filter {
                 searchQuery.isBlank() ||
                     it.employeeCode.contains(searchQuery, ignoreCase = true) ||
@@ -251,10 +267,14 @@ fun AdminWorkforceTab(
 
         // SECTION 0B: Supervisor Authorized Locations & Duty Photos Access
         item(key = "supervisor_permissions_panel") {
-            val supervisorAccounts = remember(uiState.allEmployees, selectedCompanyFilter) {
+            val supervisorAccounts = remember(uiState.allEmployees, effectiveCompanyFilter, isSuperAdmin, currentAdmin?.companyId) {
                 uiState.allEmployees.filter {
                     it.role == UserRole.SUPERVISOR &&
-                        (selectedCompanyFilter == "ALL" || it.companyName.equals(selectedCompanyFilter, ignoreCase = true))
+                        (
+                            effectiveCompanyFilter == "ALL" ||
+                                (!isSuperAdmin && !currentAdmin?.companyId.isNullOrBlank() && it.companyId == currentAdmin?.companyId) ||
+                                it.companyName.equals(effectiveCompanyFilter, ignoreCase = true)
+                            )
                 }
             }
             if (supervisorAccounts.isNotEmpty()) {
@@ -813,6 +833,7 @@ fun AdminWorkforceTab(
     editingOfficialEmployee?.let { target ->
         AdminEditOfficialProfileDialog(
             employee = target,
+            allowEditCompanyName = isSuperAdmin,
             onDismiss = { editingOfficialEmployee = null },
             onSave = { fullName, designation, dept, company, location, phone, email, doj, supervisor, photoPath ->
                 onUpdateOfficialProfile(
@@ -820,7 +841,7 @@ fun AdminWorkforceTab(
                     fullName,
                     designation,
                     dept,
-                    company,
+                    if (isSuperAdmin) company else target.companyName,
                     location,
                     phone,
                     email,
@@ -947,6 +968,7 @@ private fun AddApprovedAppDialog(
 @Composable
 private fun AdminEditOfficialProfileDialog(
     employee: EmployeeEntity,
+    allowEditCompanyName: Boolean = true,
     onDismiss: () -> Unit,
     onSave: (
         fullName: String,
@@ -1020,7 +1042,9 @@ private fun AdminEditOfficialProfileDialog(
                 OutlinedTextField(value = fullName, onValueChange = { fullName = it }, label = { Text("Full Name") }, singleLine = true)
                 OutlinedTextField(value = designation, onValueChange = { designation = it }, label = { Text("Designation") }, singleLine = true)
                 OutlinedTextField(value = department, onValueChange = { department = it }, label = { Text("Department") }, singleLine = true)
-                OutlinedTextField(value = companyName, onValueChange = { companyName = it }, label = { Text("Company Name") }, singleLine = true)
+                if (allowEditCompanyName) {
+                    OutlinedTextField(value = companyName, onValueChange = { companyName = it }, label = { Text("Company Name") }, singleLine = true)
+                }
                 OutlinedTextField(value = workLocation, onValueChange = { workLocation = it }, label = { Text("Work Location") }, singleLine = true)
                 OutlinedTextField(
                     value = contactNumber,

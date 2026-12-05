@@ -92,12 +92,16 @@ export class SlaAndMovementMonitorService implements OnModuleInit, OnModuleDestr
 
     if (rows.length === 0) return;
 
-    const adminsRes = await this.pool.query(
-      `SELECT id FROM employees WHERE role = 'ADMIN' AND is_active = TRUE`,
-    );
-    const adminIds = adminsRes.rows.map((r) => String(r.id));
-
     for (const c of rows) {
+      const adminsRes = await this.pool.query(
+        `SELECT id FROM employees
+          WHERE role = 'ADMIN'
+            AND is_active = TRUE
+            AND ($1::text IS NULL OR company_id = $1 OR is_super_admin = TRUE)`,
+        [c.company_id || null],
+      );
+      const adminIds = adminsRes.rows.map((r) => String(r.id));
+
       await this.pool.query(
         `INSERT INTO complaint_history (complaint_id, complaint_code, event_type, user_code, user_name, details)
          VALUES ($1, $2, 'START_TIME_OVERDUE', 'SYSTEM', 'SLA Monitor', 'No staff started work within 5-minute deadline.')`,
@@ -129,12 +133,16 @@ export class SlaAndMovementMonitorService implements OnModuleInit, OnModuleDestr
 
     if (rows.length === 0) return;
 
-    const adminsRes = await this.pool.query(
-      `SELECT id FROM employees WHERE role = 'ADMIN' AND is_active = TRUE`,
-    );
-    const adminIds = adminsRes.rows.map((r) => String(r.id));
-
     for (const c of rows) {
+      const adminsRes = await this.pool.query(
+        `SELECT id FROM employees
+          WHERE role = 'ADMIN'
+            AND is_active = TRUE
+            AND ($1::text IS NULL OR company_id = $1 OR is_super_admin = TRUE)`,
+        [c.company_id || null],
+      );
+      const adminIds = adminsRes.rows.map((r) => String(r.id));
+
       await this.pool.query(
         `INSERT INTO complaint_history (complaint_id, complaint_code, event_type, user_code, user_name, details)
          VALUES ($1, $2, 'COMPLETION_TIME_OVERDUE', 'SYSTEM', 'SLA Monitor', 'Work exceeded 15-minute completion deadline. Complaint remains open until completed with photo.')`,
@@ -168,8 +176,6 @@ export class SlaAndMovementMonitorService implements OnModuleInit, OnModuleDestr
     const disabledFloors: string[] = settings.disabled_floors || [];
     const disabledStaff: string[] = settings.disabled_staff_codes || [];
 
-    // Find active shifts whose latest reliable movement event has remained stationary >= thresholdMinutes
-    // and does NOT already have an open alert for this inactivity episode.
     const candidatesRes = await this.pool.query(
       `SELECT DISTINCT ON (s.id)
               s.id AS shift_id,
@@ -178,6 +184,7 @@ export class SlaAndMovementMonitorService implements OnModuleInit, OnModuleDestr
               s.employee_name,
               s.floor_name,
               s.area_name,
+              e.company_id,
               e.movement_monitoring_enabled,
               me.last_movement_at,
               me.data_availability,
@@ -193,22 +200,16 @@ export class SlaAndMovementMonitorService implements OnModuleInit, OnModuleDestr
 
     if (candidatesRes.rows.length === 0) return;
 
-    const supervisorsRes = await this.pool.query(
-      `SELECT id, employee_code FROM employees WHERE role IN ('SUPERVISOR', 'ADMIN') AND is_active = TRUE`,
-    );
-    const supervisorIds = supervisorsRes.rows.map((r) => String(r.id));
-    const primarySupCode = supervisorsRes.rows[0]?.employee_code || 'SUP-101';
     const disabledFloorSet = new Set(disabledFloors.map((f) => String(f).toUpperCase()));
     const disabledStaffSet = new Set(disabledStaff.map((c) => String(c).toUpperCase()));
 
     for (const row of candidatesRes.rows) {
-      if (row.data_availability !== 'AVAILABLE') continue; // Never alert on unavailable GPS/sensor
+      if (row.data_availability !== 'AVAILABLE') continue;
       if (disabledFloorSet.has(String(row.floor_name || '').toUpperCase())) continue;
       if (disabledStaffSet.has(String(row.employee_code || '').toUpperCase())) continue;
       const stationaryMins = Math.floor(Number(row.stationary_minutes || 0));
       if (stationaryMins < thresholdMinutes) continue;
 
-      // Duplicate guard: one alert per inactivity episode (same shift & same last_movement_at)
       const existingRes = await this.pool.query(
         `SELECT id FROM movement_alerts
           WHERE shift_id = $1
@@ -219,15 +220,26 @@ export class SlaAndMovementMonitorService implements OnModuleInit, OnModuleDestr
       );
       if (existingRes.rows.length > 0) continue;
 
+      const supervisorsRes = await this.pool.query(
+        `SELECT id, employee_code FROM employees
+          WHERE role IN ('SUPERVISOR', 'ADMIN')
+            AND is_active = TRUE
+            AND ($1::text IS NULL OR company_id = $1 OR is_super_admin = TRUE)`,
+        [row.company_id || null],
+      );
+      const supervisorIds = supervisorsRes.rows.map((r) => String(r.id));
+      const primarySupCode = supervisorsRes.rows[0]?.employee_code || 'SUP-101';
+
       const alertCode = `MOV-${Date.now().toString(36).toUpperCase().slice(-5)}${Math.floor(10 + Math.random() * 90)}`;
       const inserted = await this.pool.query(
         `INSERT INTO movement_alerts
-          (alert_code, shift_id, employee_id, employee_code, employee_name, floor_name, area_name,
+          (alert_code, company_id, shift_id, employee_id, employee_code, employee_name, floor_name, area_name,
            last_movement_at, inactivity_minutes, data_availability, status, supervisor_notified_code)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'AVAILABLE','MOVEMENT_ALERT',$10)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'AVAILABLE','MOVEMENT_ALERT',$11)
          RETURNING *`,
         [
           alertCode,
+          row.company_id || null,
           row.shift_id,
           row.employee_id,
           row.employee_code,
@@ -245,12 +257,12 @@ export class SlaAndMovementMonitorService implements OnModuleInit, OnModuleDestr
          VALUES ($1, 'ALERT_CREATED', 'SYSTEM', 'Movement Monitor', $2)`,
         [
           alert.id,
-          `No meaningful movement detected for ${stationaryMins} minutes on ${row.floor_name} (${row.area_name || 'Assigned Area'}). Pending supervisor verification.`,
+          `Device telemetry reported no movement for ${stationaryMins} minutes on ${row.floor_name} (${row.area_name || 'Assigned Area'}). Pending supervisor check-in.`,
         ],
       );
 
-      const title = `STAFF MOVEMENT ALERT • ${row.employee_name} (${row.employee_code})`;
-      const body = `${row.floor_name} – ${row.area_name || 'Area'}: No movement detected for ${stationaryMins} min. Pending Supervisor Verification.`;
+      const title = `TELEMETRY INACTIVITY CHECK • ${row.employee_name} (${row.employee_code})`;
+      const body = `${row.floor_name} – ${row.area_name || 'Area'}: Device telemetry inactive for ${stationaryMins} min. Pending Supervisor Check-In.`;
       await this.notifyUsers(supervisorIds, 'SUPERVISOR', title, body, {
         movementAlertId: String(alert.id),
       });

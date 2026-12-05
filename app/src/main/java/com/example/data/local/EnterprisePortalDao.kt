@@ -56,6 +56,14 @@ interface EnterprisePortalDao {
     @Query("UPDATE company_device_associations SET status = 'ACTIVE', lastVerifiedAt = :nowMillis WHERE companyId = :companyId AND status = 'SUSPENDED'")
     suspend fun restoreSuspendedDevicesForCompany(companyId: String, nowMillis: Long = System.currentTimeMillis())
 
+    @Query("UPDATE company_device_associations SET companyCode = :newCode, companyName = :newName, lastVerifiedAt = :nowMillis WHERE companyId = :companyId")
+    suspend fun updateCompanyMetadataForDevices(
+        companyId: String,
+        newCode: String,
+        newName: String,
+        nowMillis: Long = System.currentTimeMillis()
+    )
+
     // Buildings
     @Query("SELECT * FROM buildings ORDER BY isActive DESC, companyName ASC, name ASC")
     fun observeBuildings(): Flow<List<BuildingEntity>>

@@ -13,6 +13,8 @@ import {
 import { Pool } from 'pg';
 import * as crypto from 'crypto';
 import {
+  assertAuthRateLimitAllowed,
+  clearAuthRateLimit,
   dispatchFcmPush,
   dispatchSmsOtp,
   generateNumericOtp,
@@ -20,13 +22,19 @@ import {
   hashOtp,
   hashPasswordScrypt,
   hashSessionToken,
+  isDevPreviewOtpAllowed,
   normalizePhoneDigits,
   parsePermissionsCsv,
   phonesMatch,
+  recordAuthFailure,
   requireRoles,
+  revokeSessionInMemory,
+  signRefreshJwt,
   signSessionJwt,
   verifyBearerToken,
+  verifyOtpHashConstantTime,
   verifyPasswordHash,
+  verifyRefreshToken,
 } from './security.util';
 
 const pool = new Pool({ connectionString: process.env.DATABASE_URL });
@@ -113,8 +121,8 @@ export class AuthAndShiftController {
       role: user.role,
       expiresInSeconds: expiryMinutes * 60,
       deliveryChannel: smsStatus.channel,
-      // Only expose OTP preview when external SMS provider is unconfigured in dev/testing
-      devPreviewOtp: smsStatus.delivered ? undefined : otp,
+      // Only expose OTP preview in non-production dev/testing when external SMS provider is unconfigured
+      devPreviewOtp: !smsStatus.delivered && isDevPreviewOtpAllowed() ? otp : undefined,
     };
   }
 
@@ -158,17 +166,20 @@ export class AuthAndShiftController {
       throw new HttpException('Maximum OTP verification attempts exceeded.', HttpStatus.TOO_MANY_REQUESTS);
     }
 
-    const expectedHash = hashOtp(otpCode, digits);
-    if (expectedHash !== challenge.otp_hash) {
+    const rlKey = `otp-verify:${digits}`;
+    assertAuthRateLimitAllowed(rlKey, 5, 15);
+    if (!verifyOtpHashConstantTime(otpCode, digits, String(challenge.otp_hash || ''))) {
+      recordAuthFailure(rlKey, 5, 15);
       await pool.query(`UPDATE otp_verifications SET attempts = attempts + 1 WHERE id = $1`, [challenge.id]);
       throw new HttpException('Invalid OTP code.', HttpStatus.UNAUTHORIZED);
     }
+    clearAuthRateLimit(rlKey);
 
     await pool.query(`UPDATE otp_verifications SET verified_at = NOW() WHERE id = $1`, [challenge.id]);
     await pool.query(`UPDATE employees SET last_login_at = NOW() WHERE id = $1`, [challenge.employee_id]);
 
     const sessionId = crypto.randomUUID();
-    const accessToken = signSessionJwt({
+    const sessionClaims = {
       sub: challenge.employee_id,
       role: challenge.role,
       code: challenge.employee_code,
@@ -177,7 +188,9 @@ export class AuthAndShiftController {
       isSuperAdmin: false,
       assignedSite: String(challenge.assigned_site_name || '').trim(),
       permissions: [],
-    });
+    };
+    const accessToken = signSessionJwt(sessionClaims);
+    const refreshToken = signRefreshJwt(sessionClaims);
 
     await pool.query(
       `INSERT INTO user_sessions (id, employee_id, employee_code, role, token_hash, device_label, expires_at)
@@ -199,6 +212,7 @@ export class AuthAndShiftController {
 
     return {
       accessToken,
+      refreshToken,
       user: {
         id: challenge.employee_id,
         employeeCode: challenge.employee_code,
@@ -245,7 +259,7 @@ export class AuthAndShiftController {
       success: true,
       message: 'App logout OTP issued. Active shifts remain preserved on the server.',
       deliveryChannel: sms.channel,
-      devPreviewOtp: sms.delivered ? undefined : otp,
+      devPreviewOtp: !sms.delivered && isDevPreviewOtpAllowed() ? otp : undefined,
     };
   }
 
@@ -271,13 +285,14 @@ export class AuthAndShiftController {
     if (challenge.attempts >= challenge.max_attempts) {
       throw new HttpException('Maximum OTP attempts reached.', HttpStatus.TOO_MANY_REQUESTS);
     }
-    if (hashOtp(otpCode, digits) !== challenge.otp_hash) {
+    if (!verifyOtpHashConstantTime(otpCode, digits, String(challenge.otp_hash || ''))) {
       await pool.query(`UPDATE otp_verifications SET attempts = attempts + 1 WHERE id = $1`, [challenge.id]);
       throw new HttpException('Invalid logout OTP.', HttpStatus.UNAUTHORIZED);
     }
 
     await pool.query(`UPDATE otp_verifications SET verified_at = NOW() WHERE id = $1`, [challenge.id]);
     if (claims.sid) {
+      revokeSessionInMemory(claims.sid);
       await pool.query(`UPDATE user_sessions SET revoked_at = NOW() WHERE id = $1`, [claims.sid]);
     }
 
@@ -304,8 +319,46 @@ export class AuthAndShiftController {
     };
   }
 
+  @Post('auth/logout')
+  async directLogout(@Headers('authorization') authHeader: string) {
+    const claims = verifyBearerToken(authHeader);
+    if (claims.sid) {
+      revokeSessionInMemory(claims.sid);
+      await pool
+        .query(`UPDATE user_sessions SET revoked_at = NOW() WHERE id = $1`, [claims.sid])
+        .catch(() => undefined);
+    }
+    return { success: true, revokedSessionId: claims.sid || null };
+  }
+
+  @Post('auth/refresh')
+  async refreshSession(@Body() body: { refreshToken: string }) {
+    const claims = verifyRefreshToken(body.refreshToken || '');
+    const { rows } = await pool.query(`SELECT * FROM employees WHERE id = $1 LIMIT 1`, [claims.sub]);
+    const user = rows[0];
+    if (!user || !user.is_active) {
+      if (claims.sid) revokeSessionInMemory(claims.sid);
+      throw new HttpException('Account deactivated or revoked.', HttpStatus.UNAUTHORIZED);
+    }
+    const nextClaims = {
+      sub: user.id,
+      role: user.role,
+      code: user.employee_code,
+      sid: claims.sid || crypto.randomUUID(),
+      companyId: user.company_id || claims.companyId || '',
+      isSuperAdmin: Boolean(user.is_super_admin) || claims.isSuperAdmin === true,
+      assignedSite: String(user.assigned_site_name || claims.assignedSite || '').trim(),
+      permissions: claims.permissions || [],
+    };
+    return {
+      accessToken: signSessionJwt(nextClaims),
+      refreshToken: signRefreshJwt(nextClaims),
+      serverTimestampMs: Date.now(),
+    };
+  }
+
   // ============================================================
-  // PART 1.3: ADMIN ID + PASSWORD LOGIN (Scrypt Server-Side Hashing)
+  // PART 1.3: ADMIN ID + PASSWORD LOGIN (Scrypt Server-Side Hashing + Brute-Force Lockout)
   // ============================================================
   @Post('auth/admin/login')
   async adminLogin(@Body() body: { adminId: string; password: string }) {
@@ -315,12 +368,16 @@ export class AuthAndShiftController {
       throw new HttpException('Admin ID and password are required.', HttpStatus.BAD_REQUEST);
     }
 
+    const rlKey = `admin-login:${cleanId.toUpperCase()}`;
+    assertAuthRateLimitAllowed(rlKey, 5, 15);
+
     const { rows } = await pool.query(
       `SELECT * FROM employees WHERE UPPER(employee_code) = UPPER($1) AND role = 'ADMIN' LIMIT 1`,
       [cleanId],
     );
     const admin = rows[0];
     if (!admin || !admin.is_active) {
+      recordAuthFailure(rlKey, 5, 15);
       throw new HttpException('Invalid administrator account.', HttpStatus.UNAUTHORIZED);
     }
 
@@ -329,10 +386,11 @@ export class AuthAndShiftController {
       (envOverride && rawPassword === envOverride) || verifyPasswordHash(rawPassword, admin.password_hash);
 
     if (!passwordMatches) {
+      recordAuthFailure(rlKey, 5, 15);
       throw new HttpException('Invalid administrator credentials.', HttpStatus.UNAUTHORIZED);
     }
+    clearAuthRateLimit(rlKey);
 
-    // Upgrade legacy hash transparently to salted scrypt on successful login
     if (!String(admin.password_hash).startsWith('scrypt$')) {
       await pool.query(`UPDATE employees SET password_hash = $2, last_login_at = NOW() WHERE id = $1`, [
         admin.id,
@@ -346,16 +404,20 @@ export class AuthAndShiftController {
       Boolean(admin.is_super_admin) || String(admin.employee_code || '').toLowerCase() === 'admin';
     const assignedSite = String(admin.assigned_site_name || '').trim();
     const permissions = isSuperAdmin ? ['ALL'] : parsePermissionsCsv(admin.admin_permissions_csv);
-
-    const accessToken = signSessionJwt({
+    const sessionId = crypto.randomUUID();
+    const adminClaims = {
       sub: admin.id,
       role: 'ADMIN',
       code: admin.employee_code,
+      sid: sessionId,
       companyId: admin.company_id || '',
       isSuperAdmin,
       assignedSite,
       permissions,
-    });
+    };
+
+    const accessToken = signSessionJwt(adminClaims);
+    const refreshToken = signRefreshJwt(adminClaims);
 
     await pool
       .query(
@@ -373,6 +435,7 @@ export class AuthAndShiftController {
 
     return {
       accessToken,
+      refreshToken,
       isSuperAdmin,
       user: {
         id: admin.id,
