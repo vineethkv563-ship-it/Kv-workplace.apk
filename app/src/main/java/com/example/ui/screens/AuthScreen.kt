@@ -286,6 +286,17 @@ fun AuthScreen(
                     .padding(horizontal = 20.dp, vertical = 18.dp),
                 verticalArrangement = Arrangement.spacedBy(16.dp)
             ) {
+                // When not yet connected, surface personal Google Account sync at top (above keyboard)
+                if (!uiState.cloudSyncStatus.isConnected) {
+                    CloudSyncStatusCard(
+                        syncStatus = uiState.cloudSyncStatus,
+                        onGoogleAuthSuccess = onGoogleAuthSuccess,
+                        onGoogleAuthError = onGoogleAuthError,
+                        onForceSyncNow = onForceSyncNow,
+                        onDisconnectCloudSync = onDisconnectCloudSync
+                    )
+                }
+
                 // Quick Shift Login card if staff previously enrolled on this device
                 if (savedStaff != null && !showStandardForm) {
                     OfficeCard {
@@ -598,14 +609,16 @@ fun AuthScreen(
                     }
                 }
 
-                // Live Multi-Phone Cloud Sync status card (Supervisor Details & Shift Mobiles)
-                CloudSyncStatusCard(
-                    syncStatus = uiState.cloudSyncStatus,
-                    onGoogleAuthSuccess = onGoogleAuthSuccess,
-                    onGoogleAuthError = onGoogleAuthError,
-                    onForceSyncNow = onForceSyncNow,
-                    onDisconnectCloudSync = onDisconnectCloudSync
-                )
+                // Compact Live Multi-Phone Cloud Sync badge when already connected
+                if (uiState.cloudSyncStatus.isConnected) {
+                    CloudSyncStatusCard(
+                        syncStatus = uiState.cloudSyncStatus,
+                        onGoogleAuthSuccess = onGoogleAuthSuccess,
+                        onGoogleAuthError = onGoogleAuthError,
+                        onForceSyncNow = onForceSyncNow,
+                        onDisconnectCloudSync = onDisconnectCloudSync
+                    )
+                }
 
                 // Supervisor Shift Deployment & Shift Mobile quick-call card
                 SupervisorShiftDeploymentCard(

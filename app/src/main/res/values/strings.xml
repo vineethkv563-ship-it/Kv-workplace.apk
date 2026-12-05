@@ -24,4 +24,7 @@
     <string name="export_xlsx">Export Excel (.xlsx)</string>
     <string name="export_csv">Export CSV</string>
     <string name="dpc_receiver_description">KV Workplace Device Policy Controller locks the device to approved corporate apps and blocks personal apps and system home escape until staff logout.</string>
+    <string name="notification_blocker_service_label">KV Workplace Staff Notification Shield</string>
+    <string name="staff_global_search_placeholder">Search features, menus, floors, apps…</string>
+    <string name="staff_global_search_title">Global Staff Search</string>
 </resources>

@@ -16,6 +16,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.credentials.CredentialManager
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -30,6 +31,8 @@ import com.example.device.DpcPolicyState
 import com.example.device.HousekeepingNotificationHelper
 import com.example.device.KioskLauncherController
 import com.example.device.KvDevicePolicyController
+import com.example.device.StaffNotificationGuard
+import com.example.device.configureAppCheck
 import com.example.ui.screens.LockedWorkLauncherHost
 import com.example.ui.theme.ObsidianDeep
 import com.example.ui.theme.OfficeOsTheme
@@ -77,6 +80,7 @@ class WorkLauncherActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        configureAppCheck(this, intent)
         enableEdgeToEdge()
         captureDeepLinks(intent)
 
@@ -137,6 +141,12 @@ class WorkLauncherActivity : ComponentActivity() {
                     )
                 }
 
+                LaunchedEffect(uiState.currentUser?.companyId, uiState.preferences.verifiedCompanyId) {
+                    val scopedCompanyId = uiState.currentUser?.companyId?.takeIf { it.isNotBlank() }
+                        ?: uiState.preferences.verifiedCompanyId.orEmpty()
+                    workplaceModeViewModel.setActiveCompanyScope(scopedCompanyId)
+                }
+
                 LaunchedEffect(
                     firebaseUser?.uid,
                     uiState.currentUser?.companyId,
@@ -153,7 +163,8 @@ class WorkLauncherActivity : ComponentActivity() {
                         val cname = uiState.currentUser?.companyName?.takeIf { it.isNotBlank() }
                             ?: uiState.preferences.verifiedCompanyName?.takeIf { it.isNotBlank() }
                             ?: "Carelon"
-                        viewModel.startLiveCloudSync(cid, ccode, cname)
+                        viewModel.startLiveCloudSync(cid, ccode, cname, portalRole = "STAFF")
+                        viewModel.updateActiveCloudPortalRole("STAFF")
                     } else {
                         viewModel.stopLiveCloudSync()
                     }
@@ -271,7 +282,7 @@ class WorkLauncherActivity : ComponentActivity() {
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
-                            .background(ObsidianDeep),
+                            .background(Color.Black),
                         contentAlignment = Alignment.Center
                     ) {
                         CircularProgressIndicator()
@@ -368,7 +379,10 @@ class WorkLauncherActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         refreshDpcState()
+        StaffNotificationGuard.refreshStatus(this)
         if (!latestShouldEnforce) return
+
+        StaffNotificationGuard.requestSweep(this)
 
         if (pendingAutoPinOnResume && !dpcState.isLockTaskActive) {
             pendingAutoPinOnResume = false
@@ -386,10 +400,20 @@ class WorkLauncherActivity : ComponentActivity() {
         }
     }
 
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        // If a BYOD staff user pulls down the notification shade while Staff Mode is enforced,
+        // immediately sweep any unauthorized third-party notifications so they cannot tap or reply.
+        if (!hasFocus && latestShouldEnforce) {
+            StaffNotificationGuard.requestSweep(this)
+        }
+    }
+
     private fun refreshDpcState() {
         val updated = KvDevicePolicyController.inspectState(this, latestAllowedApps, latestDutyPolicy)
         if (updated != dpcState) {
             dpcState = updated
         }
+        StaffNotificationGuard.refreshStatus(this)
     }
 }

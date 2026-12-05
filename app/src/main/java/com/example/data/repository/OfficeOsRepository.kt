@@ -63,7 +63,9 @@ class OfficeOsRepository(
     private val excelReportExporter: ExcelReportExporter,
     private val workplaceModeDao: WorkplaceModeDao? = null,
     private val enterpriseDao: com.example.data.local.EnterprisePortalDao? = null,
-    private val cloudSyncRepository: com.example.data.remote.FirestoreCloudSyncRepository? = null
+    private val cloudSyncRepository: com.example.data.remote.FirestoreCloudSyncRepository? = null,
+    private val centralBackupRepository: com.example.data.remote.CentralBackupRepository? = null,
+    private val operationsSyncRepository: com.example.data.remote.CompanyOperationsSyncRepository? = null
 ) {
     private val dateKeyFormat = SimpleDateFormat("yyyy-MM-dd", Locale.US)
     private val bootstrapDone = AtomicBoolean(false)
@@ -73,6 +75,23 @@ class OfficeOsRepository(
     val cloudSyncStatusFlow: kotlinx.coroutines.flow.StateFlow<com.example.data.remote.CloudSyncStatusUiState> =
         cloudSyncRepository?.syncState
             ?: kotlinx.coroutines.flow.MutableStateFlow(com.example.data.remote.CloudSyncStatusUiState())
+    val centralBackupUiStateFlow: kotlinx.coroutines.flow.StateFlow<com.example.data.remote.SuperAdminCentralBackupUiState> =
+        centralBackupRepository?.uiState
+            ?: kotlinx.coroutines.flow.MutableStateFlow(com.example.data.remote.SuperAdminCentralBackupUiState())
+    val companyRequestsFlow: kotlinx.coroutines.flow.StateFlow<List<com.example.data.remote.SyncedStaffRequestRecord>> =
+        operationsSyncRepository?.companyRequests
+            ?: kotlinx.coroutines.flow.MutableStateFlow(emptyList())
+    val latestAdminUpdateFlow: kotlinx.coroutines.flow.StateFlow<com.example.data.remote.LiveAdminUpdateEvent?> =
+        operationsSyncRepository?.latestAdminUpdate
+            ?: kotlinx.coroutines.flow.MutableStateFlow(null)
+    val recentAdminUpdatesFlow: kotlinx.coroutines.flow.StateFlow<List<com.example.data.remote.LiveAdminUpdateEvent>> =
+        operationsSyncRepository?.recentAdminUpdates
+            ?: kotlinx.coroutines.flow.MutableStateFlow(emptyList())
+
+    fun dismissLatestAdminUpdate() {
+        operationsSyncRepository?.dismissLatestAdminUpdate()
+    }
+
     val allEmployeesFlow: Flow<List<EmployeeEntity>> = dao.observeAllEmployees()
     val allSupervisorsFlow: Flow<List<SupervisorDeploymentEntity>> = dao.observeAllSupervisors()
     val allowedWorkAppsFlow: Flow<List<AllowedAppEntity>> = dao.observeAllowedWorkApps()
@@ -84,12 +103,112 @@ class OfficeOsRepository(
     val auditLogsFlow: Flow<List<SecurityAuditEntity>> = dao.observeAuditLogs()
     val pendingSyncCountFlow: Flow<Int> = dao.observePendingSyncCount()
 
-    fun startLiveCloudSync(companyId: String, companyCode: String, companyName: String) {
-        cloudSyncRepository?.startLiveCompanySync(companyId, companyCode, companyName)
+    fun startLiveCloudSync(companyId: String, companyCode: String, companyName: String, portalRole: String? = null) {
+        cloudSyncRepository?.startLiveCompanySync(companyId, companyCode, companyName, portalRole)
     }
 
     fun stopLiveCloudSync() {
+        centralBackupRepository?.stopSuperAdminMonitoring()
         cloudSyncRepository?.stopLiveSync()
+    }
+
+    fun updateActiveCloudPortalRole(portalRole: String) {
+        cloudSyncRepository?.updateActivePortalRole(portalRole)
+    }
+
+    suspend fun startSuperAdminBackupMonitoring() = withContext(Dispatchers.IO) {
+        val companies = enterpriseDao?.getCompaniesSnapshot().orEmpty()
+        centralBackupRepository?.startSuperAdminMonitoring(companies)
+    }
+
+    fun stopSuperAdminBackupMonitoring() {
+        centralBackupRepository?.stopSuperAdminMonitoring()
+    }
+
+    suspend fun backupCompanyNow(company: com.example.data.local.CompanyEntity): Result<com.example.data.remote.CentralBackupSnapshotItem> {
+        val repo = centralBackupRepository
+            ?: return Result.failure(IllegalStateException("Centralized backup service not initialized."))
+        return repo.createVerifiedCompanyBackup(company, triggerType = "MANUAL")
+    }
+
+    suspend fun backupAllCompaniesNow(): Result<Int> = withContext(Dispatchers.IO) {
+        val repo = centralBackupRepository
+            ?: return@withContext Result.failure(IllegalStateException("Centralized backup service not initialized."))
+        val companies = enterpriseDao?.getCompaniesSnapshot().orEmpty()
+        repo.backupAllCompanies(companies, triggerType = "MANUAL")
+    }
+
+    suspend fun verifyBackupIntegrity(backup: com.example.data.remote.CentralBackupSnapshotItem): Result<Boolean> {
+        val repo = centralBackupRepository
+            ?: return Result.failure(IllegalStateException("Centralized backup service not initialized."))
+        return repo.verifyBackupIntegrity(backup)
+    }
+
+    suspend fun restoreVerifiedBackup(
+        backup: com.example.data.remote.CentralBackupSnapshotItem,
+        actorCode: String,
+    ): Result<String> {
+        val repo = centralBackupRepository
+            ?: return Result.failure(IllegalStateException("Centralized backup service not initialized."))
+        return repo.restoreVerifiedBackup(backup, actorCode)
+    }
+
+    suspend fun updateAutoBackupSchedule(
+        enabled: Boolean,
+        intervalHours: Int,
+        retentionCount: Int,
+    ): Result<String> {
+        val repo = centralBackupRepository
+            ?: return Result.failure(IllegalStateException("Centralized backup service not initialized."))
+        return repo.updateAutoBackupSchedule(enabled, intervalHours, retentionCount)
+    }
+
+    suspend fun resolveFailedSyncAudit(auditId: String): Result<Unit> {
+        val repo = centralBackupRepository
+            ?: return Result.failure(IllegalStateException("Centralized backup service not initialized."))
+        return repo.resolveFailedSyncAudit(auditId)
+    }
+
+    suspend fun retryFailedSyncAudit(audit: com.example.data.remote.SystemSyncAuditItem): Result<String> =
+        withContext(Dispatchers.IO) {
+            val repo = centralBackupRepository
+                ?: return@withContext Result.failure(IllegalStateException("Centralized backup service not initialized."))
+            val company = enterpriseDao?.findCompanyById(audit.companyId)
+            repo.retryFailedSyncAudit(audit, company)
+        }
+
+    suspend fun setCompanyMemberSyncRole(
+        companyId: String,
+        memberUid: String,
+        companyCode: String,
+        syncRole: String,
+    ): Result<Unit> {
+        val cloud = cloudSyncRepository
+            ?: return Result.failure(IllegalStateException("Cloud sync service not initialized."))
+        return cloud.setCompanyMemberSyncRole(companyId, memberUid, companyCode, syncRole)
+    }
+
+    suspend fun changeSuperAdminBackupEmail(
+        superAdminEmployeeId: String,
+        currentEmailInput: String,
+        currentPasswordInput: String,
+        newEmailInput: String,
+        confirmNewEmailInput: String,
+    ): Result<String> = withContext(Dispatchers.IO) {
+        val repo = centralBackupRepository
+            ?: return@withContext Result.failure(IllegalStateException("Centralized backup service not initialized."))
+        repo.changeSuperAdminEmail(
+            currentEmailInput = currentEmailInput,
+            currentPasswordInput = currentPasswordInput,
+            newEmailInput = newEmailInput,
+            confirmNewEmailInput = confirmNewEmailInput,
+            verifySuperAdminPassword = { candidatePassword ->
+                val emp = dao.findEmployeeById(superAdminEmployeeId)
+                emp != null &&
+                    (emp.isSuperAdmin || emp.employeeCode.equals("admin", ignoreCase = true)) &&
+                    secureVault.verifyPasswordHash(candidatePassword, emp.passwordHash)
+            }
+        )
     }
 
     fun isCloudSyncConnected(): Boolean = cloudSyncRepository?.isCloudAuthenticated() == true
@@ -116,14 +235,17 @@ class OfficeOsRepository(
 
     private suspend fun resolveCompanySyncTarget(companyIdOverride: String? = null): Triple<String, String, String> {
         val prefs = secureVault.getSnapshot()
-        val cid = companyIdOverride?.takeIf { it.isNotBlank() }
+        val rawCid = companyIdOverride?.takeIf { it.isNotBlank() }
             ?: prefs.verifiedCompanyId?.takeIf { it.isNotBlank() }
             ?: "comp-carelon"
-        val companyRow = enterpriseDao?.findCompanyById(cid)
+        val companyRow = enterpriseDao?.findCompanyById(rawCid)
         val ccode = companyRow?.companyCode?.takeIf { it.isNotBlank() }
+            ?: cloudSyncRepository?.resolvedCloudCompanyCode()?.takeIf { it.isNotBlank() }
             ?: prefs.verifiedCompanyCode?.takeIf { it.isNotBlank() }
             ?: "CARELONDTSS"
+        val cid = cloudSyncRepository?.resolveAuthoritativeCompanyId(rawCid, ccode) ?: rawCid
         val cname = companyRow?.name?.takeIf { it.isNotBlank() }
+            ?: cloudSyncRepository?.resolvedCloudCompanyName()?.takeIf { it.isNotBlank() }
             ?: prefs.verifiedCompanyName?.takeIf { it.isNotBlank() }
             ?: "Carelon"
         return Triple(cid, ccode, cname)
@@ -131,23 +253,42 @@ class OfficeOsRepository(
 
     private suspend fun publishSupervisorsToCloudIfConnected(companyId: String, actorCode: String): Boolean {
         val cloud = cloudSyncRepository ?: return false
-        if (!cloud.isCloudAuthenticated()) return false
+        if (!cloud.isCloudAuthenticated()) {
+            cloud.queuePendingTopic(com.example.data.remote.PendingSyncTopic.SUPERVISORS, actorCode)
+            return false
+        }
         val (cid, ccode, cname) = resolveCompanySyncTarget(companyId)
         return cloud.publishSupervisorsForCompany(cid, ccode, cname, actorCode).isSuccess
     }
 
     private suspend fun publishGeofenceToCloudIfConnected(site: GeofenceSiteEntity, actorCode: String): Boolean {
         val cloud = cloudSyncRepository ?: return false
-        if (!cloud.isCloudAuthenticated()) return false
+        if (!cloud.isCloudAuthenticated()) {
+            cloud.queuePendingTopic(com.example.data.remote.PendingSyncTopic.GEOFENCE, actorCode)
+            return false
+        }
         val (cid, ccode, cname) = resolveCompanySyncTarget(site.companyId)
         return cloud.publishGeofenceForCompany(site.copy(companyId = cid), ccode, cname, actorCode).isSuccess
     }
 
     private suspend fun publishDirectoryToCloudIfConnected(companyId: String, actorCode: String): Boolean {
         val cloud = cloudSyncRepository ?: return false
-        if (!cloud.isCloudAuthenticated()) return false
+        if (!cloud.isCloudAuthenticated()) {
+            cloud.queuePendingTopic(com.example.data.remote.PendingSyncTopic.DIRECTORY, actorCode)
+            return false
+        }
         val (cid, ccode, cname) = resolveCompanySyncTarget(companyId)
         return cloud.publishDirectoryForCompany(cid, ccode, cname, actorCode).isSuccess
+    }
+
+    private suspend fun publishAttendanceToCloudIfConnected(companyId: String, actorCode: String): Boolean {
+        val cloud = cloudSyncRepository ?: return false
+        if (!cloud.isCloudAuthenticated()) {
+            cloud.queuePendingTopic(com.example.data.remote.PendingSyncTopic.ATTENDANCE, actorCode)
+            return false
+        }
+        val (cid, ccode, cname) = resolveCompanySyncTarget(companyId)
+        return cloud.publishAttendanceForCompany(cid, ccode, cname, actorCode).isSuccess
     }
 
     fun observeActiveSession(employeeId: String): Flow<AttendanceSessionEntity?> =
@@ -1290,6 +1431,7 @@ class OfficeOsRepository(
                     severity = "INFO"
                 )
             )
+            publishAttendanceToCloudIfConnected(resolvedCompanyId, employee.employeeCode)
             SyncScheduler.triggerImmediateSync(context)
             Result.success(session)
         }
@@ -1318,6 +1460,7 @@ class OfficeOsRepository(
                 )
             }
             dao.updateAttendance(updated)
+            publishAttendanceToCloudIfConnected(updated.companyId.ifBlank { employee.companyId }, employee.employeeCode)
             SyncScheduler.triggerImmediateSync(context)
             Result.success(updated)
         }
@@ -1350,6 +1493,7 @@ class OfficeOsRepository(
                     severity = "INFO"
                 )
             )
+            publishAttendanceToCloudIfConnected(closed.companyId.ifBlank { employee.companyId }, employee.employeeCode)
             SyncScheduler.triggerImmediateSync(context)
             Result.success(closed)
         }
@@ -1488,6 +1632,7 @@ class OfficeOsRepository(
             dao.setAllowedWorkAppEnabled(app.id, enabled)
             val updatedList = dao.observeAllowedWorkApps().firstOrNull().orEmpty()
             com.example.device.KvDevicePolicyController.syncLockTaskAllowlist(context, updatedList)
+            operationsSyncRepository?.publishDutyPolicy(actorCode = adminCode)
             dao.insertAuditLog(
                 SecurityAuditEntity(
                     actorCode = adminCode,
@@ -1530,6 +1675,7 @@ class OfficeOsRepository(
         dao.upsertAllowedWorkApp(entity)
         val updatedList = dao.observeAllowedWorkApps().firstOrNull().orEmpty()
         com.example.device.KvDevicePolicyController.syncLockTaskAllowlist(context, updatedList)
+        operationsSyncRepository?.publishDutyPolicy(actorCode = adminCode)
         dao.insertAuditLog(
             SecurityAuditEntity(
                 actorCode = adminCode,
@@ -1545,6 +1691,7 @@ class OfficeOsRepository(
         dao.deleteAllowedWorkAppById(app.id)
         val updatedList = dao.observeAllowedWorkApps().firstOrNull().orEmpty()
         com.example.device.KvDevicePolicyController.syncLockTaskAllowlist(context, updatedList)
+        operationsSyncRepository?.publishDutyPolicy(actorCode = adminCode)
         dao.insertAuditLog(
             SecurityAuditEntity(
                 actorCode = adminCode,
@@ -1552,6 +1699,85 @@ class OfficeOsRepository(
                 detail = "Removed '${app.displayName}' (${app.appKey}) from authorized launcher apps.",
                 severity = "WARN"
             )
+        )
+    }
+
+    suspend fun submitStaffOperationalRequest(
+        employee: EmployeeEntity,
+        requestType: String,
+        title: String,
+        reason: String,
+        shiftId: String = "",
+        floorName: String = employee.assignedFloorName,
+        category: String = "",
+        priority: String = "HIGH"
+    ): Result<com.example.data.remote.SyncedStaffRequestRecord> = withContext(Dispatchers.IO) {
+        val ops = operationsSyncRepository
+            ?: return@withContext Result.failure(IllegalStateException("Cloud sync is not initialized on this device."))
+        val activeShiftId = shiftId.ifBlank { dao.getActiveSession(employee.id)?.id.orEmpty() }
+        val result = ops.submitStaffRequest(
+            employee = employee,
+            requestType = requestType,
+            title = title,
+            reason = reason,
+            shiftId = activeShiftId,
+            floorName = floorName.ifBlank { employee.assignedFloorName },
+            category = category,
+            priority = priority
+        )
+        if (result.isSuccess) {
+            dao.insertAuditLog(
+                SecurityAuditEntity(
+                    actorCode = employee.employeeCode,
+                    action = "STAFF_REQUEST_SUBMITTED",
+                    detail = "Submitted $requestType request (${result.getOrNull()?.ticketCode}): ${reason.trim().take(120)}",
+                    severity = "INFO"
+                )
+            )
+        }
+        result
+    }
+
+    suspend fun decideStaffOperationalRequest(
+        approver: EmployeeEntity,
+        requestId: String,
+        newStatus: String,
+        remarks: String
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        val ops = operationsSyncRepository
+            ?: return@withContext Result.failure(IllegalStateException("Cloud sync is not initialized on this device."))
+        val result = ops.decideStaffRequest(
+            approver = approver,
+            requestId = requestId,
+            newStatus = newStatus,
+            remarks = remarks
+        )
+        if (result.isSuccess) {
+            dao.insertAuditLog(
+                SecurityAuditEntity(
+                    actorCode = approver.employeeCode,
+                    action = "STAFF_REQUEST_DECIDED",
+                    detail = "${approver.employeeCode} marked request $requestId as $newStatus. ${remarks.trim().take(120)}",
+                    severity = if (newStatus == com.example.data.remote.StaffRequestStatus.APPROVED) "HIGH" else "INFO"
+                )
+            )
+        }
+        result
+    }
+
+    suspend fun cancelOrReplyOwnOperationalRequest(
+        staff: EmployeeEntity,
+        requestId: String,
+        newStatus: String,
+        updatedReason: String
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        val ops = operationsSyncRepository
+            ?: return@withContext Result.failure(IllegalStateException("Cloud sync is not initialized on this device."))
+        ops.cancelOrReplyOwnRequest(
+            staff = staff,
+            requestId = requestId,
+            newStatus = newStatus,
+            updatedReason = updatedReason
         )
     }
 

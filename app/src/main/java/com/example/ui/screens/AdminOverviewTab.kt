@@ -28,6 +28,7 @@ import androidx.compose.material.icons.outlined.BatteryChargingFull
 import androidx.compose.material.icons.outlined.Business
 import androidx.compose.material.icons.outlined.CalendarMonth
 import androidx.compose.material.icons.outlined.Celebration
+import androidx.compose.material.icons.outlined.Backup
 import androidx.compose.material.icons.outlined.CleaningServices
 import androidx.compose.material.icons.outlined.DeveloperMode
 import androidx.compose.material.icons.outlined.DirectionsWalk
@@ -152,6 +153,7 @@ fun AdminOverviewTab(
     activeBatteryAlertCount: Int = 0,
     onOpenCompanyManagement: () -> Unit = {},
     onOpenAdminAccountsManagement: () -> Unit = {},
+    onOpenCentralBackup: () -> Unit = {},
     onOpenBatteryMonitoring: () -> Unit = {},
     onOpenDutyDeviceManagement: () -> Unit = {},
     onNavigateTab: (String) -> Unit,
@@ -623,6 +625,20 @@ fun AdminOverviewTab(
                             testTag = "quick_action_admin_accounts",
                             modifier = Modifier.weight(1f),
                             onClick = onOpenAdminAccountsManagement
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        AdminQuickTile(
+                            title = "Central Backup & Sync",
+                            subtitle = "Cloud backup, recovery & devices",
+                            icon = Icons.Outlined.Backup,
+                            accent = EmeraldLive,
+                            testTag = "quick_action_central_backup",
+                            modifier = Modifier.weight(1f),
+                            onClick = onOpenCentralBackup
                         )
                     }
                 }

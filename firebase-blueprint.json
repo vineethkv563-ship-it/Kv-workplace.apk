@@ -41,6 +41,249 @@
         "updatedAt"
       ]
     },
+    "SuperAdminBackupConfig": {
+      "title": "SuperAdminBackupConfig",
+      "description": "Exclusive Super Admin centralized cloud backup configuration and email identity authority.",
+      "type": "object",
+      "properties": {
+        "primarySuperAdminEmail": {
+          "type": "string",
+          "description": "Authorized Super Admin email controlling centralized backup and recovery."
+        },
+        "backupEnabled": {
+          "type": "boolean",
+          "description": "Whether automated periodic centralized cloud backups are enabled."
+        },
+        "autoBackupIntervalHours": {
+          "type": "integer",
+          "description": "Scheduled automatic backup cadence in hours (1 to 168)."
+        },
+        "retentionCount": {
+          "type": "integer",
+          "description": "Number of verified backup snapshots retained (1 to 50)."
+        },
+        "lastBackupAtMillis": {
+          "type": "integer",
+          "description": "Epoch milliseconds of the last successful centralized backup."
+        },
+        "lastBackupStatus": {
+          "type": "string",
+          "enum": ["IDLE", "RUNNING", "SUCCESS", "FAILED"],
+          "description": "Outcome of the latest backup run."
+        },
+        "lastBackupId": {
+          "type": "string",
+          "description": "Document ID of the most recent verified backup snapshot."
+        },
+        "lastSyncAtMillis": {
+          "type": "integer",
+          "description": "Epoch milliseconds of the latest global cloud synchronization."
+        },
+        "updatedByUid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the Super Admin who updated the config."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp (FieldValue.serverTimestamp()) when initialized."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp (FieldValue.serverTimestamp()) when updated."
+        }
+      },
+      "required": [
+        "primarySuperAdminEmail",
+        "backupEnabled",
+        "autoBackupIntervalHours",
+        "retentionCount",
+        "lastBackupAtMillis",
+        "lastBackupStatus",
+        "lastBackupId",
+        "lastSyncAtMillis",
+        "updatedByUid",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CentralBackupSnapshot": {
+      "title": "CentralBackupSnapshot",
+      "description": "SHA-256 verified centralized backup snapshot for a company database, accessible strictly to Super Admin.",
+      "type": "object",
+      "properties": {
+        "companyId": {
+          "type": "string",
+          "description": "Target company workspace ID."
+        },
+        "companyCode": {
+          "type": "string",
+          "description": "Normalized company access code."
+        },
+        "companyName": {
+          "type": "string",
+          "description": "Company display name."
+        },
+        "triggerType": {
+          "type": "string",
+          "enum": ["MANUAL", "SCHEDULED", "PRE_RESTORE"],
+          "description": "How this backup snapshot was initiated."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["VERIFIED", "FAILED", "RESTORED"],
+          "description": "Backup verification and lifecycle status."
+        },
+        "checksumSha256": {
+          "type": "string",
+          "description": "SHA-256 digest covering snapshot payload for data integrity verification."
+        },
+        "supervisorCount": {
+          "type": "integer",
+          "description": "Count of supervisor records included in the snapshot."
+        },
+        "shiftMobileCount": {
+          "type": "integer",
+          "description": "Count of shift mobile records included in the snapshot."
+        },
+        "staffCount": {
+          "type": "integer",
+          "description": "Count of staff directory records included in the snapshot."
+        },
+        "attendanceCount": {
+          "type": "integer",
+          "description": "Count of attendance records included in the snapshot."
+        },
+        "supervisorsPayload": {
+          "type": "array",
+          "description": "Bounded list (max 100) of backed-up supervisor and shift mobile maps."
+        },
+        "directoryPayload": {
+          "type": "array",
+          "description": "Bounded list (max 250) of backed-up staff operational maps."
+        },
+        "attendancePayload": {
+          "type": "array",
+          "description": "Bounded list (max 150) of backed-up attendance session maps."
+        },
+        "themePayload": {
+          "type": "object",
+          "description": "Backed-up company-isolated Duty/Festival mode and theme map."
+        },
+        "geofencePayload": {
+          "type": "object",
+          "description": "Backed-up company campus geofence map."
+        },
+        "superAdminEmail": {
+          "type": "string",
+          "description": "Authorized Super Admin email that owns this backup record."
+        },
+        "createdByUid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the Super Admin who triggered the backup."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp (FieldValue.serverTimestamp()) when created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp (FieldValue.serverTimestamp()) when updated."
+        }
+      },
+      "required": [
+        "companyId",
+        "companyCode",
+        "companyName",
+        "triggerType",
+        "status",
+        "checksumSha256",
+        "supervisorCount",
+        "shiftMobileCount",
+        "staffCount",
+        "attendanceCount",
+        "supervisorsPayload",
+        "directoryPayload",
+        "attendancePayload",
+        "themePayload",
+        "geofencePayload",
+        "superAdminEmail",
+        "createdByUid",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "SystemSyncAuditRecord": {
+      "title": "SystemSyncAuditRecord",
+      "description": "Super Admin-only audit log and failed synchronization monitor record.",
+      "type": "object",
+      "properties": {
+        "companyId": {
+          "type": "string",
+          "description": "Associated company workspace ID."
+        },
+        "companyName": {
+          "type": "string",
+          "description": "Associated company name."
+        },
+        "eventType": {
+          "type": "string",
+          "enum": ["BACKUP_CREATED", "BACKUP_RESTORED", "INTEGRITY_VERIFIED", "SYNC_FAILED", "SYNC_RETRIED", "SUPER_ADMIN_EMAIL_CHANGED", "SCHEDULE_UPDATED"],
+          "description": "Audited system operation category."
+        },
+        "severity": {
+          "type": "string",
+          "enum": ["INFO", "WARNING", "ERROR"],
+          "description": "Event severity."
+        },
+        "resolved": {
+          "type": "boolean",
+          "description": "Whether a failed sync record has been resolved."
+        },
+        "deviceId": {
+          "type": "string",
+          "description": "Originating device identifier."
+        },
+        "summary": {
+          "type": "string",
+          "description": "Human-readable description of the backup or sync event."
+        },
+        "superAdminEmail": {
+          "type": "string",
+          "description": "Authorized Super Admin email owning this audit entry."
+        },
+        "actorUid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the actor recording this entry."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp (FieldValue.serverTimestamp()) when recorded."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp (FieldValue.serverTimestamp()) when updated."
+        }
+      },
+      "required": [
+        "companyId",
+        "companyName",
+        "eventType",
+        "severity",
+        "resolved",
+        "deviceId",
+        "summary",
+        "superAdminEmail",
+        "actorUid",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
     "CompanyCodeLookup": {
       "title": "CompanyCodeLookup",
       "description": "Zero-PII mapping from normalized uppercase company code to company workspace ID.",
@@ -85,7 +328,7 @@
     },
     "CompanyWorkspace": {
       "title": "CompanyWorkspace",
-      "description": "Centralized company tenant workspace coordinating cross-phone synchronization.",
+      "description": "Centralized company tenant workspace coordinating cross-phone synchronization across all authorized roles.",
       "type": "object",
       "properties": {
         "companyCode": {
@@ -104,6 +347,14 @@
         "ownerUid": {
           "type": "string",
           "description": "Firebase Auth UID of the workspace creator/owner."
+        },
+        "adminRoleProof": {
+          "type": "string",
+          "description": "Company-scoped verification digest enabling authenticated Company Admins on any Google account to sync Admin changes."
+        },
+        "supervisorRoleProof": {
+          "type": "string",
+          "description": "Company-scoped verification digest enabling authenticated Supervisors on any Google account to sync Supervisor updates."
         },
         "createdAt": {
           "type": "string",
@@ -127,7 +378,7 @@
     },
     "CompanyMember": {
       "title": "CompanyMember",
-      "description": "Verified company membership proven via matching company code.",
+      "description": "Verified company membership proven via matching company code and role proof.",
       "type": "object",
       "properties": {
         "userId": {
@@ -144,8 +395,12 @@
         },
         "syncRole": {
           "type": "string",
-          "enum": ["MEMBER", "ADMIN"],
+          "enum": ["MEMBER", "SUPERVISOR", "ADMIN"],
           "description": "Synchronization permission tier within the company."
+        },
+        "roleProof": {
+          "type": "string",
+          "description": "Optional role verification digest validated server-side against the parent company workspace."
         },
         "createdAt": {
           "type": "string",
@@ -167,256 +422,322 @@
         "updatedAt"
       ]
     },
+    "DeviceSyncStatus": {
+      "title": "DeviceSyncStatus",
+      "description": "Per-device synchronization telemetry visible to the owning device and Super Admin monitor.",
+      "type": "object",
+      "properties": {
+        "deviceId": { "type": "string" },
+        "userId": { "type": "string" },
+        "companyId": { "type": "string" },
+        "companyCode": { "type": "string" },
+        "portalRole": { "type": "string", "enum": ["STAFF", "SUPERVISOR", "ADMIN", "SUPER_ADMIN", "PRE_LOGIN"] },
+        "deviceModel": { "type": "string" },
+        "syncState": { "type": "string", "enum": ["SYNCED", "SYNCING", "PENDING", "OFFLINE", "FAILED"] },
+        "pendingCount": { "type": "integer" },
+        "lastSyncedAtMillis": { "type": "integer" },
+        "lastError": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["deviceId", "userId", "companyId", "companyCode", "portalRole", "deviceModel", "syncState", "pendingCount", "lastSyncedAtMillis", "lastError", "createdAt", "updatedAt"]
+    },
     "SupervisorSyncState": {
       "title": "SupervisorSyncState",
       "description": "Authoritative real-time list of on-duty supervisor details and shift mobile numbers for a company.",
       "type": "object",
       "properties": {
-        "companyId": {
-          "type": "string",
-          "description": "Parent company ID."
-        },
-        "records": {
-          "type": "array",
-          "description": "Bounded list (max 100) of supervisor and shift mobile deployment maps."
-        },
-        "revision": {
-          "type": "integer",
-          "description": "Monotonically increasing sync revision number."
-        },
-        "updatedByCode": {
-          "type": "string",
-          "description": "Employee/Admin code of the actor who saved the change."
-        },
-        "updatedByUid": {
-          "type": "string",
-          "description": "Firebase Auth UID of the actor who published the change."
-        },
-        "createdAt": {
-          "type": "string",
-          "format": "date-time",
-          "description": "Server timestamp (FieldValue.serverTimestamp()) when initialized."
-        },
-        "updatedAt": {
-          "type": "string",
-          "format": "date-time",
-          "description": "Server timestamp (FieldValue.serverTimestamp()) of latest mutation."
-        }
+        "companyId": { "type": "string" },
+        "records": { "type": "array" },
+        "revision": { "type": "integer" },
+        "updatedByCode": { "type": "string" },
+        "updatedByUid": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
       },
-      "required": [
-        "companyId",
-        "records",
-        "revision",
-        "updatedByCode",
-        "updatedByUid",
-        "createdAt",
-        "updatedAt"
-      ]
+      "required": ["companyId", "records", "revision", "updatedByCode", "updatedByUid", "createdAt", "updatedAt"]
     },
     "WorkplaceThemeSyncState": {
       "title": "WorkplaceThemeSyncState",
       "description": "Company-isolated Duty/Festival Mode and Festival Theme synchronization state.",
       "type": "object",
       "properties": {
-        "companyId": {
-          "type": "string",
-          "description": "Parent company ID."
-        },
-        "companyName": {
-          "type": "string",
-          "description": "Company display name."
-        },
-        "activeMode": {
-          "type": "string",
-          "enum": ["DUTY", "FESTIVAL"],
-          "description": "Active workplace mode."
-        },
-        "supervisorDutyPhotoAccess": {
-          "type": "boolean",
-          "description": "Whether supervisors are permitted to view Duty Photos."
-        },
-        "festivalEventTitle": {
-          "type": "string",
-          "description": "Optional festival banner title."
-        },
-        "festivalThemeKey": {
-          "type": "string",
-          "description": "Company festival theme preset key."
-        },
-        "updatedByCode": {
-          "type": "string",
-          "description": "Actor employee/admin code."
-        },
-        "updatedByName": {
-          "type": "string",
-          "description": "Actor full name."
-        },
-        "updatedByUid": {
-          "type": "string",
-          "description": "Firebase Auth UID of publishing actor."
-        },
-        "createdAt": {
-          "type": "string",
-          "format": "date-time",
-          "description": "Server timestamp (FieldValue.serverTimestamp()) when initialized."
-        },
-        "updatedAt": {
-          "type": "string",
-          "format": "date-time",
-          "description": "Server timestamp (FieldValue.serverTimestamp()) of latest update."
-        }
+        "companyId": { "type": "string" },
+        "companyName": { "type": "string" },
+        "activeMode": { "type": "string", "enum": ["DUTY", "FESTIVAL"] },
+        "supervisorDutyPhotoAccess": { "type": "boolean" },
+        "festivalEventTitle": { "type": "string" },
+        "festivalThemeKey": { "type": "string" },
+        "updatedByCode": { "type": "string" },
+        "updatedByName": { "type": "string" },
+        "updatedByUid": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
       },
-      "required": [
-        "companyId",
-        "companyName",
-        "activeMode",
-        "supervisorDutyPhotoAccess",
-        "festivalEventTitle",
-        "festivalThemeKey",
-        "updatedByCode",
-        "updatedByName",
-        "updatedByUid",
-        "createdAt",
-        "updatedAt"
-      ]
+      "required": ["companyId", "companyName", "activeMode", "supervisorDutyPhotoAccess", "festivalEventTitle", "festivalThemeKey", "updatedByCode", "updatedByName", "updatedByUid", "createdAt", "updatedAt"]
     },
     "GeofenceSyncState": {
       "title": "GeofenceSyncState",
       "description": "Company-scoped campus geofence configuration synchronized across devices.",
       "type": "object",
       "properties": {
-        "companyId": {
-          "type": "string",
-          "description": "Parent company ID."
-        },
-        "siteId": {
-          "type": "string",
-          "description": "Geofence site identifier."
-        },
-        "name": {
-          "type": "string",
-          "description": "Campus perimeter display name."
-        },
-        "address": {
-          "type": "string",
-          "description": "Campus address or description."
-        },
-        "latitude": {
-          "type": "number",
-          "description": "WGS84 latitude (-90 to 90)."
-        },
-        "longitude": {
-          "type": "number",
-          "description": "WGS84 longitude (-180 to 180)."
-        },
-        "radiusMeters": {
-          "type": "number",
-          "description": "Allowed geofence radius in meters (20 to 25000)."
-        },
-        "active": {
-          "type": "boolean",
-          "description": "Whether the geofence perimeter is active."
-        },
-        "maxAccuracyMeters": {
-          "type": "number",
-          "description": "Maximum allowed GPS accuracy error in meters."
-        },
-        "blockMockLocations": {
-          "type": "boolean",
-          "description": "Reject mock GPS providers."
-        },
-        "enforceOnShiftLogin": {
-          "type": "boolean",
-          "description": "Require inside-campus check on shift login."
-        },
-        "updatedByCode": {
-          "type": "string",
-          "description": "Actor employee/admin code."
-        },
-        "updatedByUid": {
-          "type": "string",
-          "description": "Firebase Auth UID of publishing actor."
-        },
-        "createdAt": {
-          "type": "string",
-          "format": "date-time",
-          "description": "Server timestamp (FieldValue.serverTimestamp()) when created."
-        },
-        "updatedAt": {
-          "type": "string",
-          "format": "date-time",
-          "description": "Server timestamp (FieldValue.serverTimestamp()) when updated."
-        }
+        "companyId": { "type": "string" },
+        "siteId": { "type": "string" },
+        "name": { "type": "string" },
+        "address": { "type": "string" },
+        "latitude": { "type": "number" },
+        "longitude": { "type": "number" },
+        "radiusMeters": { "type": "number" },
+        "active": { "type": "boolean" },
+        "maxAccuracyMeters": { "type": "number" },
+        "blockMockLocations": { "type": "boolean" },
+        "enforceOnShiftLogin": { "type": "boolean" },
+        "updatedByCode": { "type": "string" },
+        "updatedByUid": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
       },
-      "required": [
-        "companyId",
-        "siteId",
-        "name",
-        "address",
-        "latitude",
-        "longitude",
-        "radiusMeters",
-        "active",
-        "maxAccuracyMeters",
-        "blockMockLocations",
-        "enforceOnShiftLogin",
-        "updatedByCode",
-        "updatedByUid",
-        "createdAt",
-        "updatedAt"
-      ]
+      "required": ["companyId", "siteId", "name", "address", "latitude", "longitude", "radiusMeters", "active", "maxAccuracyMeters", "blockMockLocations", "enforceOnShiftLogin", "updatedByCode", "updatedByUid", "createdAt", "updatedAt"]
     },
     "DirectorySyncState": {
       "title": "DirectorySyncState",
       "description": "Company staff and supervisor operational roster metadata synced across devices.",
       "type": "object",
       "properties": {
-        "companyId": {
-          "type": "string",
-          "description": "Parent company ID."
-        },
-        "records": {
-          "type": "array",
-          "description": "Bounded list (max 250) of non-secret employee shift and floor assignment maps."
-        },
-        "revision": {
-          "type": "integer",
-          "description": "Monotonically increasing sync revision number."
-        },
-        "updatedByCode": {
-          "type": "string",
-          "description": "Actor employee/admin code."
-        },
-        "updatedByUid": {
-          "type": "string",
-          "description": "Firebase Auth UID of publishing actor."
-        },
-        "createdAt": {
-          "type": "string",
-          "format": "date-time",
-          "description": "Server timestamp (FieldValue.serverTimestamp()) when initialized."
-        },
-        "updatedAt": {
-          "type": "string",
-          "format": "date-time",
-          "description": "Server timestamp (FieldValue.serverTimestamp()) when updated."
-        }
+        "companyId": { "type": "string" },
+        "records": { "type": "array" },
+        "revision": { "type": "integer" },
+        "updatedByCode": { "type": "string" },
+        "updatedByUid": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
       },
-      "required": [
-        "companyId",
-        "records",
-        "revision",
-        "updatedByCode",
-        "updatedByUid",
-        "createdAt",
-        "updatedAt"
-      ]
+      "required": ["companyId", "records", "revision", "updatedByCode", "updatedByUid", "createdAt", "updatedAt"]
+    },
+    "AttendanceSyncState": {
+      "title": "AttendanceSyncState",
+      "description": "Centralized company attendance and shift punch updates synced across all company devices.",
+      "type": "object",
+      "properties": {
+        "companyId": { "type": "string" },
+        "records": { "type": "array" },
+        "revision": { "type": "integer" },
+        "updatedByCode": { "type": "string" },
+        "updatedByUid": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["companyId", "records", "revision", "updatedByCode", "updatedByUid", "createdAt", "updatedAt"]
+    },
+    "DutyPolicySyncState": {
+      "title": "DutyPolicySyncState",
+      "description": "Company duty phone restriction policy, allowed work apps, and movement monitoring settings.",
+      "type": "object",
+      "properties": {
+        "companyId": { "type": "string" },
+        "policyPayload": { "type": "object" },
+        "allowedAppsPayload": { "type": "array" },
+        "movementSettingsPayload": { "type": "object" },
+        "revision": { "type": "integer" },
+        "updatedByCode": { "type": "string" },
+        "updatedByUid": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["companyId", "policyPayload", "allowedAppsPayload", "movementSettingsPayload", "revision", "updatedByCode", "updatedByUid", "createdAt", "updatedAt"]
+    },
+    "OrgStructureSyncState": {
+      "title": "OrgStructureSyncState",
+      "description": "Company buildings, floors, master dropdown options, shift configs, QR zones, and complaint categories.",
+      "type": "object",
+      "properties": {
+        "companyId": { "type": "string" },
+        "buildings": { "type": "array" },
+        "orgFloors": { "type": "array" },
+        "dynamicFloors": { "type": "array" },
+        "masterOptions": { "type": "array" },
+        "shiftConfigs": { "type": "array" },
+        "zones": { "type": "array" },
+        "categories": { "type": "array" },
+        "revision": { "type": "integer" },
+        "updatedByCode": { "type": "string" },
+        "updatedByUid": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["companyId", "buildings", "orgFloors", "dynamicFloors", "masterOptions", "shiftConfigs", "zones", "categories", "revision", "updatedByCode", "updatedByUid", "createdAt", "updatedAt"]
+    },
+    "WeeklyRostersSyncState": {
+      "title": "WeeklyRostersSyncState",
+      "description": "Company weekly office duty rosters, entries, and daily shift roster overrides.",
+      "type": "object",
+      "properties": {
+        "companyId": { "type": "string" },
+        "weeklyRosters": { "type": "array" },
+        "weeklyEntries": { "type": "array" },
+        "dailyRosters": { "type": "array" },
+        "revision": { "type": "integer" },
+        "updatedByCode": { "type": "string" },
+        "updatedByUid": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["companyId", "weeklyRosters", "weeklyEntries", "dailyRosters", "revision", "updatedByCode", "updatedByUid", "createdAt", "updatedAt"]
+    },
+    "FloorDeploymentsSyncState": {
+      "title": "FloorDeploymentsSyncState",
+      "description": "Company floor staff assignments and location QR scan logs.",
+      "type": "object",
+      "properties": {
+        "companyId": { "type": "string" },
+        "assignments": { "type": "array" },
+        "qrScans": { "type": "array" },
+        "revision": { "type": "integer" },
+        "updatedByCode": { "type": "string" },
+        "updatedByUid": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["companyId", "assignments", "qrScans", "revision", "updatedByCode", "updatedByUid", "createdAt", "updatedAt"]
+    },
+    "CloudPhotoMedia": {
+      "title": "CloudPhotoMedia",
+      "description": "Secure company-isolated cloud image storage for real staff duty, inspection, and before/after cleaning photos.",
+      "type": "object",
+      "properties": {
+        "mediaId": { "type": "string" },
+        "companyId": { "type": "string" },
+        "category": { "type": "string", "enum": ["DUTY_PHOTO", "COMPLAINT_BEFORE", "COMPLAINT_AFTER", "INSPECTION_PHOTO"] },
+        "mimeType": { "type": "string", "enum": ["image/jpeg", "image/png", "image/webp"] },
+        "imageBase64": { "type": "string" },
+        "sizeBytes": { "type": "integer" },
+        "employeeCode": { "type": "string" },
+        "employeeName": { "type": "string" },
+        "floorName": { "type": "string" },
+        "uploadedByUid": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["mediaId", "companyId", "category", "mimeType", "imageBase64", "sizeBytes", "employeeCode", "employeeName", "floorName", "uploadedByUid", "createdAt", "updatedAt"]
+    },
+    "DutyPhotoRecord": {
+      "title": "DutyPhotoRecord",
+      "description": "Real-time synchronized staff duty/inspection photo record linked to CloudPhotoMedia.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "companyId": { "type": "string" },
+        "companyName": { "type": "string" },
+        "employeeId": { "type": "string" },
+        "employeeCode": { "type": "string" },
+        "employeeName": { "type": "string" },
+        "dateKey": { "type": "string" },
+        "siteName": { "type": "string" },
+        "building": { "type": "string" },
+        "floorName": { "type": "string" },
+        "workArea": { "type": "string" },
+        "activityCategory": { "type": "string" },
+        "notes": { "type": "string" },
+        "cloudMediaId": { "type": "string" },
+        "capturedAtMillis": { "type": "integer" },
+        "uploadedByUid": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "companyId", "companyName", "employeeId", "employeeCode", "employeeName", "dateKey", "siteName", "building", "floorName", "workArea", "activityCategory", "notes", "cloudMediaId", "capturedAtMillis", "uploadedByUid", "createdAt", "updatedAt"]
+    },
+    "CleaningComplaintRecord": {
+      "title": "CleaningComplaintRecord",
+      "description": "Real-time synchronized cleaning complaint with before/after cloud photo media references.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "companyId": { "type": "string" },
+        "ticketCode": { "type": "string" },
+        "zoneId": { "type": "string" },
+        "qrCode": { "type": "string" },
+        "building": { "type": "string" },
+        "floorName": { "type": "string" },
+        "wing": { "type": "string" },
+        "areaName": { "type": "string" },
+        "category": { "type": "string" },
+        "description": { "type": "string" },
+        "priority": { "type": "string", "enum": ["LOW", "MEDIUM", "HIGH", "CRITICAL"] },
+        "status": { "type": "string" },
+        "reportedById": { "type": "string" },
+        "reportedByCode": { "type": "string" },
+        "reportedByName": { "type": "string" },
+        "beforeCloudMediaId": { "type": "string" },
+        "afterCloudMediaId": { "type": "string" },
+        "assignedEmployeeId": { "type": "string" },
+        "assignedEmployeeCode": { "type": "string" },
+        "assignedEmployeeName": { "type": "string" },
+        "completionRemarks": { "type": "string" },
+        "rejectionRemarks": { "type": "string" },
+        "verifiedByName": { "type": "string" },
+        "reportedAtMillis": { "type": "integer" },
+        "dueAtMillis": { "type": "integer" },
+        "acceptedAtMillis": { "type": "integer" },
+        "startedAtMillis": { "type": "integer" },
+        "completedAtMillis": { "type": "integer" },
+        "verifiedAtMillis": { "type": "integer" },
+        "updatedByUid": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "companyId", "ticketCode", "zoneId", "qrCode", "building", "floorName", "wing", "areaName", "category", "description", "priority", "status", "reportedById", "reportedByCode", "reportedByName", "beforeCloudMediaId", "afterCloudMediaId", "assignedEmployeeId", "assignedEmployeeCode", "assignedEmployeeName", "completionRemarks", "rejectionRemarks", "verifiedByName", "reportedAtMillis", "dueAtMillis", "acceptedAtMillis", "startedAtMillis", "completedAtMillis", "verifiedAtMillis", "updatedByUid", "createdAt", "updatedAt"]
+    },
+    "StaffRequestRecord": {
+      "title": "StaffRequestRecord",
+      "description": "Real-time synchronized staff request and approval record (Early Logout, Leave, Attendance Correction, Shift/Duty Change, Maintenance, Floor Report, Feedback, Password Reset).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "companyId": { "type": "string" },
+        "ticketCode": { "type": "string" },
+        "requestType": { "type": "string", "enum": ["EARLY_LOGOUT", "LEAVE", "ATTENDANCE_CORRECTION", "SHIFT_CHANGE", "DUTY_CHANGE", "MAINTENANCE", "FLOOR_REPORT", "FEEDBACK", "PASSWORD_RESET"] },
+        "status": { "type": "string", "enum": ["PENDING", "APPROVED", "REJECTED", "CLARIFICATION_REQUIRED", "CANCELLED"] },
+        "requesterUid": { "type": "string" },
+        "employeeId": { "type": "string" },
+        "employeeCode": { "type": "string" },
+        "employeeName": { "type": "string" },
+        "requesterRole": { "type": "string" },
+        "floorName": { "type": "string" },
+        "shiftId": { "type": "string" },
+        "title": { "type": "string" },
+        "reason": { "type": "string" },
+        "category": { "type": "string" },
+        "priority": { "type": "string", "enum": ["LOW", "MEDIUM", "HIGH", "URGENT"] },
+        "approverRemarks": { "type": "string" },
+        "decidedByCode": { "type": "string" },
+        "decidedByName": { "type": "string" },
+        "decidedByRole": { "type": "string" },
+        "decidedAtMillis": { "type": "integer" },
+        "requestedAtMillis": { "type": "integer" },
+        "approvalHistory": { "type": "array" },
+        "updatedByUid": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "companyId", "ticketCode", "requestType", "status", "requesterUid", "employeeId", "employeeCode", "employeeName", "requesterRole", "floorName", "shiftId", "title", "reason", "category", "priority", "approverRemarks", "decidedByCode", "decidedByName", "decidedByRole", "decidedAtMillis", "requestedAtMillis", "approvalHistory", "updatedByUid", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
     "/users/{userId}": {
       "schema": { "$ref": "#/entities/UserSyncProfile" },
       "description": "Per-user cloud sync session binding scoped strictly to the signed-in Google UID."
+    },
+    "/system_config/super_admin_backup": {
+      "schema": { "$ref": "#/entities/SuperAdminBackupConfig" },
+      "description": "Exclusive Super Admin centralized cloud backup configuration and email identity control."
+    },
+    "/system_backups/{backupId}": {
+      "schema": { "$ref": "#/entities/CentralBackupSnapshot" },
+      "description": "SHA-256 verified company backup snapshots readable and writable exclusively by Super Admin."
+    },
+    "/system_sync_audit/{auditId}": {
+      "schema": { "$ref": "#/entities/SystemSyncAuditRecord" },
+      "description": "Super Admin backup history, recovery logs, and failed synchronization monitoring entries."
     },
     "/company_codes/{codeKey}": {
       "schema": { "$ref": "#/entities/CompanyCodeLookup" },
@@ -428,7 +749,11 @@
     },
     "/companies/{companyId}/members/{memberUid}": {
       "schema": { "$ref": "#/entities/CompanyMember" },
-      "description": "Verified company member registrations validated against the parent company code."
+      "description": "Verified company member registrations validated against parent company code and role proof."
+    },
+    "/companies/{companyId}/device_sync/{deviceId}": {
+      "schema": { "$ref": "#/entities/DeviceSyncStatus" },
+      "description": "Per-device synchronization telemetry for Super Admin device monitoring."
     },
     "/companies/{companyId}/sync_state/supervisors": {
       "schema": { "$ref": "#/entities/SupervisorSyncState" },
@@ -445,6 +770,42 @@
     "/companies/{companyId}/sync_state/directory": {
       "schema": { "$ref": "#/entities/DirectorySyncState" },
       "description": "Real-time cross-phone sync state for company staff shifts and supervisor roster metadata."
+    },
+    "/companies/{companyId}/sync_state/attendance": {
+      "schema": { "$ref": "#/entities/AttendanceSyncState" },
+      "description": "Real-time cross-phone sync state for company attendance and shift punch updates."
+    },
+    "/companies/{companyId}/sync_state/duty_policy": {
+      "schema": { "$ref": "#/entities/DutyPolicySyncState" },
+      "description": "Real-time sync state for Duty Hours phone restriction policy, allowed work apps, and movement settings."
+    },
+    "/companies/{companyId}/sync_state/org_structure": {
+      "schema": { "$ref": "#/entities/OrgStructureSyncState" },
+      "description": "Real-time sync state for buildings, floors, master options, shift configs, QR zones, and categories."
+    },
+    "/companies/{companyId}/sync_state/weekly_rosters": {
+      "schema": { "$ref": "#/entities/WeeklyRostersSyncState" },
+      "description": "Real-time sync state for weekly office duty rosters, entries, and daily shift rosters."
+    },
+    "/companies/{companyId}/sync_state/floor_deployments": {
+      "schema": { "$ref": "#/entities/FloorDeploymentsSyncState" },
+      "description": "Real-time sync state for floor staff assignments and location QR scan logs."
+    },
+    "/companies/{companyId}/media/{mediaId}": {
+      "schema": { "$ref": "#/entities/CloudPhotoMedia" },
+      "description": "Secure company-isolated cloud photo media storage for real staff photos."
+    },
+    "/companies/{companyId}/duty_photos/{photoId}": {
+      "schema": { "$ref": "#/entities/DutyPhotoRecord" },
+      "description": "Real-time per-document staff duty and inspection photo records."
+    },
+    "/companies/{companyId}/complaints/{complaintId}": {
+      "schema": { "$ref": "#/entities/CleaningComplaintRecord" },
+      "description": "Real-time per-document cleaning complaints with before/after cloud media references."
+    },
+    "/companies/{companyId}/requests/{requestId}": {
+      "schema": { "$ref": "#/entities/StaffRequestRecord" },
+      "description": "Real-time per-document staff requests and supervisor/admin approval workflows (Early Logout, Leave, Attendance Correction, Shift/Duty Change, Maintenance, Floor Report, Feedback, Password Reset)."
     }
   }
 }

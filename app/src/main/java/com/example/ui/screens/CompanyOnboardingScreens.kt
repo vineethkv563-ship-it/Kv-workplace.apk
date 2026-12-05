@@ -96,6 +96,8 @@ import com.example.ui.theme.IceText
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.theme.ObsidianDeep
 import com.example.ui.theme.ObsidianElevated
+import com.example.data.remote.CloudSyncStatusCard
+import com.example.data.remote.CloudSyncStatusUiState
 import com.example.ui.viewmodel.CompanyVerificationUiState
 import com.example.ui.viewmodel.CompanyVerifyErrorType
 import kotlinx.coroutines.delay
@@ -231,7 +233,11 @@ fun CompanyVerificationScreen(
     state: CompanyVerificationUiState,
     onCodeChanged: (String) -> Unit,
     onVerifyClick: () -> Unit,
-    onContinueClick: () -> Unit
+    onContinueClick: () -> Unit,
+    syncStatus: CloudSyncStatusUiState = CloudSyncStatusUiState(),
+    onGoogleAuthSuccess: () -> Unit = {},
+    onGoogleAuthError: (String) -> Unit = {},
+    onForceSyncNow: () -> Unit = {}
 ) {
     val verified = state.pendingVerifiedCompany
 
@@ -349,6 +355,15 @@ fun CompanyVerificationScreen(
                         }
                     }
                 }
+
+                // One-tap personal Google Account sync connection right at Step 1 so newly created
+                // Company Codes & Admin updates sync automatically without ever sharing Admin's email.
+                CloudSyncStatusCard(
+                    syncStatus = syncStatus,
+                    onGoogleAuthSuccess = onGoogleAuthSuccess,
+                    onGoogleAuthError = onGoogleAuthError,
+                    onForceSyncNow = onForceSyncNow
+                )
 
                 OfficeCard {
                     Text(

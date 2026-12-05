@@ -6,6 +6,7 @@ import com.example.data.local.HousekeepingZoneEntity
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.EncodeHintType
 import com.google.zxing.qrcode.QRCodeWriter
+import com.google.zxing.qrcode.decoder.ErrorCorrectionLevel
 import java.security.MessageDigest
 
 data class ParsedQrScan(
@@ -60,11 +61,21 @@ object QrCodeEngine {
         return parsed.signature.equals(expected, ignoreCase = true)
     }
 
-    fun generateQrBitmap(payload: String, sizePx: Int = 512): Bitmap? {
+    fun generateQrBitmap(
+        payload: String,
+        sizePx: Int = 512,
+        highErrorCorrection: Boolean = true,
+        margin: Int = 2
+    ): Bitmap? {
         return runCatching {
             val hints = mapOf(
-                EncodeHintType.MARGIN to 1,
-                EncodeHintType.CHARACTER_SET to "UTF-8"
+                EncodeHintType.MARGIN to margin.coerceIn(1, 4),
+                EncodeHintType.CHARACTER_SET to "UTF-8",
+                EncodeHintType.ERROR_CORRECTION to if (highErrorCorrection) {
+                    ErrorCorrectionLevel.H
+                } else {
+                    ErrorCorrectionLevel.M
+                }
             )
             val matrix = QRCodeWriter().encode(payload, BarcodeFormat.QR_CODE, sizePx, sizePx, hints)
             val width = matrix.width

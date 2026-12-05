@@ -14,9 +14,13 @@ import com.example.data.local.LocationPingEntity
 import com.example.data.local.ManagedDeviceEntity
 import com.example.data.local.SecurityAuditEntity
 import com.example.data.local.SessionPreferences
+import com.example.data.local.CompanyEntity
 import com.example.data.local.SupervisorDeploymentEntity
 import com.example.data.local.UserRole
+import com.example.data.remote.CentralBackupSnapshotItem
 import com.example.data.remote.CloudSyncStatusUiState
+import com.example.data.remote.SuperAdminCentralBackupUiState
+import com.example.data.remote.SystemSyncAuditItem
 import com.example.data.repository.AuthResult
 import com.example.data.repository.OfficeOsRepository
 import com.example.device.CallDurationMonitor
@@ -112,6 +116,14 @@ class OfficeOsViewModel(
     // Cached once and refreshed only on explicit compliance scan (never called inside combine).
     private val devicePostureState = MutableStateFlow(repository.inspectDevicePosture())
     private val keystoreBackedFlag: Boolean = repository.isKeystoreHardwareAvailable()
+    val centralBackupUiState: StateFlow<SuperAdminCentralBackupUiState> = repository.centralBackupUiStateFlow
+    val companyRequests: StateFlow<List<com.example.data.remote.SyncedStaffRequestRecord>> = repository.companyRequestsFlow
+    val latestAdminUpdate: StateFlow<com.example.data.remote.LiveAdminUpdateEvent?> = repository.latestAdminUpdateFlow
+    val recentAdminUpdates: StateFlow<List<com.example.data.remote.LiveAdminUpdateEvent>> = repository.recentAdminUpdatesFlow
+
+    fun dismissLatestAdminUpdate() {
+        repository.dismissLatestAdminUpdate()
+    }
 
     private val activeUserIdFlow = repository.sessionPreferencesFlow
         .map { it.activeUserId }
@@ -280,12 +292,171 @@ class OfficeOsViewModel(
         transientState.value = transientState.value.copy(pendingShareIntent = null)
     }
 
-    fun startLiveCloudSync(companyId: String, companyCode: String, companyName: String) {
-        repository.startLiveCloudSync(companyId, companyCode, companyName)
+    fun startLiveCloudSync(companyId: String, companyCode: String, companyName: String, portalRole: String? = null) {
+        repository.startLiveCloudSync(companyId, companyCode, companyName, portalRole)
     }
 
     fun stopLiveCloudSync() {
         repository.stopLiveCloudSync()
+    }
+
+    fun updateActiveCloudPortalRole(portalRole: String) {
+        repository.updateActiveCloudPortalRole(portalRole)
+    }
+
+    private fun isCurrentSessionSuperAdmin(): Boolean {
+        val user = uiState.value.currentUser ?: return false
+        return user.role == UserRole.ADMIN &&
+            (user.isSuperAdmin || user.employeeCode.equals("admin", ignoreCase = true))
+    }
+
+    fun startSuperAdminBackupMonitoring() {
+        if (!isCurrentSessionSuperAdmin()) return
+        viewModelScope.launch {
+            repository.startSuperAdminBackupMonitoring()
+        }
+    }
+
+    fun stopSuperAdminBackupMonitoring() {
+        repository.stopSuperAdminBackupMonitoring()
+    }
+
+    fun backupCompanyNow(company: CompanyEntity) {
+        if (!isCurrentSessionSuperAdmin()) return
+        viewModelScope.launch {
+            val res = repository.backupCompanyNow(company)
+            transientState.value = transientState.value.copy(
+                statusBanner = res.fold(
+                    onSuccess = { "Backup verified for ${it.companyName} (${it.checksumSha256.take(10)})." },
+                    onFailure = { it.message ?: "Company backup failed." }
+                )
+            )
+        }
+    }
+
+    fun backupAllCompaniesNow() {
+        if (!isCurrentSessionSuperAdmin()) return
+        viewModelScope.launch {
+            val res = repository.backupAllCompaniesNow()
+            transientState.value = transientState.value.copy(
+                statusBanner = res.fold(
+                    onSuccess = { "Backed up $it company database(s) to centralized cloud." },
+                    onFailure = { it.message ?: "Centralized backup failed." }
+                )
+            )
+        }
+    }
+
+    fun verifyBackupIntegrity(backup: CentralBackupSnapshotItem) {
+        if (!isCurrentSessionSuperAdmin()) return
+        viewModelScope.launch {
+            val res = repository.verifyBackupIntegrity(backup)
+            transientState.value = transientState.value.copy(
+                statusBanner = res.fold(
+                    onSuccess = { valid ->
+                        if (valid) "Integrity verified: SHA-256 checksum matches for ${backup.companyName}."
+                        else "Integrity check failed for backup ${backup.id}."
+                    },
+                    onFailure = { it.message ?: "Unable to verify backup integrity." }
+                )
+            )
+        }
+    }
+
+    fun restoreVerifiedBackup(backup: CentralBackupSnapshotItem) {
+        if (!isCurrentSessionSuperAdmin()) return
+        val actorCode = uiState.value.currentUser?.employeeCode ?: "admin"
+        viewModelScope.launch {
+            val res = repository.restoreVerifiedBackup(backup, actorCode)
+            transientState.value = transientState.value.copy(
+                statusBanner = res.fold(
+                    onSuccess = { it },
+                    onFailure = { it.message ?: "Backup restore failed." }
+                )
+            )
+        }
+    }
+
+    fun updateAutoBackupSchedule(enabled: Boolean, intervalHours: Int, retentionCount: Int) {
+        if (!isCurrentSessionSuperAdmin()) return
+        viewModelScope.launch {
+            val res = repository.updateAutoBackupSchedule(enabled, intervalHours, retentionCount)
+            transientState.value = transientState.value.copy(
+                statusBanner = res.fold(
+                    onSuccess = { it },
+                    onFailure = { it.message ?: "Unable to save backup schedule." }
+                )
+            )
+        }
+    }
+
+    fun resolveFailedSyncAudit(auditId: String) {
+        if (!isCurrentSessionSuperAdmin()) return
+        viewModelScope.launch {
+            val res = repository.resolveFailedSyncAudit(auditId)
+            transientState.value = transientState.value.copy(
+                statusBanner = res.fold(
+                    onSuccess = { "Failed sync record marked resolved." },
+                    onFailure = { it.message ?: "Unable to resolve sync audit record." }
+                )
+            )
+        }
+    }
+
+    fun retryFailedSyncAudit(audit: SystemSyncAuditItem) {
+        if (!isCurrentSessionSuperAdmin()) return
+        viewModelScope.launch {
+            val res = repository.retryFailedSyncAudit(audit)
+            transientState.value = transientState.value.copy(
+                statusBanner = res.fold(
+                    onSuccess = { it },
+                    onFailure = { it.message ?: "Retry synchronization failed." }
+                )
+            )
+        }
+    }
+
+    fun setCompanyMemberSyncRole(companyId: String, memberUid: String, companyCode: String, syncRole: String) {
+        if (!isCurrentSessionSuperAdmin()) return
+        viewModelScope.launch {
+            val res = repository.setCompanyMemberSyncRole(companyId, memberUid, companyCode, syncRole)
+            transientState.value = transientState.value.copy(
+                statusBanner = res.fold(
+                    onSuccess = { "Updated sync role to $syncRole for member $memberUid." },
+                    onFailure = { it.message ?: "Failed to update company member sync role." }
+                )
+            )
+        }
+    }
+
+    fun changeSuperAdminBackupEmail(
+        currentEmailInput: String,
+        currentPasswordInput: String,
+        newEmailInput: String,
+        confirmNewEmailInput: String,
+        onComplete: (Boolean, String) -> Unit = { _, _ -> },
+    ) {
+        val currentUser = uiState.value.currentUser
+        if (!isCurrentSessionSuperAdmin() || currentUser == null) {
+            onComplete(false, "Only the authorized Super Admin can manage the centralized backup email.")
+            return
+        }
+        viewModelScope.launch {
+            val res = repository.changeSuperAdminBackupEmail(
+                superAdminEmployeeId = currentUser.id,
+                currentEmailInput = currentEmailInput,
+                currentPasswordInput = currentPasswordInput,
+                newEmailInput = newEmailInput,
+                confirmNewEmailInput = confirmNewEmailInput
+            )
+            val ok = res.isSuccess
+            val msg = res.fold(
+                onSuccess = { it },
+                onFailure = { it.message ?: "Failed to update Super Admin backup email." }
+            )
+            transientState.value = transientState.value.copy(statusBanner = msg)
+            onComplete(ok, msg)
+        }
     }
 
     fun forceCloudSyncNow(
@@ -998,6 +1169,88 @@ class OfficeOsViewModel(
                 statusBanner = res.fold(
                     onSuccess = { "Updated shift for ${it.employeeCode}: ${it.shiftName}." },
                     onFailure = { it.message ?: "Failed to update employee shift." }
+                )
+            )
+        }
+    }
+
+    fun submitStaffOperationalRequest(
+        requestType: String,
+        title: String,
+        reason: String,
+        priority: String = "HIGH"
+    ) {
+        val user = uiState.value.currentUser ?: return
+        viewModelScope.launch {
+            val res = repository.submitStaffOperationalRequest(
+                employee = user,
+                requestType = requestType,
+                title = title,
+                reason = reason,
+                shiftId = uiState.value.activeSession?.id.orEmpty(),
+                floorName = uiState.value.activeSession?.assignedFloorName?.ifBlank { user.assignedFloorName }
+                    ?: user.assignedFloorName,
+                priority = priority
+            )
+            transientState.value = transientState.value.copy(
+                statusBanner = res.fold(
+                    onSuccess = { rec ->
+                        "Submitted ${com.example.data.remote.StaffRequestType.displayLabel(rec.requestType)} (${rec.ticketCode}). Synced live to Supervisor & Admin."
+                    },
+                    onFailure = { it.message ?: "Could not submit request. Ensure cloud sync is connected." }
+                )
+            )
+        }
+    }
+
+    fun decideStaffOperationalRequest(
+        requestId: String,
+        newStatus: String,
+        remarks: String
+    ) {
+        val approver = uiState.value.currentUser ?: return
+        viewModelScope.launch {
+            val res = repository.decideStaffOperationalRequest(
+                approver = approver,
+                requestId = requestId,
+                newStatus = newStatus,
+                remarks = remarks
+            )
+            transientState.value = transientState.value.copy(
+                statusBanner = res.fold(
+                    onSuccess = {
+                        val label = com.example.data.remote.StaffRequestStatus.displayLabel(newStatus)
+                        "Request marked $label and synced live to all devices."
+                    },
+                    onFailure = { it.message ?: "Failed to update request status." }
+                )
+            )
+        }
+    }
+
+    fun cancelOrReplyOwnOperationalRequest(
+        requestId: String,
+        newStatus: String,
+        updatedReason: String
+    ) {
+        val staff = uiState.value.currentUser ?: return
+        viewModelScope.launch {
+            val res = repository.cancelOrReplyOwnOperationalRequest(
+                staff = staff,
+                requestId = requestId,
+                newStatus = newStatus,
+                updatedReason = updatedReason
+            )
+            transientState.value = transientState.value.copy(
+                statusBanner = res.fold(
+                    onSuccess = {
+                        if (newStatus == com.example.data.remote.StaffRequestStatus.CANCELLED) {
+                            "Request cancelled and synced."
+                        } else {
+                            "Clarification sent to Supervisor/Admin."
+                        }
+                    },
+                    onFailure = { it.message ?: "Could not update request." }
                 )
             )
         }

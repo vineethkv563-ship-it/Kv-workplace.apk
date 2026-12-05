@@ -25,6 +25,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
@@ -51,6 +52,7 @@ import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material.icons.outlined.Key
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.Message
+import androidx.compose.material.icons.outlined.NotificationsOff
 import androidx.compose.material.icons.outlined.Person
 import androidx.compose.material.icons.outlined.PhotoLibrary
 import androidx.compose.material.icons.outlined.PlayArrow
@@ -58,6 +60,7 @@ import androidx.compose.material.icons.outlined.Public
 import androidx.compose.material.icons.outlined.PushPin
 import androidx.compose.material.icons.outlined.QrCodeScanner
 import androidx.compose.material.icons.outlined.Schedule
+import androidx.compose.material.icons.outlined.Security
 import androidx.compose.material.icons.outlined.Stop
 import androidx.compose.material.icons.outlined.SupportAgent
 import androidx.compose.material.icons.outlined.WarningAmber
@@ -116,10 +119,22 @@ import com.example.data.repository.ShiftCallingPriorityPlan
 import com.example.device.DpcPolicyState
 import com.example.device.KioskLauncherController
 import com.example.device.KvDevicePolicyController
+import com.example.device.StaffNotificationGuard
+import com.example.device.StaffNotificationGuardState
 import com.example.device.WorkAppLauncher
+import com.example.data.remote.ConnectOwnGoogleSyncBanner
+import com.example.data.remote.SyncStatusIconBadge
 import com.example.ui.components.EmptyLedgerCard
 import com.example.ui.components.QrScannerDialog
 import com.example.ui.components.SectionHeader
+import com.example.ui.components.StaffGlobalSearchBar
+import com.example.ui.components.StaffGlobalSearchEngine
+import com.example.ui.components.StaffGlobalSearchOverlay
+import com.example.ui.components.StaffMenuAction
+import com.example.ui.components.StaffModuleTopBar
+import com.example.ui.components.StaffPlainBlackHomeScreen
+import com.example.ui.components.StaffPortalMenuBottomSheet
+import com.example.ui.components.StaffSearchTarget
 import com.example.ui.components.StatusPill
 import com.example.ui.components.TelemetryFormatters
 import com.example.ui.theme.AmberShift
@@ -149,6 +164,7 @@ import java.util.Date
 import java.util.Locale
 
 private enum class LauncherDockTab {
+    PLAIN_HOME,
     HOME_APPS,
     FLOORS,
     PROFILE,
@@ -192,7 +208,24 @@ fun LockedWorkLauncherHost(
         workplaceModeViewModel.setActiveCompanyScope(scopedCompanyId)
     }
 
-    var activeTab by rememberSaveable { mutableStateOf(LauncherDockTab.HOME_APPS) }
+    var activeTab by rememberSaveable { mutableStateOf(LauncherDockTab.PLAIN_HOME) }
+    var showStaffMenuSheet by rememberSaveable { mutableStateOf(false) }
+    var lastStaffUserId by rememberSaveable { mutableStateOf<String?>(null) }
+    var showGlobalSearch by rememberSaveable { mutableStateOf(false) }
+    var callsSubTabShowLog by rememberSaveable { mutableStateOf(false) }
+    var homeScrollRequestKey by remember { mutableStateOf<String?>(null) }
+    var homeExternalCameraTrigger by remember { mutableStateOf(0) }
+
+    // Always land on the plain pure-black safe Home screen right after login
+    LaunchedEffect(uiState.currentUser?.id) {
+        val uid = uiState.currentUser?.id ?: return@LaunchedEffect
+        if (lastStaffUserId != uid) {
+            lastStaffUserId = uid
+            activeTab = LauncherDockTab.PLAIN_HOME
+            showStaffMenuSheet = false
+            showGlobalSearch = false
+        }
+    }
     var showEmergencyUnlockDialog by rememberSaveable { mutableStateOf(false) }
     var showAppLogoutOtpDialog by rememberSaveable { mutableStateOf(false) }
     var showEssentialControlsDialog by rememberSaveable { mutableStateOf(false) }
@@ -202,6 +235,9 @@ fun LockedWorkLauncherHost(
     var quickScanType by rememberSaveable { mutableStateOf(QrScanType.CHECK_IN) }
     var autoActivatedSessionUserId by rememberSaveable { mutableStateOf<String?>(null) }
     var autoPinActivatedForUserId by rememberSaveable { mutableStateOf<String?>(null) }
+    val notificationGuardState by StaffNotificationGuard.state.collectAsStateWithLifecycle()
+    val companyRequests by viewModel.companyRequests.collectAsStateWithLifecycle()
+    val latestAdminUpdate by viewModel.latestAdminUpdate.collectAsStateWithLifecycle()
     val todayKey = remember { SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date()) }
     val activeFloorScan = remember(hkState.qrScans, uiState.currentUser?.id, uiState.currentUser?.employeeCode, todayKey) {
         val u = uiState.currentUser ?: return@remember null
@@ -228,6 +264,135 @@ fun LockedWorkLauncherHost(
         contract = ActivityResultContracts.StartActivityForResult()
     ) {
         onRefreshDpcState()
+    }
+
+    val notificationAccessLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) {
+        val refreshed = StaffNotificationGuard.refreshStatus(context)
+        onRefreshDpcState()
+        if (refreshed.isNotificationListenerEnabled) {
+            StaffNotificationGuard.requestSweep(context)
+            viewModel.showStatus("Staff Notification Shield enabled. Unauthorized notifications are now blocked.")
+        }
+    }
+
+    fun openNotificationShieldSettings() {
+        val intent = StaffNotificationGuard.createNotificationListenerSettingsIntent()
+        runCatching { notificationAccessLauncher.launch(intent) }
+            .onFailure {
+                viewModel.showStatus("Open Android Settings -> Notifications -> Notification Access -> Enable KV Workplace.")
+            }
+    }
+
+    val globalSearchCatalog = remember(
+        uiState.currentUser?.role,
+        uiState.allowedApps,
+        uiState.activeSession?.id,
+        modeState.modeConfig.activeMode
+    ) {
+        StaffGlobalSearchEngine.buildAuthorizedCatalog(
+            role = uiState.currentUser?.role,
+            allowedApps = uiState.allowedApps,
+            hasActiveShift = uiState.activeSession != null,
+            canCaptureDutyPhotos = modeState.modeConfig.activeMode != com.example.data.local.WorkplaceMode.FESTIVAL
+        )
+    }
+
+    fun navigateFromGlobalSearch(target: StaffSearchTarget) {
+        showGlobalSearch = false
+        when (target) {
+            StaffSearchTarget.OpenHomeApps -> {
+                activeTab = LauncherDockTab.HOME_APPS
+                homeScrollRequestKey = "header"
+            }
+            StaffSearchTarget.OpenFloorsAndComplaints -> {
+                activeTab = LauncherDockTab.FLOORS
+            }
+            StaffSearchTarget.OpenProfileAndFamily -> {
+                activeTab = LauncherDockTab.PROFILE
+            }
+            StaffSearchTarget.OpenSupervisorCalls -> {
+                callsSubTabShowLog = false
+                activeTab = LauncherDockTab.SUPERVISORS
+            }
+            StaffSearchTarget.OpenCallLogs -> {
+                callsSubTabShowLog = true
+                activeTab = LauncherDockTab.SUPERVISORS
+            }
+            StaffSearchTarget.OpenShiftAndRoster -> {
+                activeTab = LauncherDockTab.SHIFT_LOG
+            }
+            StaffSearchTarget.OpenQrCheckIn -> {
+                quickScanType = QrScanType.CHECK_IN
+                showQuickQrScanner = true
+            }
+            StaffSearchTarget.OpenQrCheckOut -> {
+                quickScanType = QrScanType.CHECK_OUT
+                showQuickQrScanner = true
+            }
+            StaffSearchTarget.OpenDutyPhotoCapture -> {
+                activeTab = LauncherDockTab.HOME_APPS
+                homeScrollRequestKey = "staff_mode_control_card"
+                homeExternalCameraTrigger += 1
+            }
+            StaffSearchTarget.OpenEarlyLogoutRequests -> {
+                activeTab = LauncherDockTab.HOME_APPS
+                homeScrollRequestKey = "staff_early_logout_requests"
+            }
+            StaffSearchTarget.OpenEssentialControls -> {
+                showEssentialControlsDialog = true
+            }
+            StaffSearchTarget.OpenFeedbackDialog -> {
+                showStaffFeedbackDialog = true
+            }
+            StaffSearchTarget.OpenChangePassword -> {
+                showStaffChangePasswordDialog = true
+            }
+            StaffSearchTarget.OpenAppLogoutOtp -> {
+                showAppLogoutOtpDialog = true
+            }
+            StaffSearchTarget.OpenNotificationShieldSettings -> {
+                if (!notificationGuardState.isNotificationListenerEnabled && !dpcState.isDeviceOwner) {
+                    openNotificationShieldSettings()
+                } else {
+                    activeTab = LauncherDockTab.HOME_APPS
+                    homeScrollRequestKey = "staff_notification_shield_card"
+                    viewModel.showStatus("Staff Notification Shield is active (${notificationGuardState.blockedNotificationsCount} unauthorized alerts blocked).")
+                }
+            }
+            StaffSearchTarget.TriggerShiftLogin -> {
+                activeTab = LauncherDockTab.HOME_APPS
+                val u = uiState.currentUser
+                if (u != null) masterOpsViewModel.startFloorShift(u) else viewModel.clockIn()
+            }
+            StaffSearchTarget.TriggerShiftLogout -> {
+                onLogoutAndUnlock()
+            }
+            StaffSearchTarget.TriggerCloudSync -> {
+                viewModel.forceCloudSyncNow(pushLocalFirst = true)
+                viewModel.showStatus("Syncing latest company updates…")
+            }
+            is StaffSearchTarget.LaunchApprovedWorkApp -> {
+                val app = target.app
+                if (!app.isEnabled) {
+                    viewModel.showStatus("${app.displayName} is disabled by administrator policy.")
+                } else if (app.appKey == WorkAppKey.CAMERA) {
+                    activeTab = LauncherDockTab.HOME_APPS
+                    homeScrollRequestKey = "staff_mode_control_card"
+                    homeExternalCameraTrigger += 1
+                    viewModel.logLauncherAppOpened(app)
+                } else {
+                    onBeforeLaunchApprovedApp()
+                    val res = WorkAppLauncher.launchApprovedApp(context, app)
+                    if (res.isSuccess) {
+                        viewModel.logLauncherAppOpened(app)
+                    } else {
+                        viewModel.showStatus(res.exceptionOrNull()?.message ?: "Unable to open ${app.displayName}.")
+                    }
+                }
+            }
+        }
     }
 
     LaunchedEffect(uiState.isLoading, uiState.currentUser?.id) {
@@ -261,6 +426,12 @@ fun LockedWorkLauncherHost(
         val message = uiState.statusBanner ?: return@LaunchedEffect
         snackbarHostState.showSnackbar(message)
         viewModel.clearStatusBanner()
+    }
+
+    LaunchedEffect(latestAdminUpdate?.eventId) {
+        val event = latestAdminUpdate ?: return@LaunchedEffect
+        snackbarHostState.showSnackbar("Live Update: ${event.title} — ${event.message}")
+        viewModel.dismissLatestAdminUpdate()
     }
 
     LaunchedEffect(hkState.statusBanner) {
@@ -299,74 +470,105 @@ fun LockedWorkLauncherHost(
         enterpriseViewModel.consumeShareIntent()
     }
 
-    // Trap Back button inside the locked launcher so staff cannot escape to system Home screen
-    BackHandler(enabled = true) {
-        if (activeTab != LauncherDockTab.HOME_APPS) {
-            activeTab = LauncherDockTab.HOME_APPS
-        } else {
-            viewModel.showStatus("KV Workplace Launcher is active. Use Shift Logout to end your session.")
+    fun handleStaffMenuAction(action: StaffMenuAction) {
+        showStaffMenuSheet = false
+        when (action) {
+            StaffMenuAction.OPEN_WORK_APPS -> {
+                activeTab = LauncherDockTab.HOME_APPS
+                homeScrollRequestKey = "header"
+            }
+            StaffMenuAction.OPEN_FLOORS_AND_QR -> {
+                activeTab = LauncherDockTab.FLOORS
+            }
+            StaffMenuAction.OPEN_QR_SCANNER -> {
+                quickScanType = if (activeFloorScan != null) QrScanType.CHECK_OUT else QrScanType.CHECK_IN
+                showQuickQrScanner = true
+            }
+            StaffMenuAction.OPEN_SUPERVISOR_CALLS -> {
+                callsSubTabShowLog = false
+                activeTab = LauncherDockTab.SUPERVISORS
+            }
+            StaffMenuAction.OPEN_SHIFT_AND_ROSTER -> {
+                activeTab = LauncherDockTab.SHIFT_LOG
+            }
+            StaffMenuAction.OPEN_PROFILE -> {
+                activeTab = LauncherDockTab.PROFILE
+            }
+            StaffMenuAction.OPEN_GLOBAL_SEARCH -> {
+                showGlobalSearch = true
+            }
+            StaffMenuAction.CAPTURE_DUTY_PHOTO -> {
+                activeTab = LauncherDockTab.HOME_APPS
+                homeScrollRequestKey = "staff_mode_control_card"
+                homeExternalCameraTrigger += 1
+            }
+            StaffMenuAction.OPEN_EARLY_LOGOUT_REQUESTS -> {
+                activeTab = LauncherDockTab.HOME_APPS
+                homeScrollRequestKey = "staff_early_logout_requests"
+            }
+            StaffMenuAction.OPEN_ESSENTIAL_CONTROLS -> {
+                showEssentialControlsDialog = true
+            }
+            StaffMenuAction.OPEN_FEEDBACK -> {
+                showStaffFeedbackDialog = true
+            }
+            StaffMenuAction.OPEN_CHANGE_PASSWORD -> {
+                showStaffChangePasswordDialog = true
+            }
+            StaffMenuAction.SYNC_UPDATES -> {
+                viewModel.forceCloudSyncNow(pushLocalFirst = true)
+                viewModel.showStatus("Syncing latest company updates…")
+            }
+            StaffMenuAction.SHIFT_LOGOUT -> {
+                onLogoutAndUnlock()
+            }
         }
     }
 
+    val resolvedCompanyName = remember(uiState.currentUser?.companyName, uiState.preferences.verifiedCompanyName) {
+        uiState.currentUser?.companyName?.takeIf { it.isNotBlank() }
+            ?: uiState.preferences.verifiedCompanyName?.takeIf { it.isNotBlank() }
+            ?: "KV Workplace"
+    }
+    val resolvedStaffName = uiState.currentUser?.fullName.orEmpty()
+    val isPlainHome = activeTab == LauncherDockTab.PLAIN_HOME
+
+    // Trap Back button inside the locked launcher; pressing Back from any opened module returns to the safe plain black Home screen
+    BackHandler(enabled = !showGlobalSearch && !showStaffMenuSheet) {
+        if (activeTab != LauncherDockTab.PLAIN_HOME) {
+            activeTab = LauncherDockTab.PLAIN_HOME
+        } else {
+            viewModel.showStatus("Tap Menu at the bottom center to open options or Shift Logout.")
+        }
+    }
+
+    Box(modifier = Modifier.fillMaxSize()) {
     Scaffold(
-        containerColor = ObsidianDeep,
+        containerColor = if (isPlainHome) Color.Black else ObsidianDeep,
         snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
-        bottomBar = {
-            Surface(
-                color = ObsidianSurface,
-                border = BorderStroke(1.dp, ObsidianBorder)
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .navigationBarsPadding()
-                        .padding(horizontal = 6.dp, vertical = 10.dp),
-                    horizontalArrangement = Arrangement.SpaceEvenly,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    LauncherDockItem(
-                        label = "Apps",
-                        icon = if (activeTab == LauncherDockTab.HOME_APPS) Icons.Filled.Apps else Icons.Outlined.Apps,
-                        selected = activeTab == LauncherDockTab.HOME_APPS,
-                        testTag = "dock_apps",
-                        onClick = { activeTab = LauncherDockTab.HOME_APPS }
-                    )
-                    LauncherDockItem(
-                        label = "Floors",
-                        icon = if (activeTab == LauncherDockTab.FLOORS) Icons.Filled.CleaningServices else Icons.Outlined.CleaningServices,
-                        selected = activeTab == LauncherDockTab.FLOORS,
-                        testTag = "dock_floors",
-                        onClick = { activeTab = LauncherDockTab.FLOORS }
-                    )
-                    LauncherDockItem(
-                        label = "Profile",
-                        icon = if (activeTab == LauncherDockTab.PROFILE) Icons.Filled.Person else Icons.Outlined.Person,
-                        selected = activeTab == LauncherDockTab.PROFILE,
-                        testTag = "dock_profile",
-                        onClick = { activeTab = LauncherDockTab.PROFILE }
-                    )
-                    LauncherDockItem(
-                        label = "Calls",
-                        icon = if (activeTab == LauncherDockTab.SUPERVISORS) Icons.Filled.SupportAgent else Icons.Outlined.SupportAgent,
-                        selected = activeTab == LauncherDockTab.SUPERVISORS,
-                        testTag = "dock_supervisors",
-                        onClick = { activeTab = LauncherDockTab.SUPERVISORS }
-                    )
-                    LauncherDockItem(
-                        label = "Shift",
-                        icon = if (activeTab == LauncherDockTab.SHIFT_LOG) Icons.Filled.Schedule else Icons.Outlined.Schedule,
-                        selected = activeTab == LauncherDockTab.SHIFT_LOG,
-                        testTag = "dock_shift",
-                        onClick = { activeTab = LauncherDockTab.SHIFT_LOG }
-                    )
+        topBar = {
+            if (!isPlainHome) {
+                val moduleTitle = when (activeTab) {
+                    LauncherDockTab.HOME_APPS -> "Work Apps & Shift"
+                    LauncherDockTab.FLOORS -> "Floors & QR"
+                    LauncherDockTab.PROFILE -> "My Profile"
+                    LauncherDockTab.SUPERVISORS -> "Supervisor Calls"
+                    LauncherDockTab.SHIFT_LOG -> "Shift & Roster"
+                    LauncherDockTab.PLAIN_HOME -> ""
                 }
+                StaffModuleTopBar(
+                    moduleTitle = moduleTitle,
+                    onBackToPlainHome = { activeTab = LauncherDockTab.PLAIN_HOME },
+                    onOpenSearch = { showGlobalSearch = true },
+                    onOpenMenu = { showStaffMenuSheet = true }
+                )
             }
         }
     ) { innerPadding ->
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(innerPadding)
+                .then(if (isPlainHome) Modifier else Modifier.padding(innerPadding))
         ) {
             val callingPriorityPlan = remember(
                 uiState.currentUser,
@@ -403,6 +605,14 @@ fun LockedWorkLauncherHost(
             }
 
             when (activeTab) {
+                LauncherDockTab.PLAIN_HOME -> {
+                    StaffPlainBlackHomeScreen(
+                        companyName = resolvedCompanyName,
+                        staffName = resolvedStaffName,
+                        onOpenMenu = { showStaffMenuSheet = true }
+                    )
+                }
+
                 LauncherDockTab.HOME_APPS -> {
                     val assignedSupervisor = remember(
                         uiState.currentUser,
@@ -424,6 +634,11 @@ fun LockedWorkLauncherHost(
                         masterState = masterState,
                         modeConfig = modeState.modeConfig,
                         dpcState = dpcState,
+                        notificationGuardState = notificationGuardState,
+                        onOpenNotificationShieldSettings = ::openNotificationShieldSettings,
+                        scrollToKeyRequest = homeScrollRequestKey,
+                        onConsumeScrollToKey = { homeScrollRequestKey = null },
+                        externalCameraTrigger = homeExternalCameraTrigger,
                         activeFloorScan = activeFloorScan,
                         assignedSupervisor = assignedSupervisor,
                         callingPriorityPlan = callingPriorityPlan,
@@ -472,6 +687,10 @@ fun LockedWorkLauncherHost(
                         onDismissOptionalUpdate = masterOpsViewModel::dismissOptionalUpdate,
                         onAppLaunched = viewModel::logLauncherAppOpened,
                         onSupervisorCalled = viewModel::logSupervisorCall,
+                        onRetryCloudSync = { viewModel.forceCloudSyncNow(pushLocalFirst = true) },
+                        companyRequests = companyRequests,
+                        onSubmitOperationalRequest = viewModel::submitStaffOperationalRequest,
+                        onReplyOrCancelOperationalRequest = viewModel::cancelOrReplyOwnOperationalRequest,
                         onShowMessage = viewModel::showStatus
                     )
                 }
@@ -543,6 +762,8 @@ fun LockedWorkLauncherHost(
                     uiState = uiState,
                     callingPriorityPlan = callingPriorityPlan,
                     supervisorShiftBoard = supervisorShiftBoard,
+                    showCallTelemetry = callsSubTabShowLog,
+                    onChangeShowCallTelemetry = { callsSubTabShowLog = it },
                     onBeforeLaunchApprovedApp = onBeforeLaunchApprovedApp,
                     onSupervisorCalled = viewModel::logSupervisorCall,
                     onShowMessage = viewModel::showStatus,
@@ -621,21 +842,45 @@ fun LockedWorkLauncherHost(
                         onSyncNow = viewModel::syncNow,
                         modifier = Modifier.weight(1f)
                     )
-                    if (showStaffChangePasswordDialog && staff != null) {
-                        ChangePasswordDialog(
-                            employee = staff,
-                            isBusy = enterpriseState.isBusy,
-                            errorMessage = enterpriseState.errorMessage,
-                            onConfirm = { curr, newP, confP ->
-                                enterpriseViewModel.changeOwnPassword(staff, curr, newP, confP) {
-                                    showStaffChangePasswordDialog = false
-                                }
-                            },
-                            onDismiss = { showStaffChangePasswordDialog = false }
-                        )
-                    }
                 }
             }
+        }
+    }
+
+    if (showStaffMenuSheet) {
+        StaffPortalMenuBottomSheet(
+            companyName = resolvedCompanyName,
+            staffName = resolvedStaffName,
+            employeeCode = uiState.currentUser?.employeeCode.orEmpty(),
+            canCaptureDutyPhotos = modeState.modeConfig.activeMode != com.example.data.local.WorkplaceMode.FESTIVAL,
+            hasActiveShift = uiState.activeSession != null,
+            onSelectAction = ::handleStaffMenuAction,
+            onDismiss = { showStaffMenuSheet = false }
+        )
+    }
+
+    if (showGlobalSearch) {
+        StaffGlobalSearchOverlay(
+            catalog = globalSearchCatalog,
+            onSelectItem = { selected -> navigateFromGlobalSearch(selected.target) },
+            onDismiss = { showGlobalSearch = false }
+        )
+    }
+    }
+
+    if (showStaffChangePasswordDialog) {
+        uiState.currentUser?.let { staff ->
+            ChangePasswordDialog(
+                employee = staff,
+                isBusy = enterpriseState.isBusy,
+                errorMessage = enterpriseState.errorMessage,
+                onConfirm = { curr, newP, confP ->
+                    enterpriseViewModel.changeOwnPassword(staff, curr, newP, confP) {
+                        showStaffChangePasswordDialog = false
+                    }
+                },
+                onDismiss = { showStaffChangePasswordDialog = false }
+            )
         }
     }
 
@@ -847,6 +1092,11 @@ fun WorkLauncherScreen(
     masterState: MasterOpsUiState = MasterOpsUiState(),
     modeConfig: WorkplaceModeConfigEntity = WorkplaceModeConfigEntity(),
     dpcState: DpcPolicyState,
+    notificationGuardState: StaffNotificationGuardState = StaffNotificationGuardState(),
+    onOpenNotificationShieldSettings: () -> Unit = {},
+    scrollToKeyRequest: String? = null,
+    onConsumeScrollToKey: () -> Unit = {},
+    externalCameraTrigger: Int = 0,
     activeFloorScan: QrScanLogEntity? = null,
     assignedSupervisor: AssignedSupervisorContact? = null,
     callingPriorityPlan: ShiftCallingPriorityPlan? = null,
@@ -876,6 +1126,10 @@ fun WorkLauncherScreen(
     onDismissOptionalUpdate: (String) -> Unit = {},
     onAppLaunched: (AllowedAppEntity) -> Unit,
     onSupervisorCalled: (SupervisorDeploymentEntity) -> Unit,
+    onRetryCloudSync: () -> Unit = {},
+    companyRequests: List<com.example.data.remote.SyncedStaffRequestRecord> = emptyList(),
+    onSubmitOperationalRequest: (String, String, String) -> Unit = { _, _, _ -> },
+    onReplyOrCancelOperationalRequest: (String, String, String) -> Unit = { _, _, _ -> },
     onShowMessage: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -883,6 +1137,31 @@ fun WorkLauncherScreen(
     val user = uiState.currentUser ?: return
     val active = uiState.activeSession
     var openCameraTrigger by remember { mutableStateOf(0) }
+    val listState = rememberLazyListState()
+
+    LaunchedEffect(externalCameraTrigger) {
+        if (externalCameraTrigger > 0) {
+            openCameraTrigger += 1
+        }
+    }
+
+    LaunchedEffect(scrollToKeyRequest) {
+        val key = scrollToKeyRequest ?: return@LaunchedEffect
+        val targetIndex = listState.layoutInfo.visibleItemsInfo.firstOrNull { it.key == key }?.index
+        if (targetIndex != null) {
+            listState.animateScrollToItem(targetIndex)
+        } else {
+            val fallbackIndex = when (key) {
+                "header" -> 0
+                "staff_notification_shield_card" -> 2
+                "staff_mode_control_card" -> 5
+                "staff_early_logout_requests" -> 10
+                else -> 0
+            }
+            runCatching { listState.animateScrollToItem(fallbackIndex) }
+        }
+        onConsumeScrollToKey()
+    }
 
     val enabledApps = remember(uiState.allowedApps) {
         uiState.allowedApps.filter { it.isEnabled }
@@ -928,10 +1207,10 @@ fun WorkLauncherScreen(
     }
 
     LazyColumn(
+        state = listState,
         modifier = modifier
             .fillMaxSize()
-            .background(ObsidianDeep)
-            .statusBarsPadding(),
+            .background(ObsidianDeep),
         contentPadding = PaddingValues(horizontal = 18.dp, vertical = 14.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
@@ -972,8 +1251,14 @@ fun WorkLauncherScreen(
 
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    horizontalArrangement = Arrangement.spacedBy(2.dp)
                 ) {
+                    SyncStatusIconBadge(
+                        syncStatus = uiState.cloudSyncStatus,
+                        onRetryClick = onRetryCloudSync,
+                        onStatusHint = onShowMessage,
+                        darkSurface = true
+                    )
                     StatusPill(
                         label = when {
                             dpcState.hasFullKioskAuthority -> "DPC LOCKED"
@@ -996,6 +1281,18 @@ fun WorkLauncherScreen(
                         )
                     }
                 }
+            }
+        }
+
+        if (!uiState.cloudSyncStatus.isConnected) {
+            item(key = "connect_own_google_sync_banner") {
+                ConnectOwnGoogleSyncBanner(
+                    syncStatus = uiState.cloudSyncStatus,
+                    message = "Live Admin updates paused • Connect with your own Google account (Admin email not needed)",
+                    onConnected = onRetryCloudSync,
+                    onError = onShowMessage,
+                    darkSurface = true
+                )
             }
         }
 
@@ -1161,6 +1458,121 @@ fun WorkLauncherScreen(
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis
                         )
+                    }
+                }
+            }
+        }
+
+        // Staff Mode OS-Level Notification Blocking & App Access Restriction Shield Card
+        item(key = "staff_notification_shield_card") {
+            val restrictionsActive = dutyPolicy.shouldEnforceRestrictions(
+                activeWorkplaceMode = modeConfig.activeMode,
+                emergencyUnlocked = active?.emergencyUnlocked == true
+            )
+            val shieldProtected = dpcState.isDeviceOwner || notificationGuardState.isActiveProtectionOperational
+            val borderColor = when {
+                !restrictionsActive -> ObsidianBorder
+                shieldProtected -> EmeraldLive.copy(alpha = 0.55f)
+                else -> AmberShift.copy(alpha = 0.7f)
+            }
+            val statusLabel = when {
+                !restrictionsActive -> "PAUSED"
+                dpcState.isDeviceOwner -> "OS SHADE LOCKED"
+                notificationGuardState.isActiveProtectionOperational -> "SHIELD ACTIVE"
+                else -> "ENABLE SHIELD"
+            }
+            val badgeBg = when {
+                !restrictionsActive -> ObsidianElevated
+                shieldProtected -> Color(0xFF064E3B)
+                else -> Color(0xFF451A03)
+            }
+            val badgeFg = when {
+                !restrictionsActive -> IceMuted
+                shieldProtected -> Color(0xFF34D399)
+                else -> AmberShift
+            }
+
+            Surface(
+                shape = RoundedCornerShape(18.dp),
+                color = ObsidianSurface,
+                border = BorderStroke(1.dp, borderColor),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("staff_notification_shield_card")
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(
+                                imageVector = if (shieldProtected) Icons.Outlined.Security else Icons.Outlined.NotificationsOff,
+                                contentDescription = "Staff Notification Shield",
+                                tint = badgeFg,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Text(
+                                text = "STAFF NOTIFICATION & APP SHIELD",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = badgeFg
+                            )
+                        }
+                        StatusPill(
+                            label = statusLabel,
+                            containerColor = badgeBg,
+                            contentColor = badgeFg,
+                            leadingDot = restrictionsActive && shieldProtected
+                        )
+                    }
+
+                    Text(
+                        text = when {
+                            !restrictionsActive ->
+                                "Notification restrictions are temporarily paused per Admin policy (Festival Mode or Emergency Unlock)."
+                            dpcState.isDeviceOwner ->
+                                "Android Enterprise Device Owner is blocking the notification shade, lock-screen notifications, floating bubbles, quick replies, and unauthorized social apps (WhatsApp, Instagram, Facebook, etc.) during Staff Mode."
+                            notificationGuardState.isActiveProtectionOperational ->
+                                "Real-time Staff Notification Shield is actively intercepting and suppressing notifications, inline replies, and tap-to-open escapes from WhatsApp, Instagram, Facebook, and unauthorized third-party apps (${notificationGuardState.blockedNotificationsCount} blocked this shift)."
+                            else ->
+                                "Enable Notification Access for KV Workplace to block WhatsApp, Instagram, Facebook, and unauthorized app notifications, quick replies, and notification-panel app launches during Staff Mode."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = IceText
+                    )
+
+                    if (restrictionsActive && !dpcState.isDeviceOwner && !notificationGuardState.isNotificationListenerEnabled) {
+                        Button(
+                            onClick = onOpenNotificationShieldSettings,
+                            shape = RoundedCornerShape(12.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = AmberShift),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                                .testTag("enable_notification_shield_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.NotificationsOff,
+                                contentDescription = null,
+                                tint = ObsidianDeep,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "Enable Staff Notification Shield",
+                                color = ObsidianDeep,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
                     }
                 }
             }
@@ -1635,6 +2047,17 @@ fun WorkLauncherScreen(
             }
         }
 
+        // Live Synchronized Early Logout & Staff Operational Requests Card
+        item(key = "staff_early_logout_requests") {
+            com.example.ui.components.StaffEarlyLogoutRequestCard(
+                employee = user,
+                allCompanyRequests = companyRequests,
+                darkLauncherStyle = true,
+                onSubmitRequest = onSubmitOperationalRequest,
+                onReplyOrCancel = onReplyOrCancelOperationalRequest
+            )
+        }
+
         // Explicit Blocked Consumer Apps Policy Strip + Admin Emergency Unlock
         item(key = "restricted_policy_strip") {
             Surface(
@@ -1982,6 +2405,8 @@ private fun PostLoginSupervisorsPage(
     uiState: OfficeOsUiState,
     callingPriorityPlan: ShiftCallingPriorityPlan?,
     supervisorShiftBoard: com.example.data.repository.MasterOpsRepository.StaffSupervisorBoard?,
+    showCallTelemetry: Boolean,
+    onChangeShowCallTelemetry: (Boolean) -> Unit,
     onBeforeLaunchApprovedApp: () -> Unit,
     onSupervisorCalled: (SupervisorDeploymentEntity) -> Unit,
     onShowMessage: (String) -> Unit,
@@ -1993,13 +2418,11 @@ private fun PostLoginSupervisorsPage(
     onFinishWorkCallTimer: () -> Unit
 ) {
     val context = LocalContext.current
-    var showCallTelemetry by rememberSaveable { mutableStateOf(false) }
 
     Column(
         modifier = Modifier
             .fillMaxSize()
             .background(ObsidianDeep)
-            .statusBarsPadding()
     ) {
         Row(
             modifier = Modifier
@@ -2012,7 +2435,7 @@ private fun PostLoginSupervisorsPage(
                     .weight(1f)
                     .height(48.dp)
                     .clip(RoundedCornerShape(12.dp))
-                    .clickable { showCallTelemetry = false }
+                    .clickable { onChangeShowCallTelemetry(false) }
                     .testTag("post_login_supervisors_tab"),
                 shape = RoundedCornerShape(12.dp),
                 color = if (!showCallTelemetry) CobaltBright else ObsidianSurface,
@@ -2031,7 +2454,7 @@ private fun PostLoginSupervisorsPage(
                     .weight(1f)
                     .height(48.dp)
                     .clip(RoundedCornerShape(12.dp))
-                    .clickable { showCallTelemetry = true }
+                    .clickable { onChangeShowCallTelemetry(true) }
                     .testTag("post_login_call_log_tab"),
                 shape = RoundedCornerShape(12.dp),
                 color = if (showCallTelemetry) CobaltBright else ObsidianSurface,

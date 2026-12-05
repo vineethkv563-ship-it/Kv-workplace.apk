@@ -99,11 +99,26 @@ class EnterprisePortalRepository(
     private val housekeepingDao: HousekeepingDao,
     private val workplaceModeDao: WorkplaceModeDao,
     private val secureVault: SecureVault,
-    val rosterExcelEngine: WeeklyRosterExcelEngine = WeeklyRosterExcelEngine(context)
+    val rosterExcelEngine: WeeklyRosterExcelEngine = WeeklyRosterExcelEngine(context),
+    private val cloudSyncRepository: com.example.data.remote.FirestoreCloudSyncRepository? = null,
+    private val operationsSyncRepository: com.example.data.remote.CompanyOperationsSyncRepository? = null
 ) {
     private val bootstrapDone = AtomicBoolean(false)
     private val dateFmt = SimpleDateFormat("yyyy-MM-dd", Locale.US)
     private val timeFmt = SimpleDateFormat("HH:mm", Locale.US)
+
+    private suspend fun publishDirectorySync(companyId: String?, companyName: String?, actorCode: String) {
+        val snap = secureVault.getSnapshot()
+        val companies = enterpriseDao.getCompaniesSnapshot()
+        val matched = companies.firstOrNull {
+            (!companyId.isNullOrBlank() && it.id.equals(companyId, ignoreCase = true)) ||
+                (!companyName.isNullOrBlank() && it.name.equals(companyName, ignoreCase = true))
+        }
+        val cid = matched?.id ?: companyId?.takeIf { it.isNotBlank() } ?: snap.verifiedCompanyId ?: "comp-carelon"
+        val ccode = matched?.companyCode?.takeIf { it.isNotBlank() } ?: snap.verifiedCompanyCode ?: "CARELONDTSS"
+        val cname = matched?.name ?: companyName?.takeIf { it.isNotBlank() } ?: snap.verifiedCompanyName ?: "Carelon"
+        cloudSyncRepository?.publishDirectoryForCompany(cid, ccode, cname, actorCode)
+    }
 
     val companiesFlow: Flow<List<CompanyEntity>> = enterpriseDao.observeCompanies()
     val buildingsFlow: Flow<List<BuildingEntity>> = enterpriseDao.observeBuildings()
@@ -356,6 +371,7 @@ class EnterprisePortalRepository(
                 updatedAt = System.currentTimeMillis()
             )
             enterpriseDao.upsertCompany(entity)
+            cloudSyncRepository?.publishCompanyRegistry(entity)
             logAudit(actor.employeeCode, "COMPANY_SAVED", "Super Admin saved company $cleanCode ($cleanName).")
             entity
         }
@@ -365,7 +381,9 @@ class EnterprisePortalRepository(
         withContext(Dispatchers.IO) {
             runCatching {
                 requireSuperAdmin(actor)
-                enterpriseDao.upsertCompany(company.copy(isActive = isActive, updatedAt = System.currentTimeMillis()))
+                val updated = company.copy(isActive = isActive, updatedAt = System.currentTimeMillis())
+                enterpriseDao.upsertCompany(updated)
+                cloudSyncRepository?.publishCompanyRegistry(updated)
                 logAudit(actor.employeeCode, "COMPANY_STATUS", "${if (isActive) "Activated" else "Deactivated"} company ${company.name}.")
             }
         }
@@ -420,6 +438,7 @@ class EnterprisePortalRepository(
                 updatedAt = System.currentTimeMillis()
             )
             enterpriseDao.upsertBuilding(entity)
+            operationsSyncRepository?.publishOrgStructure(company.id, company.companyCode, company.name, actor.employeeCode)
             logAudit(actor.employeeCode, "BUILDING_SAVED", "Saved building '$cleanName' under ${company.name}.")
             entity
         }
@@ -430,6 +449,7 @@ class EnterprisePortalRepository(
             runCatching {
                 requireAdmin(actor)
                 enterpriseDao.upsertBuilding(building.copy(isActive = isActive, updatedAt = System.currentTimeMillis()))
+                operationsSyncRepository?.publishOrgStructure(companyId = building.companyId.ifBlank { null }, companyName = building.companyName.ifBlank { null }, actorCode = actor.employeeCode)
                 logAudit(actor.employeeCode, "BUILDING_STATUS", "${if (isActive) "Activated" else "Deactivated"} building ${building.name}.")
             }
         }
@@ -442,10 +462,12 @@ class EnterprisePortalRepository(
                 val linkedEmployees = officeOsDao.getAllEmployeesSnapshot().any { it.buildingName.equals(building.name, ignoreCase = true) }
                 if (linkedFloors || linkedEmployees) {
                     enterpriseDao.upsertBuilding(building.copy(isActive = false, updatedAt = System.currentTimeMillis()))
+                    operationsSyncRepository?.publishOrgStructure(companyId = building.companyId.ifBlank { null }, companyName = building.companyName.ifBlank { null }, actorCode = actor.employeeCode)
                     logAudit(actor.employeeCode, "BUILDING_SOFT_DEACTIVATED", "Deactivated building '${building.name}' (linked records preserved).")
                     "Deactivated '${building.name}' because floors/employees reference it."
                 } else {
                     enterpriseDao.deleteBuildingById(building.id)
+                    operationsSyncRepository?.publishOrgStructure(companyId = building.companyId.ifBlank { null }, companyName = building.companyName.ifBlank { null }, actorCode = actor.employeeCode)
                     logAudit(actor.employeeCode, "BUILDING_DELETED", "Deleted unreferenced building '${building.name}'.")
                     "Deleted building '${building.name}'."
                 }
@@ -492,6 +514,7 @@ class EnterprisePortalRepository(
                     )
                 )
             }
+            operationsSyncRepository?.publishOrgStructure(companyId = building.companyId.ifBlank { null }, companyName = building.companyName.ifBlank { null }, actorCode = actor.employeeCode)
             logAudit(actor.employeeCode, "ORG_FLOOR_SAVED", "Saved floor '$cleanName' in ${building.name} (${building.companyName}).")
             entity
         }
@@ -507,10 +530,12 @@ class EnterprisePortalRepository(
                 }
                 if (linkedEmployees) {
                     enterpriseDao.upsertOrgFloor(floor.copy(isActive = false, updatedAt = System.currentTimeMillis()))
+                    operationsSyncRepository?.publishOrgStructure(companyId = floor.companyId.ifBlank { null }, companyName = floor.companyName.ifBlank { null }, actorCode = actor.employeeCode)
                     logAudit(actor.employeeCode, "ORG_FLOOR_SOFT_DEACTIVATED", "Deactivated floor '${floor.name}' (staff history preserved).")
                     "Deactivated '${floor.name}' because employees reference it."
                 } else {
                     enterpriseDao.deleteOrgFloorById(floor.id)
+                    operationsSyncRepository?.publishOrgStructure(companyId = floor.companyId.ifBlank { null }, companyName = floor.companyName.ifBlank { null }, actorCode = actor.employeeCode)
                     logAudit(actor.employeeCode, "ORG_FLOOR_DELETED", "Deleted unreferenced floor '${floor.name}'.")
                     "Deleted floor '${floor.name}'."
                 }
@@ -536,6 +561,7 @@ class EnterprisePortalRepository(
                 updatedAt = System.currentTimeMillis()
             )
             enterpriseDao.upsertMasterOption(entity)
+            operationsSyncRepository?.publishOrgStructure(actorCode = actor.employeeCode)
             logAudit(actor.employeeCode, "MASTER_OPTION_SAVED", "Saved $optionType option '$cleanValue'.")
             entity
         }
@@ -546,6 +572,7 @@ class EnterprisePortalRepository(
             runCatching {
                 requireAdmin(actor)
                 enterpriseDao.upsertMasterOption(option.copy(isActive = isActive, updatedAt = System.currentTimeMillis()))
+                operationsSyncRepository?.publishOrgStructure(actorCode = actor.employeeCode)
                 logAudit(actor.employeeCode, "MASTER_OPTION_STATUS", "${if (isActive) "Activated" else "Deactivated"} ${option.optionType} '${option.value}'.")
             }
         }
@@ -575,6 +602,7 @@ class EnterprisePortalRepository(
                 updatedAt = System.currentTimeMillis()
             )
             enterpriseDao.upsertShiftConfig(entity)
+            operationsSyncRepository?.publishOrgStructure(actorCode = actor.employeeCode)
             logAudit(actor.employeeCode, "SHIFT_CONFIG_SAVED", "Saved shift code '$cleanCode' ($cleanName ${startTime.trim()}–${endTime.trim()}).")
             entity
         }
@@ -589,10 +617,12 @@ class EnterprisePortalRepository(
                 }
                 if (usedInRoster) {
                     enterpriseDao.upsertShiftConfig(config.copy(isActive = false, updatedAt = System.currentTimeMillis()))
+                    operationsSyncRepository?.publishOrgStructure(actorCode = actor.employeeCode)
                     logAudit(actor.employeeCode, "SHIFT_CONFIG_DEACTIVATED", "Deactivated shift '${config.code}' (used in roster history).")
                     "Deactivated shift '${config.code}' instead of deleting because rosters reference it."
                 } else {
                     enterpriseDao.deleteShiftConfigById(config.id)
+                    operationsSyncRepository?.publishOrgStructure(actorCode = actor.employeeCode)
                     logAudit(actor.employeeCode, "SHIFT_CONFIG_DELETED", "Deleted unreferenced shift '${config.code}'.")
                     "Deleted shift '${config.code}'."
                 }
@@ -692,6 +722,7 @@ class EnterprisePortalRepository(
                 )
             )
             logAudit(actor.employeeCode, "EMPLOYEE_MASTER_CREATED", "Created employee $cleanCode ($cleanName) in ${entity.companyName} / $buildingName / $floorName.")
+            publishDirectorySync(entity.companyId, entity.companyName, actor.employeeCode)
             entity
         }
     }
@@ -772,6 +803,7 @@ class EnterprisePortalRepository(
                 )
             }
             logAudit(actor.employeeCode, "EMPLOYEE_MASTER_UPDATED", "Updated Employee Master for ${updated.employeeCode} (${updated.companyName} / ${updated.buildingName} / ${updated.assignedFloorName}).")
+            publishDirectorySync(updated.companyId, updated.companyName, actor.employeeCode)
             updated
         }
     }
@@ -888,6 +920,14 @@ class EnterprisePortalRepository(
                 status = PasswordResetStatus.PENDING
             )
             enterpriseDao.upsertPasswordResetRequest(req)
+            operationsSyncRepository?.submitStaffRequest(
+                employee = employee,
+                requestType = com.example.data.remote.StaffRequestType.PASSWORD_RESET,
+                title = "Password Reset Request (${employee.employeeCode})",
+                reason = req.reason,
+                explicitRequestId = req.id,
+                explicitTicketCode = "PWD-${employee.employeeCode}"
+            )
             enterpriseDao.insertPasswordAudit(
                 PasswordAuditEntity(
                     employeeCode = employee.employeeCode,
@@ -938,7 +978,14 @@ class EnterprisePortalRepository(
                         )
                     )
                 }
+                operationsSyncRepository?.decideStaffRequest(
+                    approver = admin,
+                    requestId = requestId,
+                    newStatus = com.example.data.remote.StaffRequestStatus.APPROVED,
+                    remarks = notes.trim().ifBlank { "Temporary password issued" }
+                )
             }
+            publishDirectorySync(updated.companyId, updated.companyName, admin.employeeCode)
             enterpriseDao.insertPasswordAudit(
                 PasswordAuditEntity(
                     employeeCode = target.employeeCode,
@@ -1039,6 +1086,7 @@ class EnterprisePortalRepository(
                 updatedByCode = actor.employeeCode
             )
             enterpriseDao.upsertWeeklyRoster(roster)
+            operationsSyncRepository?.publishWeeklyRosters(companyName = roster.companyName.ifBlank { null }, actorCode = actor.employeeCode)
             logAudit(actor.employeeCode, "WEEKLY_ROSTER_CREATED", "Created weekly office duty roster for week $monday.")
             roster
         }
@@ -1084,6 +1132,7 @@ class EnterprisePortalRepository(
                 enterpriseDao.upsertWeeklyRoster(
                     roster.copy(updatedByCode = actor.employeeCode, updatedAt = System.currentTimeMillis())
                 )
+                operationsSyncRepository?.publishWeeklyRosters(companyName = roster.companyName.ifBlank { null }, actorCode = actor.employeeCode)
             }
             toAdd.size
         }
@@ -1111,6 +1160,7 @@ class EnterprisePortalRepository(
             enterpriseDao.findWeeklyRosterById(entry.rosterId)?.let { r ->
                 enterpriseDao.upsertWeeklyRoster(r.copy(updatedByCode = actor.employeeCode, updatedAt = System.currentTimeMillis()))
             }
+            operationsSyncRepository?.publishWeeklyRosters(companyName = entry.companyName.ifBlank { null }, actorCode = actor.employeeCode)
             updated
         }
     }
@@ -1134,6 +1184,7 @@ class EnterprisePortalRepository(
                 updatedAt = System.currentTimeMillis()
             )
             enterpriseDao.upsertWeeklyRoster(updated)
+            operationsSyncRepository?.publishWeeklyRosters(companyName = updated.companyName.ifBlank { null }, actorCode = actor.employeeCode)
             logAudit(actor.employeeCode, "WEEKLY_ROSTER_$newStatus", "Set weekly roster ${roster.weekStartDate} to $newStatus (${entries.size} staff).")
             updated
         }
@@ -1176,6 +1227,7 @@ class EnterprisePortalRepository(
                 )
             }
             enterpriseDao.upsertWeeklyRosterEntries(copied)
+            operationsSyncRepository?.publishWeeklyRosters(companyName = targetRoster.companyName.ifBlank { null }, actorCode = actor.employeeCode)
             logAudit(actor.employeeCode, "WEEKLY_ROSTER_COPIED", "Copied ${copied.size} staff entries from ${sourceRoster.weekStartDate} to $targetMonday.")
             targetRoster
         }
@@ -1249,6 +1301,7 @@ class EnterprisePortalRepository(
                 )
             }
             enterpriseDao.upsertWeeklyRosterEntries(entries)
+            operationsSyncRepository?.publishWeeklyRosters(companyName = roster.companyName.ifBlank { null }, actorCode = actor.employeeCode)
             enterpriseDao.insertRosterImportHistory(
                 RosterImportHistoryEntity(
                     fileName = preview.fileName,
@@ -1800,6 +1853,7 @@ class EnterprisePortalRepository(
                 assignedSiteName = cleanSite
             )
             officeOsDao.upsertEmployee(adminEntity)
+            publishDirectorySync(company.id, company.name, superAdmin.employeeCode)
             enterpriseDao.insertPasswordAudit(
                 PasswordAuditEntity(
                     employeeCode = adminEntity.employeeCode,
@@ -1877,6 +1931,7 @@ class EnterprisePortalRepository(
                 syncStatus = SyncState.PENDING
             )
             officeOsDao.upsertEmployee(updated)
+            publishDirectorySync(targetCompany.id, targetCompany.name, superAdmin.employeeCode)
             enterpriseDao.insertPasswordAudit(
                 PasswordAuditEntity(
                     employeeCode = updated.employeeCode,
@@ -1911,6 +1966,7 @@ class EnterprisePortalRepository(
                 throw SecurityException("Super Admin accounts cannot be deleted.")
             }
             officeOsDao.deleteEmployeeById(existing.id)
+            publishDirectorySync(existing.companyId, existing.companyName, superAdmin.employeeCode)
             enterpriseDao.insertPasswordAudit(
                 PasswordAuditEntity(
                     employeeCode = existing.employeeCode,
@@ -1955,6 +2011,7 @@ class EnterprisePortalRepository(
                 syncStatus = SyncState.PENDING
             )
             officeOsDao.upsertEmployee(updated)
+            publishDirectorySync(updated.companyId, updated.companyName, superAdmin.employeeCode)
             enterpriseDao.insertPasswordAudit(
                 PasswordAuditEntity(
                     employeeCode = updated.employeeCode,
@@ -2006,6 +2063,7 @@ class EnterprisePortalRepository(
                 updatedAt = System.currentTimeMillis()
             )
             enterpriseDao.upsertCompany(updated)
+            cloudSyncRepository?.publishCompanyRegistry(updated)
             logAudit(
                 superAdmin.employeeCode,
                 "COMPANY_ADMIN_LIMIT_UPDATED",
@@ -2042,6 +2100,7 @@ class EnterprisePortalRepository(
                 updatedAt = System.currentTimeMillis()
             )
             enterpriseDao.upsertCompany(updated)
+            cloudSyncRepository?.publishCompanyRegistry(updated)
             logAudit(
                 superAdmin.employeeCode,
                 "COMPANY_SUBSCRIPTION_UPDATED",

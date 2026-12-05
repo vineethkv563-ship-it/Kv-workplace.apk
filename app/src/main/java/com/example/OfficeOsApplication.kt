@@ -68,6 +68,15 @@ class OfficeOsApplication : Application() {
     var cloudSyncRepository: com.example.data.remote.FirestoreCloudSyncRepository? = null
         private set
 
+    var centralBackupRepository: com.example.data.remote.CentralBackupRepository? = null
+        private set
+
+    var cloudPhotoMediaService: com.example.data.remote.CloudPhotoMediaService? = null
+        private set
+
+    var operationsSyncRepository: com.example.data.remote.CompanyOperationsSyncRepository? = null
+        private set
+
     lateinit var batteryMonitoringRepository: BatteryMonitoringRepository
         private set
 
@@ -93,11 +102,45 @@ class OfficeOsApplication : Application() {
                     workplaceModeDao = database.workplaceModeDao(),
                     enterpriseDao = database.enterprisePortalDao(),
                     secureVault = secureVault
-                )
+                ).also { it.startNetworkMonitor(this) }
             } else {
                 null
             }
         }.getOrNull()
+
+        cloudPhotoMediaService = cloudSyncRepository?.let {
+            runCatching { com.example.data.remote.CloudPhotoMediaService(this) }.getOrNull()
+        }
+
+        operationsSyncRepository = cloudSyncRepository?.let { cloud ->
+            cloudPhotoMediaService?.let { media ->
+                runCatching {
+                    com.example.data.remote.CompanyOperationsSyncRepository(
+                        context = this,
+                        officeOsDao = database.officeOsDao(),
+                        workplaceModeDao = database.workplaceModeDao(),
+                        housekeepingDao = database.housekeepingDao(),
+                        masterOpsDao = database.masterOpsDao(),
+                        enterpriseDao = database.enterprisePortalDao(),
+                        secureVault = secureVault,
+                        cloudPhotoMediaService = media
+                    ).also { ops -> cloud.attachOperationsSync(ops) }
+                }.getOrNull()
+            }
+        }
+
+        centralBackupRepository = cloudSyncRepository?.let { cloud ->
+            runCatching {
+                com.example.data.remote.CentralBackupRepository(
+                    context = this,
+                    officeOsDao = database.officeOsDao(),
+                    workplaceModeDao = database.workplaceModeDao(),
+                    enterpriseDao = database.enterprisePortalDao(),
+                    secureVault = secureVault,
+                    cloudSyncRepository = cloud
+                )
+            }.getOrNull()
+        }
 
         repository = OfficeOsRepository(
             context = this,
@@ -109,7 +152,9 @@ class OfficeOsApplication : Application() {
             excelReportExporter = ExcelReportExporter(this),
             workplaceModeDao = database.workplaceModeDao(),
             enterpriseDao = database.enterprisePortalDao(),
-            cloudSyncRepository = cloudSyncRepository
+            cloudSyncRepository = cloudSyncRepository,
+            centralBackupRepository = centralBackupRepository,
+            operationsSyncRepository = operationsSyncRepository
         )
 
         batteryMonitoringRepository = BatteryMonitoringRepository(
@@ -125,7 +170,9 @@ class OfficeOsApplication : Application() {
             housekeepingDao = database.housekeepingDao(),
             secureVault = secureVault,
             locationEngine = locationEngine,
-            pdfExporter = HousekeepingPdfExporter(this)
+            pdfExporter = HousekeepingPdfExporter(this),
+            cloudSyncRepository = cloudSyncRepository,
+            operationsSyncRepository = operationsSyncRepository
         )
 
         profileRepository = ProfileRepository(
@@ -139,7 +186,9 @@ class OfficeOsApplication : Application() {
             housekeepingDao = database.housekeepingDao(),
             masterOpsDao = database.masterOpsDao(),
             secureVault = secureVault,
-            workplaceModeDao = database.workplaceModeDao()
+            workplaceModeDao = database.workplaceModeDao(),
+            cloudSyncRepository = cloudSyncRepository,
+            operationsSyncRepository = operationsSyncRepository
         )
 
         workplaceModeRepository = WorkplaceModeRepository(
@@ -147,7 +196,8 @@ class OfficeOsApplication : Application() {
             officeOsDao = database.officeOsDao(),
             workplaceModeDao = database.workplaceModeDao(),
             enterpriseDao = database.enterprisePortalDao(),
-            cloudSyncRepository = cloudSyncRepository
+            cloudSyncRepository = cloudSyncRepository,
+            operationsSyncRepository = operationsSyncRepository
         )
 
         enterprisePortalRepository = EnterprisePortalRepository(
@@ -157,7 +207,9 @@ class OfficeOsApplication : Application() {
             masterOpsDao = database.masterOpsDao(),
             housekeepingDao = database.housekeepingDao(),
             workplaceModeDao = database.workplaceModeDao(),
-            secureVault = secureVault
+            secureVault = secureVault,
+            cloudSyncRepository = cloudSyncRepository,
+            operationsSyncRepository = operationsSyncRepository
         )
 
         companyVerificationRepository = CompanyVerificationRepository(

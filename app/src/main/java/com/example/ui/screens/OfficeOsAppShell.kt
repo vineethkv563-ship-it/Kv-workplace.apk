@@ -4,6 +4,7 @@ import android.app.Activity
 import android.content.Intent
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -66,6 +67,7 @@ import com.example.R
 import com.example.data.local.MovementAlertStatus
 import com.example.data.local.UserRole
 import com.example.device.KioskLauncherController
+import com.example.device.StaffNotificationGuard
 import com.example.ui.components.StatusPill
 import com.example.ui.theme.AmberShift
 import com.example.ui.theme.AmberSoft
@@ -77,6 +79,8 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.credentials.CredentialManager
 import com.example.data.local.BatteryAlertStatus
 import com.example.data.local.PasswordResetStatus
+import com.example.data.remote.ConnectOwnGoogleSyncBanner
+import com.example.data.remote.SyncStatusIconBadge
 import com.example.data.remote.attemptAutoSignIn
 import com.example.data.remote.authStateFlow
 import com.example.ui.viewmodel.BatteryMonitoringViewModel
@@ -140,6 +144,9 @@ fun OfficeOsAppShell(
     val enterpriseState by enterpriseViewModel.uiState.collectAsStateWithLifecycle()
     val companyState by companyViewModel.uiState.collectAsStateWithLifecycle()
     val batteryState by batteryViewModel.uiState.collectAsStateWithLifecycle()
+    val centralBackupState by viewModel.centralBackupUiState.collectAsStateWithLifecycle()
+    val companyRequests by viewModel.companyRequests.collectAsStateWithLifecycle()
+    val latestAdminUpdate by viewModel.latestAdminUpdate.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
     val context = LocalContext.current
     val activity = context as? Activity
@@ -160,10 +167,24 @@ fun OfficeOsAppShell(
         )
     }
 
+    // Strictly guarantee Staff Mode Notification Blocking NEVER affects Admin, Super Admin,
+    // Supervisor, or signed-out sessions inside MainActivity / OfficeOsAppShell.
+    LaunchedEffect(uiState.currentUser?.role) {
+        if (uiState.currentUser?.role != UserRole.EMPLOYEE) {
+            StaffNotificationGuard.deactivate(context)
+        }
+    }
+
     LaunchedEffect(uiState.statusBanner) {
         val message = uiState.statusBanner ?: return@LaunchedEffect
         snackbarHostState.showSnackbar(message)
         viewModel.clearStatusBanner()
+    }
+
+    LaunchedEffect(latestAdminUpdate?.eventId) {
+        val event = latestAdminUpdate ?: return@LaunchedEffect
+        snackbarHostState.showSnackbar("Live Update: ${event.title} — ${event.message}")
+        viewModel.dismissLatestAdminUpdate()
     }
 
     LaunchedEffect(hkState.statusBanner) {
@@ -201,7 +222,7 @@ fun OfficeOsAppShell(
     LaunchedEffect(hkState.pendingShareIntent) {
         val shareIntent = hkState.pendingShareIntent ?: return@LaunchedEffect
         runCatching {
-            context.startActivity(Intent.createChooser(shareIntent, "Share Housekeeping PDF Report"))
+            context.startActivity(Intent.createChooser(shareIntent, "Export / Share KV Workplace File"))
         }
         housekeepingViewModel.consumeShareIntent()
     }
@@ -304,13 +325,37 @@ fun OfficeOsAppShell(
             ?: "Carelon"
         code to name
     }
-    LaunchedEffect(firebaseUser?.uid, activeCloudCompanyId, activeCloudCompanyMeta.first, activeCloudCompanyMeta.second) {
+    LaunchedEffect(
+        firebaseUser?.uid,
+        activeCloudCompanyId,
+        activeCloudCompanyMeta.first,
+        activeCloudCompanyMeta.second,
+        currentUser?.role,
+        currentUser?.isSuperAdmin,
+        currentUser?.employeeCode
+    ) {
         if (firebaseUser != null) {
+            val isSuper = currentUser != null && currentUser.role == UserRole.ADMIN &&
+                (currentUser.isSuperAdmin || currentUser.employeeCode.equals("admin", ignoreCase = true))
+            val portalRole = when {
+                currentUser == null -> "PRE_LOGIN"
+                isSuper -> "SUPER_ADMIN"
+                currentUser.role == UserRole.ADMIN -> "ADMIN"
+                currentUser.role == UserRole.SUPERVISOR -> "SUPERVISOR"
+                else -> "STAFF"
+            }
             viewModel.startLiveCloudSync(
                 companyId = activeCloudCompanyId,
                 companyCode = activeCloudCompanyMeta.first,
-                companyName = activeCloudCompanyMeta.second
+                companyName = activeCloudCompanyMeta.second,
+                portalRole = portalRole
             )
+            viewModel.updateActiveCloudPortalRole(portalRole)
+            if (isSuper) {
+                viewModel.startSuperAdminBackupMonitoring()
+            } else {
+                viewModel.stopSuperAdminBackupMonitoring()
+            }
         } else {
             viewModel.stopLiveCloudSync()
         }
@@ -366,16 +411,31 @@ fun OfficeOsAppShell(
     }
 
     if (uiState.isLoading || (currentUser != null && currentUser.role == UserRole.EMPLOYEE)) {
-        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+        val isEmployeeHandoff = currentUser?.role == UserRole.EMPLOYEE
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .then(
+                    if (isEmployeeHandoff) {
+                        Modifier.background(androidx.compose.ui.graphics.Color.Black)
+                    } else {
+                        Modifier
+                    }
+                ),
+            contentAlignment = Alignment.Center
+        ) {
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                CircularProgressIndicator()
-                if (currentUser?.role == UserRole.EMPLOYEE) {
+                CircularProgressIndicator(
+                    color = if (isEmployeeHandoff) androidx.compose.ui.graphics.Color.White else MaterialTheme.colorScheme.primary
+                )
+                if (isEmployeeHandoff) {
                     Text(
-                        text = "Opening KV Workplace Launcher...",
-                        style = MaterialTheme.typography.bodyMedium
+                        text = "Opening Staff Portal...",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = androidx.compose.ui.graphics.Color(0xFFA0ABBE)
                     )
                 }
             }
@@ -413,7 +473,19 @@ fun OfficeOsAppShell(
                             companyViewModel.confirmVerifiedCompany {
                                 preAuthStage = PreAuthStage.LOGIN
                             }
-                        }
+                        },
+                        syncStatus = uiState.cloudSyncStatus,
+                        onGoogleAuthSuccess = {
+                            viewModel.startLiveCloudSync(
+                                companyId = activeCloudCompanyId,
+                                companyCode = activeCloudCompanyMeta.first,
+                                companyName = activeCloudCompanyMeta.second,
+                                portalRole = "PRE_LOGIN"
+                            )
+                            viewModel.showStatus("Personal Google Account connected! Enter your Company Code to sync.")
+                        },
+                        onGoogleAuthError = viewModel::showStatus,
+                        onForceSyncNow = { viewModel.forceCloudSyncNow(pushLocalFirst = false) }
                     )
                 }
 
@@ -531,6 +603,11 @@ fun OfficeOsAppShell(
                         }
                     },
                     actions = {
+                        SyncStatusIconBadge(
+                            syncStatus = uiState.cloudSyncStatus,
+                            onRetryClick = { viewModel.forceCloudSyncNow(pushLocalFirst = true) },
+                            onStatusHint = viewModel::showStatus
+                        )
                         StatusPill(
                             label = if (isFestivalMode) "FESTIVAL" else "DUTY",
                             containerColor = if (isFestivalMode) AmberSoft else EmeraldSoft,
@@ -563,7 +640,22 @@ fun OfficeOsAppShell(
                 )
             }
         ) { innerPadding ->
-            SupervisorDashboardScreen(
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding)
+            ) {
+                if (!uiState.cloudSyncStatus.isConnected) {
+                    ConnectOwnGoogleSyncBanner(
+                        syncStatus = uiState.cloudSyncStatus,
+                        message = "Live staff photos & updates paused • Connect with your own Google account (Admin email not needed)",
+                        onConnected = { viewModel.forceCloudSyncNow(pushLocalFirst = true) },
+                        onError = viewModel::showStatus,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                    )
+                }
+                Box(modifier = Modifier.weight(1f)) {
+                    SupervisorDashboardScreen(
                 officeState = uiState,
                 hkState = hkState,
                 masterState = masterState,
@@ -595,9 +687,13 @@ fun OfficeOsAppShell(
                 onVerifyStaffPresence = { scan ->
                     housekeepingViewModel.verifyStaffPresence(currentUser, scan)
                 },
+                companyRequests = companyRequests,
+                onDecideOperationalRequest = viewModel::decideStaffOperationalRequest,
                 onShowMessage = housekeepingViewModel::showMessage,
-                modifier = Modifier.padding(innerPadding)
+                modifier = Modifier.fillMaxSize()
             )
+                }
+            }
         }
         if (showChangePasswordDialog) {
             ChangePasswordDialog(
@@ -669,12 +765,14 @@ fun OfficeOsAppShell(
     var adminAccountsTargetCompanyId by rememberSaveable { mutableStateOf<String?>(null) }
     var showBatteryDashboardSubView by rememberSaveable { mutableStateOf(false) }
     var showDutyDeviceManagementSubView by rememberSaveable { mutableStateOf(false) }
+    var showCentralBackupSubView by rememberSaveable { mutableStateOf(false) }
 
     val hasAnySubView = showMasterStaffExcelSubView || showLocationAuditSubView ||
         showAiChatbotSubView || showOrgAndShiftsSubView ||
         showPasswordsAndResetSubView || showWeeklyRosterSubView ||
         showCompanyManagementSubView || showAdminAccountsSubView ||
-        showBatteryDashboardSubView || showDutyDeviceManagementSubView
+        showBatteryDashboardSubView || showDutyDeviceManagementSubView ||
+        (isSuperAdmin && showCentralBackupSubView)
 
     fun closeAllSubViews() {
         showMasterStaffExcelSubView = false
@@ -687,6 +785,7 @@ fun OfficeOsAppShell(
         showAdminAccountsSubView = false
         showBatteryDashboardSubView = false
         showDutyDeviceManagementSubView = false
+        showCentralBackupSubView = false
     }
 
     BackHandler(enabled = hasAnySubView || selectedRoute != adminDestinations.first().route) {
@@ -733,6 +832,7 @@ fun OfficeOsAppShell(
                                 )
                                 Text(
                                     text = when {
+                                        showCentralBackupSubView && isSuperAdmin -> "Super Admin • Centralized Backup & Sync"
                                         showCompanyManagementSubView -> "Super Admin • Company Management"
                                         showAdminAccountsSubView -> "Super Admin • Company Admin Accounts"
                                         showBatteryDashboardSubView -> "Duty-Hours Battery Consumption"
@@ -752,6 +852,11 @@ fun OfficeOsAppShell(
                         }
                     },
                     actions = {
+                        SyncStatusIconBadge(
+                            syncStatus = uiState.cloudSyncStatus,
+                            onRetryClick = { viewModel.forceCloudSyncNow(pushLocalFirst = true) },
+                            onStatusHint = viewModel::showStatus
+                        )
                         StatusPill(
                             label = if (isFestivalMode) "FESTIVAL" else "DUTY",
                             containerColor = if (isFestivalMode) AmberSoft else EmeraldSoft,
@@ -841,8 +946,51 @@ fun OfficeOsAppShell(
                     }
                 }
 
-                Box(modifier = Modifier.weight(1f)) {
+                Column(modifier = Modifier.weight(1f)) {
+                    if (!uiState.cloudSyncStatus.isConnected) {
+                        ConnectOwnGoogleSyncBanner(
+                            syncStatus = uiState.cloudSyncStatus,
+                            message = "Live sync paused • Connect your Google account so all staff phones automatically receive your updates",
+                            onConnected = { viewModel.forceCloudSyncNow(pushLocalFirst = true) },
+                            onError = viewModel::showStatus,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                        )
+                    }
+                    Box(modifier = Modifier.weight(1f)) {
                     when {
+                        showCentralBackupSubView && isSuperAdmin -> SuperAdminCentralBackupScreen(
+                            isSuperAdmin = isSuperAdmin,
+                            companies = companyState.companies,
+                            allEmployees = uiState.allEmployees,
+                            cloudSyncStatus = uiState.cloudSyncStatus,
+                            backupState = centralBackupState,
+                            onGoogleAuthSuccess = {
+                                viewModel.startSuperAdminBackupMonitoring()
+                                viewModel.forceCloudSyncNow(pushLocalFirst = true)
+                            },
+                            onGoogleAuthError = { msg -> viewModel.showStatus(msg) },
+                            onDisconnectCloudSync = { viewModel.stopLiveCloudSync() },
+                            onSyncAllNow = { viewModel.forceCloudSyncNow(pushLocalFirst = true) },
+                            onBackupAllCompanies = { viewModel.backupAllCompaniesNow() },
+                            onBackupCompany = { company -> viewModel.backupCompanyNow(company) },
+                            onSyncCompany = { company ->
+                                viewModel.forceCloudSyncNow(pushLocalFirst = true, companyIdOverride = company.id)
+                            },
+                            onVerifyBackupIntegrity = { snap -> viewModel.verifyBackupIntegrity(snap) },
+                            onRestoreBackup = { snap -> viewModel.restoreVerifiedBackup(snap) },
+                            onSaveBackupSchedule = { enabled, intervalHours, retention ->
+                                viewModel.updateAutoBackupSchedule(enabled, intervalHours, retention)
+                            },
+                            onRetryFailedSync = { audit -> viewModel.retryFailedSyncAudit(audit) },
+                            onResolveFailedSync = { auditId -> viewModel.resolveFailedSyncAudit(auditId) },
+                            onUpdateCompanyMemberSyncRole = { cid, uid, code, role ->
+                                viewModel.setCompanyMemberSyncRole(cid, uid, code, role)
+                            },
+                            onChangeSuperAdminEmail = { currEmail, currPass, newEmail, confEmail, onDone ->
+                                viewModel.changeSuperAdminBackupEmail(currEmail, currPass, newEmail, confEmail, onDone)
+                            }
+                        )
+
                         showCompanyManagementSubView -> SuperAdminCompanyManagementScreen(
                             actor = currentUser,
                             allEmployees = uiState.allEmployees,
@@ -1050,6 +1198,9 @@ fun OfficeOsAppShell(
                                     adminAccountsTargetCompanyId = null
                                     showAdminAccountsSubView = true
                                 },
+                                onOpenCentralBackup = {
+                                    if (isSuperAdmin) showCentralBackupSubView = true
+                                },
                                 onOpenBatteryMonitoring = { showBatteryDashboardSubView = true },
                                 onOpenDutyDeviceManagement = { showDutyDeviceManagementSubView = true },
                                 onNavigateTab = { route ->
@@ -1123,6 +1274,60 @@ fun OfficeOsAppShell(
                                 },
                                 onUnassignEmployee = { assignment ->
                                     housekeepingViewModel.unassign(currentUser.employeeCode, currentUser.role, assignment)
+                                },
+                                companyRequests = companyRequests,
+                                onDecideOperationalRequest = viewModel::decideStaffOperationalRequest,
+                                activeCompanyName = (activeScopedCompany?.name ?: verifiedCompanyName).ifBlank { "KV Workplace" },
+                                onPreviewBulkQrFile = { uri, fileName, companyName ->
+                                    housekeepingViewModel.previewBulkQrFile(
+                                        actorRole = currentUser.role,
+                                        uri = uri,
+                                        fileName = fileName,
+                                        defaultCompanyName = companyName
+                                    )
+                                },
+                                onConfirmBulkQrImport = {
+                                    housekeepingViewModel.confirmBulkQrImport(
+                                        actorCode = currentUser.employeeCode,
+                                        actorRole = currentUser.role
+                                    )
+                                },
+                                onDismissBulkQrPreview = housekeepingViewModel::dismissBulkQrPreview,
+                                onDownloadBulkQrTemplate = { companyName ->
+                                    housekeepingViewModel.downloadBulkQrTemplate(
+                                        actorRole = currentUser.role,
+                                        companyName = companyName
+                                    )
+                                },
+                                onExportBulkQrZip = { zones, companyName ->
+                                    housekeepingViewModel.exportBulkQrZip(
+                                        actorRole = currentUser.role,
+                                        zones = zones,
+                                        companyName = companyName
+                                    )
+                                },
+                                onSaveBulkQrZipToUri = { uri, zones, companyName ->
+                                    housekeepingViewModel.saveBulkQrZipToUri(
+                                        actorRole = currentUser.role,
+                                        uri = uri,
+                                        zones = zones,
+                                        companyName = companyName
+                                    )
+                                },
+                                onExportBulkQrPdf = { zones, companyName ->
+                                    housekeepingViewModel.exportBulkQrPdf(
+                                        actorRole = currentUser.role,
+                                        zones = zones,
+                                        companyName = companyName
+                                    )
+                                },
+                                onSaveBulkQrPdfToUri = { uri, zones, companyName ->
+                                    housekeepingViewModel.saveBulkQrPdfToUri(
+                                        actorRole = currentUser.role,
+                                        uri = uri,
+                                        zones = zones,
+                                        companyName = companyName
+                                    )
                                 }
                             )
 
@@ -1193,7 +1398,12 @@ fun OfficeOsAppShell(
                                     }
                                     val targetCompCode = activeScopedCompany?.companyCode ?: activeCloudCompanyMeta.first
                                     val targetCompName = activeScopedCompany?.name ?: activeCloudCompanyMeta.second
-                                    viewModel.startLiveCloudSync(targetCompId, targetCompCode, targetCompName)
+                                    viewModel.startLiveCloudSync(
+                                        targetCompId,
+                                        targetCompCode,
+                                        targetCompName,
+                                        portalRole = if (isSuperAdmin) "SUPER_ADMIN" else "ADMIN"
+                                    )
                                     viewModel.forceCloudSyncNow(pushLocalFirst = true, companyIdOverride = targetCompId)
                                 },
                                 onGoogleAuthError = viewModel::showStatus,
@@ -1226,6 +1436,7 @@ fun OfficeOsAppShell(
                                 onImportShiftRosterFromUri = viewModel::importShiftRosterFromUri
                             )
                         }
+                    }
                     }
                 }
             }

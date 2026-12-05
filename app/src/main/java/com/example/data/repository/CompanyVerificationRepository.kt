@@ -378,6 +378,62 @@ class CompanyVerificationRepository(
 
         val prefs = secureVault.getSnapshot()
         val fingerprint = secureVault.getOrCreateDeviceFingerprint()
+        val isLocalDevLoopback = prefs.serverBaseUrl.trim()
+            .equals(SessionPreferences.DEFAULT_SERVER_URL, ignoreCase = true)
+
+        // Fast-path: Check centralized Firebase Cloud company registry FIRST when no custom REST
+        // server URL is configured so real phones never stall waiting for emulator loopback 10.0.2.2.
+        if (isLocalDevLoopback && cloudSyncRepository?.isCloudAuthenticated() == true) {
+            val cloudLookup = cloudSyncRepository.lookupCompanyByCode(normalizedCode).getOrNull()
+            if (cloudLookup != null) {
+                val nowTs = System.currentTimeMillis()
+                val existingById = enterpriseDao.findCompanyById(cloudLookup.companyId)
+                val isActiveCloud = cloudLookup.companyStatus.equals(CompanyStatus.ACTIVE, ignoreCase = true)
+                val syncedCompany = (existingById ?: CompanyEntity(
+                    id = cloudLookup.companyId,
+                    name = cloudLookup.companyName,
+                    companyCode = cloudLookup.companyCode,
+                    createdAt = nowTs
+                )).copy(
+                    id = cloudLookup.companyId,
+                    name = cloudLookup.companyName,
+                    companyCode = cloudLookup.companyCode,
+                    companyStatus = cloudLookup.companyStatus,
+                    isActive = isActiveCloud,
+                    updatedAt = nowTs
+                )
+                enterpriseDao.upsertCompany(syncedCompany)
+                if (!isActiveCloud) {
+                    return@withContext CompanyVerifyOutcome.Inactive(
+                        companyName = syncedCompany.name,
+                        message = "Company Account Inactive"
+                    )
+                }
+                val device = enterpriseDao.findCompanyDevice(syncedCompany.id, fingerprint)
+                if (device != null && device.status == CompanyDeviceStatus.REVOKED) {
+                    return@withContext CompanyVerifyOutcome.Inactive(
+                        companyName = syncedCompany.name,
+                        message = "Company access has been revoked for this device by an administrator."
+                    )
+                }
+                val verifiedRecord = VerifiedCompanyRecord(
+                    companyId = syncedCompany.id,
+                    companyCode = syncedCompany.companyCode,
+                    companyName = syncedCompany.name,
+                    companyLogo = syncedCompany.logoPath,
+                    companyStatus = CompanyStatus.ACTIVE,
+                    verifiedRemotely = true
+                )
+                logAudit(
+                    actor = "PRE_AUTH",
+                    action = "COMPANY_VERIFIED_CLOUD_FIRESTORE",
+                    detail = "Verified active company ${verifiedRecord.companyCode} (${verifiedRecord.companyName}) via centralized cloud registry.",
+                    severity = "INFO"
+                )
+                return@withContext CompanyVerifyOutcome.Verified(verifiedRecord)
+            }
+        }
+
         val remoteResult = backendClient.verifyCompany(
             serverBaseUrl = prefs.serverBaseUrl,
             companyCode = normalizedCode,
@@ -565,6 +621,15 @@ class CompanyVerificationRepository(
                         manufacturer = deviceAssociation.manufacturer,
                         androidVersion = deviceAssociation.androidVersion,
                         bearerToken = prefs.authToken
+                    )
+                }
+
+                // Immediately bind real-time company sync listeners for the verified company code
+                if (cloudSyncRepository?.isCloudAuthenticated() == true) {
+                    cloudSyncRepository.startLiveCompanySync(
+                        companyId = record.companyId,
+                        companyCode = record.companyCode,
+                        companyName = record.companyName
                     )
                 }
 
@@ -834,13 +899,15 @@ class CompanyVerificationRepository(
                 )
                 "Device access revoked for ${company.name}."
             } else {
-                enterpriseDao.upsertCompany(
-                    company.copy(
-                        isActive = false,
-                        companyStatus = CompanyStatus.INACTIVE,
-                        updatedAt = System.currentTimeMillis()
-                    )
+                val deactivated = company.copy(
+                    isActive = false,
+                    companyStatus = CompanyStatus.INACTIVE,
+                    updatedAt = System.currentTimeMillis()
                 )
+                enterpriseDao.upsertCompany(deactivated)
+                if (cloudSyncRepository?.isCloudAuthenticated() == true) {
+                    cloudSyncRepository.publishCompanyRegistry(deactivated)
+                }
                 enterpriseDao.revokeAllDevicesForCompany(company.id)
                 logAudit(
                     actor = actor.employeeCode,
@@ -1082,6 +1149,9 @@ class CompanyVerificationRepository(
                 updatedAt = now
             )
             enterpriseDao.upsertCompany(entity)
+            if (cloudSyncRepository?.isCloudAuthenticated() == true) {
+                cloudSyncRepository.publishCompanyRegistry(entity)
+            }
 
             // Sync configured default shifts into shift_configs when not yet present
             if (sanitizedShifts.isNotEmpty()) {

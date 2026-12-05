@@ -121,18 +121,30 @@ class MasterOpsRepository(
     private val housekeepingDao: HousekeepingDao,
     private val masterOpsDao: MasterOpsDao,
     private val secureVault: SecureVault,
-    private val workplaceModeDao: WorkplaceModeDao? = null
+    private val workplaceModeDao: WorkplaceModeDao? = null,
+    private val cloudSyncRepository: com.example.data.remote.FirestoreCloudSyncRepository? = null,
+    private val operationsSyncRepository: com.example.data.remote.CompanyOperationsSyncRepository? = null
 ) {
     private val secureRandom = SecureRandom()
     private val claimMutex = Mutex()
     private val dateKeyFormat = SimpleDateFormat("yyyy-MM-dd", Locale.US)
+
+    private suspend fun syncAttendanceForCompany(employee: EmployeeEntity?, actorCode: String) {
+        val snap = secureVault.getSnapshot()
+        val cid = employee?.companyId?.takeIf { it.isNotBlank() } ?: snap.verifiedCompanyId ?: "comp-carelon"
+        val ccode = snap.verifiedCompanyCode?.takeIf { it.isNotBlank() } ?: "CARELONDTSS"
+        val cname = employee?.companyName?.takeIf { it.isNotBlank() } ?: snap.verifiedCompanyName ?: "Carelon"
+        cloudSyncRepository?.publishAttendanceForCompany(cid, ccode, cname, actorCode)
+    }
 
     val portalManager: MasterPortalManager = MasterPortalManager(
         context = context,
         officeOsDao = officeOsDao,
         housekeepingDao = housekeepingDao,
         masterOpsDao = masterOpsDao,
-        secureVault = secureVault
+        secureVault = secureVault,
+        cloudSyncRepository = cloudSyncRepository,
+        operationsSyncRepository = operationsSyncRepository
     )
 
     companion object {
@@ -859,6 +871,7 @@ class MasterOpsRepository(
             syncStatus = SyncState.PENDING
         )
         officeOsDao.upsertAttendance(session)
+        syncAttendanceForCompany(employee, employee.employeeCode)
         secureVault.saveDutyLockCheckpoint(
             active = true,
             shiftId = session.id,
@@ -955,6 +968,7 @@ class MasterOpsRepository(
             syncStatus = SyncState.PENDING
         )
         officeOsDao.updateAttendance(completed)
+        syncAttendanceForCompany(employee, employee.employeeCode)
         secureVault.saveDutyLockCheckpoint(active = false, shiftId = null)
 
         if (serverNowMillis < active.nineHourUnlockAt) {
@@ -1077,6 +1091,7 @@ class MasterOpsRepository(
             syncStatus = SyncState.PENDING
         )
         officeOsDao.updateAttendance(unlockedShift)
+        syncAttendanceForCompany(officeOsDao.findEmployeeById(targetEmployeeId), admin.employeeCode)
 
         val auditRecord = EmergencyShiftUnlockEntity(
             shiftId = activeShift.id,
@@ -1147,12 +1162,14 @@ class MasterOpsRepository(
                 severity = "INFO"
             )
         )
+        operationsSyncRepository?.publishOrgStructure(actorCode = admin.employeeCode)
         Result.success(entity)
     }
 
     suspend fun toggleDynamicFloor(admin: EmployeeEntity, floor: DynamicFloorEntity, active: Boolean): Result<Unit> = withContext(Dispatchers.IO) {
         if (admin.role != UserRole.ADMIN) return@withContext Result.failure(SecurityException("Admin only."))
         masterOpsDao.upsertFloor(floor.copy(isActive = active, updatedAt = System.currentTimeMillis()))
+        operationsSyncRepository?.publishOrgStructure(actorCode = admin.employeeCode)
         Result.success(Unit)
     }
 
@@ -1163,6 +1180,7 @@ class MasterOpsRepository(
         val existing = masterOpsDao.getActiveAreasForFloor(floorId)
         val area = DynamicAreaEntity(floorId = floorId, name = clean, sortOrder = existing.size, isActive = true)
         masterOpsDao.upsertArea(area)
+        operationsSyncRepository?.publishOrgStructure(actorCode = admin.employeeCode)
         Result.success(area)
     }
 
@@ -1178,6 +1196,7 @@ class MasterOpsRepository(
         val existing = masterOpsDao.getActiveLocationsForArea(areaId)
         val loc = DynamicLocationEntity(floorId = floorId, areaId = areaId, name = clean, sortOrder = existing.size, isActive = true)
         masterOpsDao.upsertLocation(loc)
+        operationsSyncRepository?.publishOrgStructure(actorCode = admin.employeeCode)
         Result.success(loc)
     }
 
@@ -1187,6 +1206,7 @@ class MasterOpsRepository(
         if (clean.isBlank()) return@withContext Result.failure(IllegalArgumentException("Category name cannot be blank."))
         val cat = ComplaintCategoryEntity(name = clean, sortOrder = masterOpsDao.countCategories(), isActive = true)
         masterOpsDao.upsertCategory(cat)
+        operationsSyncRepository?.publishOrgStructure(actorCode = admin.employeeCode)
         Result.success(cat)
     }
 
@@ -1254,6 +1274,7 @@ class MasterOpsRepository(
             syncStatus = SyncState.PENDING
         )
         housekeepingDao.upsertComplaint(complaint)
+        operationsSyncRepository?.publishComplaintWithMedia(complaint, reporter.companyId.ifBlank { null })
 
         masterOpsDao.insertComplaintHistory(
             ComplaintHistoryEntity(
@@ -1376,6 +1397,7 @@ class MasterOpsRepository(
                 syncStatus = SyncState.PENDING
             )
             housekeepingDao.updateComplaint(updated)
+            operationsSyncRepository?.publishComplaintWithMedia(updated, staff.companyId.ifBlank { null })
 
             masterOpsDao.insertComplaintHistory(
                 ComplaintHistoryEntity(
@@ -1439,6 +1461,7 @@ class MasterOpsRepository(
             syncStatus = SyncState.PENDING
         )
         housekeepingDao.updateComplaint(updated)
+        operationsSyncRepository?.publishComplaintWithMedia(updated, staff.companyId.ifBlank { null })
 
         masterOpsDao.insertComplaintHistory(
             ComplaintHistoryEntity(
@@ -1745,6 +1768,7 @@ class MasterOpsRepository(
             updatedAt = System.currentTimeMillis()
         )
         masterOpsDao.upsertMovementSettings(updated)
+        operationsSyncRepository?.publishDutyPolicy(actorCode = admin.employeeCode)
         officeOsDao.insertAuditLog(
             SecurityAuditEntity(
                 actorCode = admin.employeeCode,
@@ -2400,6 +2424,11 @@ class MasterOpsRepository(
             updatedAt = nowMillis
         )
         masterOpsDao.upsertSupervisorShiftReport(report)
+        operationsSyncRepository?.publishSupervisorShiftReports(
+            companyId = report.companyId,
+            companyName = report.companyName,
+            actorCode = supervisor.employeeCode
+        )
         recordFieldActivityAudit(
             actor = supervisor,
             companyId = report.companyId,
@@ -2439,6 +2468,11 @@ class MasterOpsRepository(
             updatedAt = nowMillis
         )
         masterOpsDao.upsertSupervisorShiftReport(updated)
+        operationsSyncRepository?.publishSupervisorShiftReports(
+            companyId = updated.companyId,
+            companyName = updated.companyName,
+            actorCode = supervisor.employeeCode
+        )
         recordFieldActivityAudit(
             actor = supervisor,
             companyId = updated.companyId,
@@ -2481,6 +2515,11 @@ class MasterOpsRepository(
             updatedAt = nowMillis
         )
         masterOpsDao.upsertSupervisorShiftReport(report)
+        operationsSyncRepository?.publishSupervisorShiftReports(
+            companyId = report.companyId,
+            companyName = report.companyName,
+            actorCode = admin.employeeCode
+        )
         Result.success(report)
     }
 
@@ -2505,6 +2544,11 @@ class MasterOpsRepository(
             updatedAt = nowMillis
         )
         masterOpsDao.upsertSupervisorShiftReport(updated)
+        operationsSyncRepository?.publishSupervisorShiftReports(
+            companyId = updated.companyId,
+            companyName = updated.companyName,
+            actorCode = actor.employeeCode
+        )
         recordFieldActivityAudit(
             actor = actor,
             companyId = updated.companyId,

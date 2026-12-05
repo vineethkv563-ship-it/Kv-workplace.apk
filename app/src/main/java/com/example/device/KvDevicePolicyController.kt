@@ -15,6 +15,7 @@ import android.provider.MediaStore
 import com.example.WorkLauncherActivity
 import com.example.data.local.AllowedAppEntity
 import com.example.data.local.DutyRestrictionPolicyEntity
+import com.example.data.local.UserRole
 import com.example.data.local.WorkAppKey
 
 data class DpcPolicyState(
@@ -89,25 +90,39 @@ object KvDevicePolicyController {
         "com.opera.browser",
         "com.microsoft.emmx",
         "com.brave.browser",
-        // Video, Social & Messaging
+        // Video, Social, Shopping & Messaging
         "com.google.android.youtube",
         "com.google.android.apps.youtube.music",
         "com.google.android.apps.youtube.kids",
         "com.instagram.android",
+        "com.instagram.barcelona",
         "com.facebook.katana",
+        "com.facebook.lite",
         "com.facebook.orca",
         "com.zhiliaoapp.musically",
         "com.ss.android.ugc.trill",
         "com.snapchat.android",
         "com.twitter.android",
+        "com.twitter.android.lite",
         "com.whatsapp",
+        "com.whatsapp.w4b",
         "org.telegram.messenger",
+        "org.telegram.messenger.web",
+        "com.viber.voip",
+        "jp.naver.line.android",
+        "com.imo.android.imoim",
+        "com.truecaller",
+        "in.mohalla.sharechat",
         "com.netflix.mediaclient",
+        "in.startv.hotstar",
+        "com.mxtech.videoplayer.ad",
         "com.reddit.frontpage",
         "com.spotify.music",
         "com.pinterest",
         "com.discord",
-        "com.linkedin.android"
+        "com.linkedin.android",
+        "com.amazon.mShop.android.shopping",
+        "com.flipkart.android"
     )
 
     /**
@@ -311,6 +326,15 @@ object KvDevicePolicyController {
         val toSuspend = computePackagesToSuspend(approved, policy)
         val toUnsuspend = BLOCKED_CONSUMER_PACKAGES.filterNot { it in toSuspend }
 
+        if (StaffNotificationGuard.isBlockingActive(context)) {
+            StaffNotificationGuard.activateForStaffMode(
+                context = context,
+                role = UserRole.EMPLOYEE,
+                approvedPackages = approved,
+                blockNotifications = policy.blockNotificationShade
+            )
+        }
+
         return runCatching {
             manager.setLockTaskPackages(admin, approved.toTypedArray())
             if (toUnsuspend.isNotEmpty()) {
@@ -361,17 +385,26 @@ object KvDevicePolicyController {
         allowedApps: List<AllowedAppEntity>,
         policy: DutyRestrictionPolicyEntity
     ) {
+        val approvedPackages = resolveApprovedPackages(context, allowedApps, policy)
+
+        // Arm Staff-Mode-only OS Notification Shield (works on both Device Owner and BYOD phones)
+        StaffNotificationGuard.activateForStaffMode(
+            context = context,
+            role = UserRole.EMPLOYEE,
+            approvedPackages = approvedPackages,
+            blockNotifications = policy.blockNotificationShade
+        )
+
         val manager = dpm(context) ?: return
         val admin = adminComponent(context)
         val isDeviceOwner = runCatching { manager.isDeviceOwnerApp(context.packageName) }.getOrDefault(false)
         val isProfileOwner = runCatching { manager.isProfileOwnerApp(context.packageName) }.getOrDefault(false)
 
         if (isDeviceOwner || isProfileOwner) {
-            val approved = resolveApprovedPackages(context, allowedApps, policy)
-            val toSuspend = computePackagesToSuspend(approved, policy)
+            val toSuspend = computePackagesToSuspend(approvedPackages, policy)
 
             runCatching {
-                manager.setLockTaskPackages(admin, approved.toTypedArray())
+                manager.setLockTaskPackages(admin, approvedPackages.toTypedArray())
             }
             runCatching {
                 if (toSuspend.isNotEmpty()) {
@@ -381,14 +414,18 @@ object KvDevicePolicyController {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 runCatching {
                     // System info only: blocks Home, Overview/Recents, Notification panel, and Global Actions
-                    val features = if (policy.blockNotificationShade && policy.blockRecentApps) {
-                        DevicePolicyManager.LOCK_TASK_FEATURE_SYSTEM_INFO
-                    } else if (policy.blockRecentApps) {
-                        DevicePolicyManager.LOCK_TASK_FEATURE_SYSTEM_INFO or
-                            DevicePolicyManager.LOCK_TASK_FEATURE_NOTIFICATIONS
-                    } else {
-                        DevicePolicyManager.LOCK_TASK_FEATURE_SYSTEM_INFO or
-                            DevicePolicyManager.LOCK_TASK_FEATURE_OVERVIEW
+                    val features = when {
+                        policy.blockNotificationShade && policy.blockRecentApps ->
+                            DevicePolicyManager.LOCK_TASK_FEATURE_SYSTEM_INFO
+                        policy.blockNotificationShade ->
+                            DevicePolicyManager.LOCK_TASK_FEATURE_SYSTEM_INFO or
+                                DevicePolicyManager.LOCK_TASK_FEATURE_OVERVIEW
+                        policy.blockRecentApps ->
+                            DevicePolicyManager.LOCK_TASK_FEATURE_SYSTEM_INFO or
+                                DevicePolicyManager.LOCK_TASK_FEATURE_NOTIFICATIONS
+                        else ->
+                            DevicePolicyManager.LOCK_TASK_FEATURE_SYSTEM_INFO or
+                                DevicePolicyManager.LOCK_TASK_FEATURE_OVERVIEW
                     }
                     manager.setLockTaskFeatures(admin, features)
                 }
@@ -407,9 +444,10 @@ object KvDevicePolicyController {
                 manager.setStatusBarDisabled(admin, policy.blockNotificationShade)
             }
             runCatching {
-                // Prevent opening apps through lock-screen notifications during Duty Mode
+                // Completely suppress lock-screen notifications, inline replies, and tap-to-open shortcuts
                 val keyguardFlags = if (policy.blockNotificationShade) {
-                    DevicePolicyManager.KEYGUARD_DISABLE_UNREDACTED_NOTIFICATIONS
+                    DevicePolicyManager.KEYGUARD_DISABLE_SECURE_NOTIFICATIONS or
+                        DevicePolicyManager.KEYGUARD_DISABLE_UNREDACTED_NOTIFICATIONS
                 } else {
                     DevicePolicyManager.KEYGUARD_DISABLE_FEATURES_NONE
                 }
@@ -435,6 +473,7 @@ object KvDevicePolicyController {
         activity: Activity,
         exitToLogin: Boolean = true
     ) {
+        StaffNotificationGuard.deactivate(activity)
         KioskLauncherController.stopKioskLockTask(activity)
 
         val manager = dpm(activity)

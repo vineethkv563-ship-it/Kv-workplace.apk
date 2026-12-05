@@ -139,6 +139,8 @@ fun SupervisorDashboardScreen(
     onReviewComplaint: (complaintId: String, approve: Boolean, remarks: String) -> Unit,
     onReassignComplaint: (complaintId: String, newEmployeeId: String?, requestOnly: Boolean) -> Unit,
     onVerifyStaffPresence: (QrScanLogEntity) -> Unit,
+    companyRequests: List<com.example.data.remote.SyncedStaffRequestRecord> = emptyList(),
+    onDecideOperationalRequest: (String, String, String) -> Unit = { _, _, _ -> },
     onShowMessage: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -356,8 +358,58 @@ fun SupervisorDashboardScreen(
             }
         }
 
+        val pendingCompanyRequests = remember(companyRequests) {
+            companyRequests.filter { it.status == com.example.data.remote.StaffRequestStatus.PENDING }
+        }
+        if (pendingCompanyRequests.isNotEmpty() && selectedTab != 9) {
+            val topReq = pendingCompanyRequests.first()
+            Surface(
+                color = AmberSoft,
+                border = BorderStroke(1.dp, AmberShift.copy(alpha = 0.65f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 4.dp)
+                    .testTag("supervisor_pending_requests_banner"),
+                shape = RoundedCornerShape(12.dp)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "LIVE STAFF REQUESTS (${pendingCompanyRequests.size} PENDING)",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = AmberShift
+                        )
+                        Text(
+                            text = "${topReq.employeeName} (${topReq.employeeCode}) • ${com.example.data.remote.StaffRequestType.displayLabel(topReq.requestType)}: ${topReq.reason}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 2
+                        )
+                    }
+                    TextButton(
+                        onClick = { selectedTab = 9 },
+                        modifier = Modifier.testTag("supervisor_open_requests_banner_btn")
+                    ) {
+                        Text("Review", color = AmberShift, fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+        }
+
+        val resolvedTabIndex = if (enterpriseViewModel == null && selectedTab > 6) {
+            (selectedTab - 1).coerceAtLeast(0)
+        } else {
+            selectedTab
+        }
         ScrollableTabRow(
-            selectedTabIndex = selectedTab,
+            selectedTabIndex = resolvedTabIndex,
             edgePadding = 8.dp
         ) {
             Tab(
@@ -436,9 +488,33 @@ fun SupervisorDashboardScreen(
                 icon = { Icon(Icons.Outlined.Verified, contentDescription = null, modifier = Modifier.size(18.dp)) },
                 modifier = Modifier.testTag("supervisor_tab_shift_report")
             )
+            Tab(
+                selected = selectedTab == 9,
+                onClick = { selectedTab = 9 },
+                text = {
+                    val reqCount = pendingCompanyRequests.size
+                    Text(if (reqCount > 0) "Requests ($reqCount)" else "Requests")
+                },
+                icon = { Icon(Icons.Outlined.FactCheck, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                modifier = Modifier.testTag("supervisor_tab_staff_requests")
+            )
         }
 
         when (selectedTab) {
+            9 -> LazyColumn(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                item {
+                    com.example.ui.components.ApproverStaffRequestsCard(
+                        requests = companyRequests,
+                        onDecideRequest = onDecideOperationalRequest
+                    )
+                }
+            }
+
             8 -> SupervisorShiftReportTab(
                 supervisor = supervisor,
                 masterState = masterState,

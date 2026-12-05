@@ -11,6 +11,7 @@ import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
+import com.example.OfficeOsApplication
 import com.example.data.local.OfficeOsDatabase
 import com.example.data.local.SecureVault
 import java.util.concurrent.TimeUnit
@@ -26,6 +27,25 @@ class SyncWorker(
         val vault = SecureVault(applicationContext)
         val prefs = vault.getSnapshot()
 
+        // 1. Centralized Firebase Firestore multi-device sync (works across any personal Google account)
+        val app = applicationContext as? OfficeOsApplication
+        val cloudSync = app?.cloudSyncRepository
+        var firestoreSynced = false
+        if (cloudSync != null && cloudSync.isCloudAuthenticated()) {
+            val companyId = prefs.verifiedCompanyId ?: "comp-carelon"
+            val companyCode = prefs.verifiedCompanyCode ?: "CARELONDTSS"
+            val companyName = prefs.verifiedCompanyName ?: "Carelon"
+            val actorCode = prefs.activeEmployeeCode ?: "DEVICE"
+            val cloudResult = cloudSync.forceFullSync(
+                companyId = companyId,
+                companyCode = companyCode,
+                companyName = companyName,
+                actorCode = actorCode,
+                pushLocalFirst = true
+            )
+            firestoreSynced = cloudResult.isSuccess
+        }
+
         val pendingAttendance = dao.getPendingAttendance()
         val pendingLocations = dao.getPendingLocationPings()
         val pendingCalls = dao.getPendingCallLogs()
@@ -33,7 +53,7 @@ class SyncWorker(
 
         val totalPending = pendingAttendance.size + pendingLocations.size + pendingCalls.size + pendingDevices.size
         if (totalPending == 0) {
-            vault.recordSyncOutcome(System.currentTimeMillis(), "All Room records up to date")
+            vault.recordSyncOutcome(System.currentTimeMillis(), "All company records synchronized")
             return Result.success()
         }
 
@@ -124,23 +144,52 @@ class SyncWorker(
                     body.acceptedDeviceIds.size
                 vault.recordSyncOutcome(
                     System.currentTimeMillis(),
-                    "Synced $syncedCount record(s) to NestJS PostgreSQL API"
+                    "Synchronized $syncedCount record(s)"
                 )
+                Result.success()
+            } else if (firestoreSynced) {
                 Result.success()
             } else {
                 vault.recordSyncOutcome(
                     System.currentTimeMillis(),
-                    "Queued $totalPending record(s) locally (HTTP ${response.code()})"
+                    "Queued $totalPending record(s) for background retry"
                 )
                 Result.retry()
             }
-        } catch (ex: Exception) {
-            vault.recordSyncOutcome(
-                System.currentTimeMillis(),
-                "Offline-first: $totalPending record(s) queued in Room (server unreachable)"
-            )
-            Result.retry()
+        } catch (_: Exception) {
+            if (firestoreSynced) {
+                Result.success()
+            } else {
+                vault.recordSyncOutcome(
+                    System.currentTimeMillis(),
+                    "Offline-first: $totalPending record(s) queued for auto-sync"
+                )
+                Result.retry()
+            }
         }
+    }
+}
+
+/**
+ * WorkManager periodic worker for Super Admin automatic centralized backups.
+ * Runs ONLY when the authenticated Firebase user is the authorized Super Admin.
+ */
+class CentralBackupWorker(
+    appContext: Context,
+    workerParams: WorkerParameters
+) : CoroutineWorker(appContext, workerParams) {
+
+    override suspend fun doWork(): Result {
+        val app = applicationContext as? OfficeOsApplication ?: return Result.success()
+        val backupRepo = app.centralBackupRepository ?: return Result.success()
+        val cloudSync = app.cloudSyncRepository ?: return Result.success()
+        if (!cloudSync.isAuthorizedSuperAdminCloudUser(backupRepo.uiState.value.config.primarySuperAdminEmail)) {
+            return Result.success()
+        }
+        val companies = app.database.enterprisePortalDao().getCompaniesSnapshot()
+        if (companies.isEmpty()) return Result.success()
+        val res = backupRepo.backupAllCompanies(companies, triggerType = "SCHEDULED")
+        return if (res.isSuccess) Result.success() else Result.retry()
     }
 }
 
@@ -169,13 +218,50 @@ object SyncScheduler {
 
     fun triggerImmediateSync(context: Context) {
         runCatching {
+            val constraints = Constraints.Builder()
+                .setRequiredNetworkType(NetworkType.CONNECTED)
+                .build()
+
             val request = OneTimeWorkRequestBuilder<SyncWorker>()
-                .setBackoffCriteria(BackoffPolicy.LINEAR, 15, TimeUnit.SECONDS)
+                .setConstraints(constraints)
+                .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 15, TimeUnit.SECONDS)
                 .build()
 
             WorkManager.getInstance(context).enqueueUniqueWork(
                 IMMEDIATE_WORK_NAME,
                 ExistingWorkPolicy.REPLACE,
+                request
+            )
+        }
+    }
+}
+
+object CentralBackupScheduler {
+    private const val BACKUP_WORK_NAME = "kv_workplace_super_admin_auto_backup"
+
+    fun scheduleAutomaticBackup(
+        context: Context,
+        enabled: Boolean,
+        intervalHours: Int,
+    ) {
+        runCatching {
+            val wm = WorkManager.getInstance(context)
+            if (!enabled) {
+                wm.cancelUniqueWork(BACKUP_WORK_NAME)
+                return
+            }
+            val clampedHours = intervalHours.coerceIn(1, 168).toLong()
+            val constraints = Constraints.Builder()
+                .setRequiredNetworkType(NetworkType.CONNECTED)
+                .build()
+            val request = PeriodicWorkRequestBuilder<CentralBackupWorker>(clampedHours, TimeUnit.HOURS)
+                .setConstraints(constraints)
+                .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 1, TimeUnit.MINUTES)
+                .build()
+
+            wm.enqueueUniquePeriodicWork(
+                BACKUP_WORK_NAME,
+                ExistingPeriodicWorkPolicy.UPDATE,
                 request
             )
         }

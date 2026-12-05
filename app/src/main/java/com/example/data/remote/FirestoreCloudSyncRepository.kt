@@ -1,8 +1,14 @@
 package com.example.data.remote
 
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
+import android.os.Build
 import android.util.Log
 import com.example.R
+import com.example.data.local.AttendanceSessionEntity
 import com.example.data.local.CompanyEntity
 import com.example.data.local.EmployeeEntity
 import com.example.data.local.EnterprisePortalDao
@@ -10,9 +16,11 @@ import com.example.data.local.GeofenceSiteEntity
 import com.example.data.local.OfficeOsDao
 import com.example.data.local.SecureVault
 import com.example.data.local.ShiftContactType
+import com.example.data.local.ShiftStatus
 import com.example.data.local.StaffGender
 import com.example.data.local.SupervisorDeploymentEntity
 import com.example.data.local.SupervisorShiftSlot
+import com.example.data.local.SyncState
 import com.example.data.local.WorkplaceMode
 import com.example.data.local.WorkplaceModeConfigEntity
 import com.example.data.local.WorkplaceModeDao
@@ -29,26 +37,51 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
-import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+
+enum class SyncIndicatorState {
+    SYNCED,
+    SYNCING,
+    PENDING,
+    OFFLINE,
+    FAILED,
+}
+
+enum class PendingSyncTopic {
+    SUPERVISORS,
+    THEME,
+    GEOFENCE,
+    DIRECTORY,
+    ATTENDANCE,
+}
 
 data class CloudSyncStatusUiState(
     val isConnected: Boolean = false,
     val isSyncing: Boolean = false,
+    val isOnline: Boolean = true,
+    val indicatorState: SyncIndicatorState = SyncIndicatorState.OFFLINE,
+    val pendingQueueCount: Int = 0,
+    /**
+     * Kept strictly internal for Super Admin verification — NEVER displayed in Staff, Supervisor,
+     * Regular Admin, or Auth UI status lines.
+     */
     val googleEmail: String? = null,
     val activeCompanyId: String? = null,
     val syncedSupervisorsCount: Int = 0,
     val syncedShiftMobilesCount: Int = 0,
+    val syncedAttendanceCount: Int = 0,
     val lastSyncedAtMillis: Long = 0L,
     val canPublishChanges: Boolean = false,
-    val statusSummary: String = "Sign in with Google to sync Supervisor Details & Shift Mobiles across phones.",
+    val statusSummary: String = "Background company synchronization standby.",
     val errorMessage: String? = null,
 )
 
@@ -60,9 +93,9 @@ data class CloudCompanyLookupResult(
 )
 
 /**
- * Pure Kotlin serialization & reconciliation helpers for Supervisor & Shift Mobile cloud sync.
- * Structured as top-level functions so JVM/Robolectric tests can verify exact field parity
- * without requiring a live network connection.
+ * Pure Kotlin serialization, conflict-resolution & sync indicator state helpers.
+ * Structured as top-level helpers so JVM/Robolectric tests can verify exact field parity,
+ * merge rules, and email-privacy invariants without requiring a live network connection.
  */
 object CloudSyncMapper {
 
@@ -75,6 +108,49 @@ object CloudSyncMapper {
         val cleaned = raw.trim().uppercase(Locale.US).replace(Regex("[^A-Z0-9_\\-]"), "")
         return cleaned.take(40).ifBlank { fallback }
     }
+
+    /**
+     * Derives a deterministic SHA-256 role proof scoped to [companyId], [companyCode], and [role]
+     * (`ADMIN` or `SUPERVISOR`). Stored on `/companies/{companyId}` as `adminRoleProof` /
+     * `supervisorRoleProof` and presented on `/companies/{companyId}/members/{uid}` when an
+     * authenticated Admin or Supervisor signs in on any personal Google account.
+     */
+    fun deriveCompanyRoleProof(companyId: String, companyCode: String, role: String): String {
+        val cleanCompany = sanitizeFirestoreId(companyId)
+        val cleanCode = normalizeCompanyCode(companyCode)
+        val cleanRole = role.trim().uppercase(Locale.US)
+        val material = "kvworkplace-role-proof-v1|$cleanCompany|$cleanCode|$cleanRole"
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+            .digest(material.toByteArray(Charsets.UTF_8))
+        return digest.joinToString("") { "%02x".format(it) }.take(48)
+    }
+
+    /**
+     * Deterministic sync indicator state resolver used by the minimal icon badge across
+     * Staff, Supervisor, and Regular Admin portals.
+     */
+    fun computeSyncIndicatorState(
+        isOnline: Boolean,
+        isConnected: Boolean,
+        isSyncing: Boolean,
+        pendingCount: Int,
+        hasError: Boolean,
+    ): SyncIndicatorState = when {
+        !isOnline && pendingCount > 0 -> SyncIndicatorState.PENDING
+        !isOnline -> SyncIndicatorState.OFFLINE
+        isSyncing -> SyncIndicatorState.SYNCING
+        hasError -> SyncIndicatorState.FAILED
+        pendingCount > 0 -> SyncIndicatorState.PENDING
+        isConnected -> SyncIndicatorState.SYNCED
+        else -> SyncIndicatorState.OFFLINE
+    }
+
+    /**
+     * Verifies that a user-facing status string does not expose any email address
+     * (including the Super Admin backup email).
+     */
+    fun containsEmailAddress(text: String): Boolean =
+        Regex("[A-Za-z0-9._%+\\-]+@[A-Za-z0-9.\\-]+\\.[A-Za-z]{2,}").containsMatchIn(text)
 
     fun supervisorToCloudMap(entity: SupervisorDeploymentEntity): Map<String, Any> =
         mapOf(
@@ -195,15 +271,151 @@ object CloudSyncMapper {
             "assignedSupervisorPhone" to emp.assignedSupervisorPhone.trim().take(40),
             "contactNumber" to emp.contactNumber.trim().take(40),
             "reportingSupervisor" to emp.reportingSupervisor.trim().take(120),
+            "canAccessDutyPhotos" to emp.canAccessDutyPhotos,
+            "authorizedLocationsCsv" to emp.authorizedLocationsCsv.trim().take(240),
         )
+
+    fun attendanceToCloudMap(session: AttendanceSessionEntity, fallbackCompanyId: String): Map<String, Any> {
+        val map = linkedMapOf<String, Any>(
+            "id" to session.id.take(120),
+            "companyId" to sanitizeFirestoreId(session.companyId.ifBlank { fallbackCompanyId }, fallbackCompanyId),
+            "employeeId" to session.employeeId.take(120),
+            "employeeCode" to session.employeeCode.trim().take(60),
+            "employeeName" to session.employeeName.trim().take(120),
+            "dateKey" to session.dateKey.trim().take(20),
+            "clockInAt" to session.clockInAt,
+            "clockOutAt" to (session.clockOutAt ?: 0L),
+            "breakMinutes" to session.breakMinutes.coerceIn(0, 1440),
+            "breakStartedAt" to (session.breakStartedAt ?: 0L),
+            "status" to session.status.trim().take(30),
+            "withinGeofence" to session.withinGeofence,
+            "siteName" to session.siteName.trim().take(120),
+            "isLate" to session.isLate,
+            "notes" to session.notes.trim().take(240),
+            "assignedFloorName" to session.assignedFloorName.trim().take(80),
+            "assignedAreaName" to session.assignedAreaName.trim().take(80),
+            "configuredShiftDurationMinutes" to session.configuredShiftDurationMinutes.coerceIn(30, 1440),
+            "emergencyUnlocked" to session.emergencyUnlocked,
+            "updatedAtMillis" to maxOf(session.clockOutAt ?: 0L, session.breakStartedAt ?: 0L, session.clockInAt),
+        )
+        return map
+    }
+
+    fun cloudMapToAttendance(
+        raw: Map<*, *>,
+        fallbackCompanyId: String,
+    ): AttendanceSessionEntity? {
+        val id = (raw["id"] as? String)?.trim().orEmpty()
+        val employeeId = (raw["employeeId"] as? String)?.trim().orEmpty()
+        val employeeCode = (raw["employeeCode"] as? String)?.trim().orEmpty()
+        val dateKey = (raw["dateKey"] as? String)?.trim().orEmpty()
+        val clockInAt = (raw["clockInAt"] as? Number)?.toLong() ?: 0L
+        if (id.isBlank() || employeeId.isBlank() || employeeCode.isBlank() || clockInAt <= 0L) return null
+
+        val rawClockOut = (raw["clockOutAt"] as? Number)?.toLong() ?: 0L
+        val rawBreakStart = (raw["breakStartedAt"] as? Number)?.toLong() ?: 0L
+        val statusRaw = (raw["status"] as? String)?.trim().orEmpty()
+        val status = when (statusRaw) {
+            ShiftStatus.ACTIVE, ShiftStatus.ON_BREAK, ShiftStatus.COMPLETED -> statusRaw
+            else -> if (rawClockOut > 0L) ShiftStatus.COMPLETED else ShiftStatus.ACTIVE
+        }
+        val durationMin = (raw["configuredShiftDurationMinutes"] as? Number)?.toInt()?.coerceIn(30, 1440) ?: 540
+        val companyId = (raw["companyId"] as? String)?.trim()?.ifBlank { fallbackCompanyId } ?: fallbackCompanyId
+
+        return AttendanceSessionEntity(
+            id = id,
+            companyId = sanitizeFirestoreId(companyId, fallbackCompanyId),
+            employeeId = employeeId,
+            employeeCode = employeeCode,
+            employeeName = (raw["employeeName"] as? String)?.trim()?.ifBlank { employeeCode } ?: employeeCode,
+            dateKey = dateKey.ifBlank { "2026-01-01" },
+            clockInAt = clockInAt,
+            clockOutAt = rawClockOut.takeIf { it > 0L },
+            breakMinutes = (raw["breakMinutes"] as? Number)?.toInt()?.coerceAtLeast(0) ?: 0,
+            breakStartedAt = rawBreakStart.takeIf { it > 0L },
+            status = status,
+            withinGeofence = (raw["withinGeofence"] as? Boolean) ?: true,
+            siteName = (raw["siteName"] as? String)?.trim()?.ifBlank { "KV Workplace HQ" } ?: "KV Workplace HQ",
+            isLate = (raw["isLate"] as? Boolean) ?: false,
+            notes = (raw["notes"] as? String)?.trim().orEmpty(),
+            assignedFloorName = (raw["assignedFloorName"] as? String)?.trim().orEmpty(),
+            assignedAreaName = (raw["assignedAreaName"] as? String)?.trim().orEmpty(),
+            serverClockInAt = clockInAt,
+            nineHourUnlockAt = clockInAt + durationMin * 60_000L,
+            emergencyUnlocked = (raw["emergencyUnlocked"] as? Boolean) ?: false,
+            configuredShiftDurationMinutes = durationMin,
+            syncStatus = SyncState.SYNCED,
+        )
+    }
+
+    /**
+     * Conflict-safe attendance merger across multiple devices logged into the same company code.
+     * Deduplicates by session [id], preserves the most progressed shift lifecycle state
+     * (`COMPLETED > ON_BREAK > ACTIVE`), retains the highest break minutes & latest clock-out,
+     * and preserves local hardware/telemetry fields when updating an existing record.
+     */
+    fun mergeAttendanceRecords(
+        local: List<AttendanceSessionEntity>,
+        remote: List<AttendanceSessionEntity>,
+        companyId: String,
+    ): List<AttendanceSessionEntity> {
+        val targetCompany = sanitizeFirestoreId(companyId)
+        val merged = linkedMapOf<String, AttendanceSessionEntity>()
+
+        fun statusRank(status: String): Int = when (status) {
+            ShiftStatus.COMPLETED -> 3
+            ShiftStatus.ON_BREAK -> 2
+            else -> 1
+        }
+
+        fun pickWinner(a: AttendanceSessionEntity, b: AttendanceSessionEntity): AttendanceSessionEntity {
+            val rankA = statusRank(a.status)
+            val rankB = statusRank(b.status)
+            val primary = when {
+                rankB > rankA -> b
+                rankA > rankB -> a
+                (b.clockOutAt ?: 0L) > (a.clockOutAt ?: 0L) -> b
+                (a.clockOutAt ?: 0L) > (b.clockOutAt ?: 0L) -> a
+                b.breakMinutes > a.breakMinutes -> b
+                else -> a
+            }
+            val secondary = if (primary === a) b else a
+            return primary.copy(
+                companyId = primary.companyId.ifBlank { secondary.companyId.ifBlank { targetCompany } },
+                clockOutAt = primary.clockOutAt ?: secondary.clockOutAt,
+                breakMinutes = maxOf(primary.breakMinutes, secondary.breakMinutes),
+                emergencyUnlocked = primary.emergencyUnlocked || secondary.emergencyUnlocked,
+                clockInLat = primary.clockInLat ?: secondary.clockInLat,
+                clockInLng = primary.clockInLng ?: secondary.clockInLng,
+                clockInDistanceMeters = primary.clockInDistanceMeters ?: secondary.clockInDistanceMeters,
+                clockInElapsedRealtimeMs = if (primary.clockInElapsedRealtimeMs > 0L) primary.clockInElapsedRealtimeMs else secondary.clockInElapsedRealtimeMs,
+                syncStatus = SyncState.SYNCED,
+            )
+        }
+
+        local.filter { it.companyId.equals(targetCompany, ignoreCase = true) || it.companyId.isBlank() }
+            .forEach { session -> merged[session.id] = session.copy(companyId = targetCompany) }
+
+        remote.filter { it.companyId.equals(targetCompany, ignoreCase = true) || it.companyId.isBlank() }
+            .forEach { remoteSession ->
+                val normalized = remoteSession.copy(companyId = targetCompany)
+                val existing = merged[normalized.id]
+                merged[normalized.id] = if (existing == null) normalized else pickWinner(existing, normalized)
+            }
+
+        return merged.values
+            .sortedByDescending { it.clockInAt }
+            .take(150)
+    }
 }
 
 /**
- * Real-time Multi-Phone Firebase Firestore Cloud Sync Engine.
+ * Real-time Multi-Phone Centralized Firebase Firestore Cloud Sync Engine.
  *
- * Uses the provisioned named database (`R.string.firestore_database_id`) and strictly enforces
- * Google Sign-In authentication (`requireUserId()`). All Firestore reads/writes are authenticated,
- * scoped to the verified company workspace, and mirror `firestore.rules` 1:1.
+ * Uses the provisioned named database (`R.string.firestore_database_id`) and separates individual
+ * Google authentication identity from centralized company database ownership (`/companies/{companyId}`).
+ * Supports automatic background synchronization, real-time cross-device updates, offline queueing
+ * with connectivity-driven auto-retry, conflict-safe attendance merging, and per-device sync heartbeats.
  */
 class FirestoreCloudSyncRepository(
     private val db: FirebaseFirestore,
@@ -231,11 +443,55 @@ class FirestoreCloudSyncRepository(
 
     private val syncScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var activeSyncJob: Job? = null
+    private var flushQueueJob: Job? = null
     private var activeCompanyKey: String? = null
     private var activeUid: String? = null
+    private var activeCompanyIdMemo: String? = null
+    private var activeCompanyCodeMemo: String? = null
+    private var activeCompanyNameMemo: String? = null
+    @Volatile
+    private var activePortalRole: String = "PRE_LOGIN"
+    @Volatile
+    private var isNetworkOnline: Boolean = true
+    @Volatile
+    private var canPublishSupervisor: Boolean = false
+    @Volatile
+    private var operationsSyncRepository: CompanyOperationsSyncRepository? = null
+    private var networkCallbackRegistered: Boolean = false
+
+    private val pendingTopics = ConcurrentHashMap<PendingSyncTopic, String>()
 
     private val _syncState = MutableStateFlow(CloudSyncStatusUiState())
     val syncState: StateFlow<CloudSyncStatusUiState> = _syncState.asStateFlow()
+
+    fun attachOperationsSync(opsSync: CompanyOperationsSyncRepository) {
+        operationsSyncRepository = opsSync
+        opsSync.attachParentCloudSync(this)
+    }
+
+    fun resolvedCloudCompanyId(): String? = activeCompanyIdMemo
+    fun resolvedCloudCompanyCode(): String? = activeCompanyCodeMemo
+    fun resolvedCloudCompanyName(): String? = activeCompanyNameMemo
+
+    /**
+     * Resolves the authoritative cloud companyId for a write/read so Admin and Staff phones
+     * entering the same Company Code ALWAYS read and write the exact same `/companies/{companyId}`
+     * workspace even if their initial local Room company IDs differed.
+     */
+    fun resolveAuthoritativeCompanyId(requestedCompanyId: String, requestedCompanyCode: String? = null): String {
+        val cleanRequested = CloudSyncMapper.sanitizeFirestoreId(requestedCompanyId)
+        val memoId = activeCompanyIdMemo
+        val memoCode = activeCompanyCodeMemo
+        if (!memoId.isNullOrBlank()) {
+            val cleanCode = requestedCompanyCode?.takeIf { it.isNotBlank() }?.let {
+                CloudSyncMapper.normalizeCompanyCode(it)
+            }
+            if (cleanCode.isNullOrBlank() || memoCode.isNullOrBlank() || cleanCode.equals(memoCode, ignoreCase = true)) {
+                return memoId
+            }
+        }
+        return cleanRequested
+    }
 
     private fun requireUserId(): String {
         val uid = auth.currentUser?.uid
@@ -247,18 +503,205 @@ class FirestoreCloudSyncRepository(
 
     fun isCloudAuthenticated(): Boolean = !auth.currentUser?.uid.isNullOrBlank()
 
+    fun currentVerifiedCloudEmail(): String? {
+        val user = auth.currentUser ?: return null
+        return user.email?.trim()?.lowercase(Locale.US)?.takeIf { it.isNotBlank() && user.isEmailVerified }
+    }
+
+    fun isAuthorizedSuperAdminCloudUser(expectedEmail: String = BOOTSTRAPPED_SUPER_ADMIN_EMAIL): Boolean {
+        val verified = currentVerifiedCloudEmail() ?: return false
+        return verified.equals(BOOTSTRAPPED_SUPER_ADMIN_EMAIL, ignoreCase = true) ||
+            verified.equals(expectedEmail.trim(), ignoreCase = true)
+    }
+
+    fun updateActivePortalRole(portalRole: String) {
+        val normalized = when (portalRole.trim().uppercase(Locale.US)) {
+            "STAFF", "EMPLOYEE" -> "STAFF"
+            "SUPERVISOR" -> "SUPERVISOR"
+            "SUPER_ADMIN" -> "SUPER_ADMIN"
+            "ADMIN" -> "ADMIN"
+            else -> "PRE_LOGIN"
+        }
+        activePortalRole = normalized
+        if (isCloudAuthenticated()) {
+            syncScope.launch {
+                val snap = secureVault.getSnapshot()
+                val cid = activeCompanyIdMemo ?: snap.verifiedCompanyId
+                val code = activeCompanyCodeMemo ?: snap.verifiedCompanyCode
+                val cname = activeCompanyNameMemo ?: snap.verifiedCompanyName ?: "Carelon"
+                if (cid.isNullOrBlank() || code.isNullOrBlank()) return@launch
+                if (normalized == "ADMIN" || normalized == "SUPER_ADMIN" || normalized == "SUPERVISOR") {
+                    val wasAbleToPublish = _syncState.value.canPublishChanges
+                    val upgraded = ensureCompanyWorkspaceReady(cid, code, cname).getOrDefault(wasAbleToPublish)
+                    _syncState.value = _syncState.value.copy(canPublishChanges = upgraded)
+                    // If Admin/Supervisor just upgraded from PRE_LOGIN/MEMBER, restart live sync with full publish permissions
+                    if (upgraded && !wasAbleToPublish) {
+                        startLiveCompanySync(cid, code, cname, portalRole = normalized)
+                    }
+                    if (upgraded && isNetworkOnline) {
+                        if (pendingTopics.isNotEmpty() || (operationsSyncRepository?.pendingOperationCount() ?: 0) > 0) {
+                            scheduleQueueFlushWithRetry()
+                        }
+                    }
+                }
+                publishDeviceSyncHeartbeat(
+                    companyId = cid,
+                    companyCode = code,
+                    portalRole = normalized,
+                    syncState = _syncState.value.indicatorState.name,
+                    pendingCount = pendingTopics.size + (operationsSyncRepository?.pendingOperationCount() ?: 0),
+                    lastError = _syncState.value.errorMessage.orEmpty()
+                )
+            }
+        }
+    }
+
+    /**
+     * Monitors real Android network availability so offline changes queue safely and flush
+     * automatically as soon as connectivity returns.
+     */
+    fun startNetworkMonitor(context: Context) {
+        if (networkCallbackRegistered) return
+        runCatching {
+            val cm = context.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                ?: return
+            val activeCaps = cm.getNetworkCapabilities(cm.activeNetwork)
+            isNetworkOnline = activeCaps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
+            refreshIndicatorState()
+
+            val request = NetworkRequest.Builder()
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .build()
+
+            cm.registerNetworkCallback(
+                request,
+                object : ConnectivityManager.NetworkCallback() {
+                    override fun onAvailable(network: Network) {
+                        val wasOffline = !isNetworkOnline
+                        isNetworkOnline = true
+                        refreshIndicatorState()
+                        if (wasOffline || pendingTopics.isNotEmpty()) {
+                            scheduleQueueFlushWithRetry()
+                        }
+                    }
+
+                    override fun onLost(network: Network) {
+                        val currentCaps = cm.getNetworkCapabilities(cm.activeNetwork)
+                        isNetworkOnline = currentCaps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
+                        refreshIndicatorState()
+                    }
+                }
+            )
+            networkCallbackRegistered = true
+        }.onFailure { err ->
+            Log.w(TAG, "Network monitor registration skipped: ${err.message}")
+        }
+    }
+
+    fun queuePendingTopic(topic: PendingSyncTopic, actorCode: String = "DEVICE") {
+        pendingTopics[topic] = actorCode.trim().ifBlank { "DEVICE" }.take(60)
+        refreshIndicatorState()
+        if (isNetworkOnline && isCloudAuthenticated()) {
+            scheduleQueueFlushWithRetry()
+        }
+    }
+
+    private fun refreshIndicatorState(
+        isConnected: Boolean = _syncState.value.isConnected,
+        isSyncing: Boolean = _syncState.value.isSyncing,
+        errorMessage: String? = _syncState.value.errorMessage,
+        statusSummary: String? = null,
+    ) {
+        val pendingCount = pendingTopics.size + (operationsSyncRepository?.pendingOperationCount() ?: 0)
+        val indicator = CloudSyncMapper.computeSyncIndicatorState(
+            isOnline = isNetworkOnline,
+            isConnected = isConnected,
+            isSyncing = isSyncing,
+            pendingCount = pendingCount,
+            hasError = !errorMessage.isNullOrBlank()
+        )
+        _syncState.value = _syncState.value.copy(
+            isConnected = isConnected,
+            isSyncing = isSyncing,
+            isOnline = isNetworkOnline,
+            indicatorState = indicator,
+            pendingQueueCount = pendingCount,
+            errorMessage = errorMessage,
+            statusSummary = statusSummary ?: _syncState.value.statusSummary
+        )
+    }
+
+    private fun scheduleQueueFlushWithRetry() {
+        if (flushQueueJob?.isActive == true) return
+        flushQueueJob = syncScope.launch {
+            var attempt = 0
+            while ((pendingTopics.isNotEmpty() || (operationsSyncRepository?.pendingOperationCount() ?: 0) > 0) &&
+                isNetworkOnline && isCloudAuthenticated() && attempt < 4
+            ) {
+                if (attempt > 0) {
+                    delay(attempt * 3_000L)
+                }
+                val cid = activeCompanyIdMemo ?: secureVault.getSnapshot().verifiedCompanyId ?: break
+                val ccode = activeCompanyCodeMemo ?: secureVault.getSnapshot().verifiedCompanyCode ?: "CARELONDTSS"
+                val cname = activeCompanyNameMemo ?: secureVault.getSnapshot().verifiedCompanyName ?: "Carelon"
+                val snapshotTopics = pendingTopics.entries.toList()
+                var allSucceeded = true
+                for ((topic, actor) in snapshotTopics) {
+                    val res = when (topic) {
+                        PendingSyncTopic.SUPERVISORS -> publishSupervisorsForCompany(cid, ccode, cname, actor)
+                        PendingSyncTopic.DIRECTORY -> publishDirectoryForCompany(cid, ccode, cname, actor)
+                        PendingSyncTopic.ATTENDANCE -> publishAttendanceForCompany(cid, ccode, cname, actor)
+                        PendingSyncTopic.GEOFENCE -> {
+                            val site = officeOsDao.getActiveGeofenceSite()
+                            if (site != null) publishGeofenceForCompany(site.copy(companyId = cid), ccode, cname, actor)
+                            else Result.success(Unit)
+                        }
+                        PendingSyncTopic.THEME -> {
+                            val cfg = workplaceModeDao?.getModeConfigById(WorkplaceModeConfigEntity.companyRowId(cid))
+                                ?: workplaceModeDao?.getModeConfig()
+                            if (cfg != null) publishThemeForCompany(cfg.copy(companyId = cid, companyName = cname), ccode)
+                            else Result.success(Unit)
+                        }
+                    }
+                    if (res.isSuccess) {
+                        pendingTopics.remove(topic)
+                    } else {
+                        allSucceeded = false
+                    }
+                }
+                val opsOk = operationsSyncRepository?.flushPendingOperations(cid, ccode, cname) ?: true
+                if (!opsOk) allSucceeded = false
+
+                refreshIndicatorState(
+                    isSyncing = false,
+                    errorMessage = if (allSucceeded) null else _syncState.value.errorMessage
+                )
+                if (allSucceeded) break
+                attempt++
+            }
+        }
+    }
+
     /**
      * Stops all active real-time Firestore snapshot listeners immediately.
      * Must be invoked before `Firebase.auth.signOut()` so listeners do not race into PERMISSION_DENIED.
      */
     fun stopLiveSync() {
+        operationsSyncRepository?.stopListeners()
         activeSyncJob?.cancel()
         activeSyncJob = null
+        flushQueueJob?.cancel()
+        flushQueueJob = null
         activeCompanyKey = null
         activeUid = null
+        canPublishSupervisor = false
+        val totalPending = pendingTopics.size + (operationsSyncRepository?.pendingOperationCount() ?: 0)
         _syncState.value = CloudSyncStatusUiState(
             isConnected = false,
-            statusSummary = "Cloud Sync disconnected. Sign in with Google to resume multi-phone sync."
+            isOnline = isNetworkOnline,
+            indicatorState = if (totalPending > 0) SyncIndicatorState.PENDING else SyncIndicatorState.OFFLINE,
+            pendingQueueCount = totalPending,
+            statusSummary = "Background synchronization paused."
         )
     }
 
@@ -269,11 +712,13 @@ class FirestoreCloudSyncRepository(
      * 2. Company-isolated Duty/Festival Mode & Festival Theme (`sync_state/theme`)
      * 3. Campus Geofence (`sync_state/geofence`)
      * 4. Staff & Supervisor Operational Roster (`sync_state/directory`)
+     * 5. Centralized Company Attendance Sessions (`sync_state/attendance`)
      */
     fun startLiveCompanySync(
         companyId: String,
         companyCode: String,
         companyName: String,
+        portalRole: String? = null,
     ) {
         val currentUser = auth.currentUser
         val uid = currentUser?.uid
@@ -282,10 +727,29 @@ class FirestoreCloudSyncRepository(
             return
         }
 
-        val cleanCompanyId = CloudSyncMapper.sanitizeFirestoreId(companyId)
+        if (!portalRole.isNullOrBlank()) {
+            activePortalRole = when (portalRole.trim().uppercase(Locale.US)) {
+                "STAFF", "EMPLOYEE" -> "STAFF"
+                "SUPERVISOR" -> "SUPERVISOR"
+                "SUPER_ADMIN" -> "SUPER_ADMIN"
+                "ADMIN" -> "ADMIN"
+                else -> "PRE_LOGIN"
+            }
+        }
+
+        val initialCompanyId = CloudSyncMapper.sanitizeFirestoreId(companyId)
         val cleanCode = CloudSyncMapper.normalizeCompanyCode(companyCode)
-        val cleanName = companyName.trim().ifBlank { "Carelon" }.take(120)
-        val targetKey = "$uid|$cleanCompanyId|$cleanCode"
+        val initialName = companyName.trim().ifBlank { "Carelon" }.take(120)
+        val roleTier = when (activePortalRole) {
+            "ADMIN", "SUPER_ADMIN" -> "ADMIN"
+            "SUPERVISOR" -> "SUPERVISOR"
+            else -> "MEMBER"
+        }
+        val targetKey = "$uid|$initialCompanyId|$cleanCode|$roleTier"
+
+        activeCompanyIdMemo = initialCompanyId
+        activeCompanyCodeMemo = cleanCode
+        activeCompanyNameMemo = initialName
 
         if (activeCompanyKey == targetKey && activeSyncJob?.isActive == true) {
             return
@@ -298,13 +762,60 @@ class FirestoreCloudSyncRepository(
         _syncState.value = _syncState.value.copy(
             isConnected = true,
             isSyncing = true,
+            isOnline = isNetworkOnline,
+            indicatorState = if (isNetworkOnline) SyncIndicatorState.SYNCING else SyncIndicatorState.OFFLINE,
+            pendingQueueCount = pendingTopics.size,
             googleEmail = currentUser.email,
-            activeCompanyId = cleanCompanyId,
+            activeCompanyId = initialCompanyId,
             errorMessage = null,
-            statusSummary = "Connecting live sync for $cleanName..."
+            statusSummary = "Synchronizing $initialName workspace..."
         )
 
         activeSyncJob = syncScope.launch {
+            // Resolve authoritative cloud companyId by Company Code so all devices (Admin, Supervisor,
+            // Staff on different personal Google accounts) always converge onto the EXACT same
+            // /companies/{companyId} workspace purely from the verified Company Code.
+            val codeLookup = runCatching { lookupCompanyByCode(cleanCode).getOrNull() }.getOrNull()
+            val cleanCompanyId = CloudSyncMapper.sanitizeFirestoreId(
+                codeLookup?.companyId?.takeIf { it.isNotBlank() } ?: initialCompanyId
+            )
+            val cleanName = codeLookup?.companyName?.takeIf { it.isNotBlank() } ?: initialName
+            activeCompanyIdMemo = cleanCompanyId
+            activeCompanyNameMemo = cleanName
+            if (cleanCompanyId != initialCompanyId) {
+                val nowTs = System.currentTimeMillis()
+                runCatching {
+                    val snap = secureVault.getSnapshot()
+                    if (snap.verifiedCompanyCode.equals(cleanCode, ignoreCase = true) || snap.verifiedCompanyId == initialCompanyId) {
+                        secureVault.saveVerifiedCompany(
+                            companyId = cleanCompanyId,
+                            companyCode = cleanCode,
+                            companyName = cleanName,
+                            companyLogo = snap.verifiedCompanyLogo.orEmpty(),
+                            companyStatus = codeLookup?.companyStatus ?: "ACTIVE"
+                        )
+                    }
+                    val dao = enterpriseDao ?: return@runCatching
+                    val existingLocal = dao.findCompanyById(cleanCompanyId)
+                        ?: dao.findCompanyByCode(cleanCode)
+                    dao.upsertCompany(
+                        (existingLocal ?: CompanyEntity(
+                            id = cleanCompanyId,
+                            name = cleanName,
+                            companyCode = cleanCode,
+                            createdAt = nowTs
+                        )).copy(
+                            id = cleanCompanyId,
+                            name = cleanName,
+                            companyCode = cleanCode,
+                            companyStatus = codeLookup?.companyStatus ?: "ACTIVE",
+                            isActive = (codeLookup?.companyStatus ?: "ACTIVE").equals("ACTIVE", ignoreCase = true),
+                            updatedAt = nowTs
+                        )
+                    )
+                }
+            }
+
             val setupResult = ensureCompanyWorkspaceReady(
                 companyId = cleanCompanyId,
                 companyCode = cleanCode,
@@ -312,27 +823,44 @@ class FirestoreCloudSyncRepository(
             )
             if (setupResult.isFailure) {
                 val msg = setupResult.exceptionOrNull()?.localizedMessage ?: "Unable to connect company workspace."
-                _syncState.value = _syncState.value.copy(
+                refreshIndicatorState(
                     isConnected = true,
                     isSyncing = false,
                     errorMessage = msg,
-                    statusSummary = "Connected as ${currentUser.email ?: "Google User"} (sync retry pending)"
+                    statusSummary = "Sync retry required for $cleanName"
                 )
                 return@launch
             }
 
             val canPublish = setupResult.getOrDefault(false)
             _syncState.value = _syncState.value.copy(
+                activeCompanyId = cleanCompanyId,
                 canPublishChanges = canPublish,
                 isSyncing = false,
                 statusSummary = buildStatusLine(
-                    email = currentUser.email,
                     companyName = cleanName,
                     supervisors = _syncState.value.syncedSupervisorsCount,
                     shiftMobiles = _syncState.value.syncedShiftMobilesCount,
                     canPublish = canPublish
                 )
             )
+            refreshIndicatorState(isConnected = true, isSyncing = false, errorMessage = null)
+
+            // Publish initial device telemetry heartbeat
+            launch {
+                publishDeviceSyncHeartbeat(
+                    companyId = cleanCompanyId,
+                    companyCode = cleanCode,
+                    portalRole = activePortalRole,
+                    syncState = _syncState.value.indicatorState.name,
+                    pendingCount = pendingTopics.size,
+                    lastError = ""
+                )
+            }
+
+            if (pendingTopics.isNotEmpty() && isNetworkOnline) {
+                scheduleQueueFlushWithRetry()
+            }
 
             // 1. Live Listener: Supervisors & Shift Mobile Numbers
             launch {
@@ -349,8 +877,9 @@ class FirestoreCloudSyncRepository(
                         val rootError = firestoreError ?: error
                         if (auth.currentUser?.uid == uid) {
                             handleFirestoreError(rootError, OperationType.GET, path)
-                            _syncState.value = _syncState.value.copy(
-                                errorMessage = rootError.localizedMessage ?: "Supervisor sync listener interrupted."
+                            refreshIndicatorState(
+                                isSyncing = false,
+                                errorMessage = rootError.localizedMessage ?: "Supervisor sync interrupted."
                             )
                         }
                     }
@@ -360,8 +889,7 @@ class FirestoreCloudSyncRepository(
                             companyId = cleanCompanyId,
                             companyCode = cleanCode,
                             companyName = cleanName,
-                            canPublish = canPublish,
-                            googleEmail = currentUser.email
+                            canPublish = canPublish
                         )
                     }
             }
@@ -449,6 +977,45 @@ class FirestoreCloudSyncRepository(
                         )
                     }
             }
+
+            // 5. Live Listener: Centralized Company Attendance & Shift Operational Updates
+            launch {
+                val path = "companies/$cleanCompanyId/sync_state/attendance"
+                val docRef = db.collection("companies")
+                    .document(cleanCompanyId)
+                    .collection("sync_state")
+                    .document("attendance")
+
+                docRef.snapshots()
+                    .catch { error ->
+                        val firestoreError = extractFirestoreException(error)
+                        if (firestoreError == null && error is CancellationException) throw error
+                        val rootError = firestoreError ?: error
+                        if (auth.currentUser?.uid == uid) {
+                            handleFirestoreError(rootError, OperationType.GET, path)
+                        }
+                    }
+                    .collect { snapshot ->
+                        handleAttendanceSnapshot(
+                            snapshot = snapshot,
+                            companyId = cleanCompanyId,
+                            companyCode = cleanCode,
+                            companyName = cleanName
+                        )
+                    }
+            }
+
+            // 6–12. Live Operational Listeners (Duty Policy, Org Structure, Weekly/Daily Rosters,
+            // Floor Deployments, Duty Photos + Cloud Media, Complaints + Before/After Photos,
+            // and Staff Requests / Early Logout Approvals)
+            operationsSyncRepository?.startOperationalListeners(
+                scope = this,
+                companyId = cleanCompanyId,
+                companyCode = cleanCode,
+                companyName = cleanName,
+                canPublishAdmin = canPublish,
+                canPublishSupervisor = canPublishSupervisor
+            )
         }
     }
 
@@ -458,10 +1025,8 @@ class FirestoreCloudSyncRepository(
         companyCode: String,
         companyName: String,
         canPublish: Boolean,
-        googleEmail: String?,
     ) {
         if (!snapshot.exists()) {
-            // First phone to link this company: publish local supervisors & shift mobiles up to cloud!
             if (canPublish) {
                 publishSupervisorsForCompany(
                     companyId = companyId,
@@ -502,7 +1067,7 @@ class FirestoreCloudSyncRepository(
 
         secureVault.recordSyncOutcome(
             syncedAt,
-            "Cloud synced $supervisorCount supervisor(s) & $shiftMobileCount shift mobile(s)"
+            "Synced $supervisorCount supervisor(s) & $shiftMobileCount shift mobile(s)"
         )
         _syncState.value = _syncState.value.copy(
             isConnected = true,
@@ -512,12 +1077,20 @@ class FirestoreCloudSyncRepository(
             lastSyncedAtMillis = syncedAt,
             errorMessage = null,
             statusSummary = buildStatusLine(
-                email = googleEmail,
                 companyName = companyName,
                 supervisors = supervisorCount,
                 shiftMobiles = shiftMobileCount,
                 canPublish = canPublish
             )
+        )
+        refreshIndicatorState(isConnected = true, isSyncing = false, errorMessage = null)
+        publishDeviceSyncHeartbeat(
+            companyId = companyId,
+            companyCode = companyCode,
+            portalRole = activePortalRole,
+            syncState = _syncState.value.indicatorState.name,
+            pendingCount = pendingTopics.size,
+            lastError = ""
         )
     }
 
@@ -565,6 +1138,12 @@ class FirestoreCloudSyncRepository(
             festivalThemeKey = snapshot.getString("festivalThemeKey").orEmpty().ifBlank { "DEFAULT" }
         )
         dao.upsertModeConfig(syncedEntity)
+        // Mirror active verified company's Duty/Festival mode into the fallback "default" row as well
+        // so pre-login AuthScreen and every Staff/Supervisor screen reflect Admin's switch instantaneously.
+        val verifiedCid = secureVault.getSnapshot().verifiedCompanyId
+        if (verifiedCid.isNullOrBlank() || verifiedCid.equals(companyId, ignoreCase = true)) {
+            dao.upsertModeConfig(syncedEntity.copy(id = "default"))
+        }
     }
 
     private suspend fun handleGeofenceSnapshot(
@@ -657,6 +1236,10 @@ class FirestoreCloudSyncRepository(
             val endH = (raw["shiftEndHour"] as? Number)?.toInt()?.coerceIn(0, 23) ?: 17
             val endM = (raw["shiftEndMinute"] as? Number)?.toInt()?.coerceIn(0, 59) ?: 0
 
+            val canViewPhotos = (raw["canAccessDutyPhotos"] as? Boolean) ?: (raw["canViewDutyPhotos"] as? Boolean)
+            val authLocations = (raw["authorizedLocationsCsv"] as? String)?.trim()
+                ?: (raw["authorizedBuildings"] as? String)?.trim()
+
             if (existing != null) {
                 officeOsDao.upsertEmployee(
                     existing.copy(
@@ -668,19 +1251,23 @@ class FirestoreCloudSyncRepository(
                         shiftStartMinute = startM,
                         shiftEndHour = endH,
                         shiftEndMinute = endM,
+                        role = if (existing.isSuperAdmin) existing.role else role,
                         isActive = active,
+                        companyId = companyId,
+                        companyName = (raw["companyName"] as? String)?.trim()?.ifBlank { existing.companyName } ?: existing.companyName,
                         gender = (raw["gender"] as? String)?.trim()?.ifBlank { existing.gender } ?: existing.gender,
                         buildingName = (raw["buildingName"] as? String)?.trim()?.ifBlank { existing.buildingName } ?: existing.buildingName,
                         assignedFloorName = (raw["assignedFloorName"] as? String)?.trim()?.ifBlank { existing.assignedFloorName } ?: existing.assignedFloorName,
                         assignedAreaName = (raw["assignedAreaName"] as? String)?.trim()?.ifBlank { existing.assignedAreaName } ?: existing.assignedAreaName,
-                        assignedSupervisorCode = (raw["assignedSupervisorCode"] as? String)?.trim()?.ifBlank { existing.assignedSupervisorCode } ?: existing.assignedSupervisorCode,
-                        assignedSupervisorPhone = (raw["assignedSupervisorPhone"] as? String)?.trim()?.ifBlank { existing.assignedSupervisorPhone } ?: existing.assignedSupervisorPhone,
+                        assignedSupervisorCode = (raw["assignedSupervisorCode"] as? String)?.trim() ?: existing.assignedSupervisorCode,
+                        assignedSupervisorPhone = (raw["assignedSupervisorPhone"] as? String)?.trim() ?: existing.assignedSupervisorPhone,
                         contactNumber = (raw["contactNumber"] as? String)?.trim()?.ifBlank { existing.contactNumber } ?: existing.contactNumber,
-                        reportingSupervisor = (raw["reportingSupervisor"] as? String)?.trim()?.ifBlank { existing.reportingSupervisor } ?: existing.reportingSupervisor,
+                        reportingSupervisor = (raw["reportingSupervisor"] as? String)?.trim() ?: existing.reportingSupervisor,
+                        canAccessDutyPhotos = canViewPhotos ?: existing.canAccessDutyPhotos,
+                        authorizedLocationsCsv = authLocations ?: existing.authorizedLocationsCsv,
                     )
                 )
             } else {
-                // New staff enrolled on another phone: hydrate into local Room with default initial password
                 val newId = (raw["id"] as? String)?.trim()?.ifBlank { "emp-${code.lowercase(Locale.US)}" }
                     ?: "emp-${code.lowercase(Locale.US)}"
                 officeOsDao.upsertEmployee(
@@ -708,6 +1295,8 @@ class FirestoreCloudSyncRepository(
                         assignedSupervisorPhone = (raw["assignedSupervisorPhone"] as? String)?.trim().orEmpty(),
                         contactNumber = (raw["contactNumber"] as? String)?.trim().orEmpty(),
                         reportingSupervisor = (raw["reportingSupervisor"] as? String)?.trim().orEmpty(),
+                        canAccessDutyPhotos = canViewPhotos ?: false,
+                        authorizedLocationsCsv = authLocations.orEmpty(),
                         mustChangePassword = true,
                         initialPasswordActive = true
                     )
@@ -716,10 +1305,56 @@ class FirestoreCloudSyncRepository(
         }
     }
 
+    private suspend fun handleAttendanceSnapshot(
+        snapshot: DocumentSnapshot,
+        companyId: String,
+        companyCode: String,
+        companyName: String,
+    ) {
+        if (!snapshot.exists()) {
+            val localForCompany = officeOsDao.getAllAttendanceSnapshot()
+                .filter { it.companyId.equals(companyId, ignoreCase = true) || it.companyId.isBlank() }
+            if (localForCompany.isNotEmpty()) {
+                publishAttendanceForCompany(
+                    companyId = companyId,
+                    companyCode = companyCode,
+                    companyName = companyName,
+                    actorCode = secureVault.getSnapshot().activeEmployeeCode ?: "STAFF"
+                )
+            }
+            return
+        }
+
+        val rawRecords = (snapshot.get("records") as? List<*>)
+            ?.mapNotNull { it as? Map<*, *> }
+            .orEmpty()
+
+        val remoteSessions = rawRecords.mapNotNull { map ->
+            CloudSyncMapper.cloudMapToAttendance(map, fallbackCompanyId = companyId)
+        }
+        val localSessions = officeOsDao.getAllAttendanceSnapshot()
+        val merged = CloudSyncMapper.mergeAttendanceRecords(
+            local = localSessions,
+            remote = remoteSessions,
+            companyId = companyId
+        )
+
+        merged.forEach { session ->
+            officeOsDao.upsertAttendance(session)
+        }
+
+        val syncedAt = snapshot.getTimestamp("updatedAt", DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+            ?.toDate()?.time ?: System.currentTimeMillis()
+        _syncState.value = _syncState.value.copy(
+            syncedAttendanceCount = merged.size,
+            lastSyncedAtMillis = maxOf(_syncState.value.lastSyncedAtMillis, syncedAt)
+        )
+    }
+
     /**
      * Ensures `/companies/{companyId}`, `/company_codes/{codeKey}`, `/companies/{companyId}/members/{uid}`,
      * and `/users/{uid}` exist and are properly bound. Returns `true` if this Google account has
-     * Admin publish permissions on the company workspace, `false` if Member (live read sync).
+     * Admin publish permissions on the company workspace, `false` if Member (live read + attendance sync).
      */
     suspend fun ensureCompanyWorkspaceReady(
         companyId: String,
@@ -742,10 +1377,10 @@ class FirestoreCloudSyncRepository(
             val memberRef = companyRef.collection("members").document(uid)
             val userProfileRef = db.collection("users").document(uid)
 
-            // 1. Ensure user sync profile exists / updated
+            // 1. Ensure user sync profile exists / updated (never exposes Super Admin email)
             currentPath = userProfileRef.path
             val existingUserProfile = userProfileRef.get().await()
-            val displayName = (user?.displayName?.ifBlank { user.email } ?: "KV Workplace User").take(120)
+            val displayName = (user?.displayName?.takeIf { it.isNotBlank() } ?: "KV Workplace Member").take(120)
             if (!existingUserProfile.exists()) {
                 userProfileRef.set(
                     mapOf(
@@ -768,20 +1403,36 @@ class FirestoreCloudSyncRepository(
                 ).await()
             }
 
-            // 2. Ensure company workspace exists (either created by this phone or already created by another phone)
+            // 2. Ensure company workspace exists using /company_codes/{code} first (readable by ANY
+            // signed-in account, so a non-Super-Admin Company Admin on a brand-new company accurately
+            // detects non-existence instead of mistaking PERMISSION_DENIED for an existing doc).
+            val adminRoleProof = CloudSyncMapper.deriveCompanyRoleProof(cleanCompanyId, cleanCode, "ADMIN")
+            val supervisorRoleProof = CloudSyncMapper.deriveCompanyRoleProof(cleanCompanyId, cleanCode, "SUPERVISOR")
+
             var isOwner = false
             var companyExistsInCloud = false
+            var needsRoleProofBackfill = false
+
+            currentPath = codeRef.path
+            val codeExistsSnap = runCatching { codeRef.get().await() }.getOrNull()
+            val knownFromCodeRegistry = codeExistsSnap != null && codeExistsSnap.exists()
+
             currentPath = companyRef.path
             try {
                 val companySnap = companyRef.get().await()
                 if (companySnap.exists()) {
                     companyExistsInCloud = true
                     isOwner = companySnap.getString("ownerUid") == uid
+                    val hasAdminProof = !companySnap.getString("adminRoleProof").isNullOrBlank()
+                    val hasSupProof = !companySnap.getString("supervisorRoleProof").isNullOrBlank()
+                    needsRoleProofBackfill = (!hasAdminProof || !hasSupProof) && (isOwner || isBootstrappedAdmin)
                 }
             } catch (e: FirebaseFirestoreException) {
                 if (e.code == FirebaseFirestoreException.Code.PERMISSION_DENIED) {
-                    // Document exists and is owned by another Google account (Phone 1); Phone 2 will join via companyCode!
-                    companyExistsInCloud = true
+                    // Only assume company exists in cloud if /company_codes/{code} confirms it OR
+                    // attempt create below (if it already exists without a code doc, set() will
+                    // fail with PERMISSION_DENIED and we cleanly fall through to member enrollment).
+                    companyExistsInCloud = knownFromCodeRegistry
                     isOwner = false
                 } else {
                     throw e
@@ -789,58 +1440,118 @@ class FirestoreCloudSyncRepository(
             }
 
             if (!companyExistsInCloud) {
-                companyRef.set(
-                    mapOf(
-                        "companyCode" to cleanCode,
-                        "companyName" to cleanName,
-                        "companyStatus" to "ACTIVE",
-                        "ownerUid" to uid,
-                        "createdAt" to FieldValue.serverTimestamp(),
-                        "updatedAt" to FieldValue.serverTimestamp(),
-                    )
-                ).await()
-                isOwner = true
-
-                // Also register zero-PII company code lookup so other phones can discover this company
-                currentPath = codeRef.path
-                runCatching {
-                    val codeSnap = codeRef.get().await()
-                    if (!codeSnap.exists()) {
-                        codeRef.set(
-                            mapOf(
-                                "companyId" to cleanCompanyId,
-                                "companyName" to cleanName,
-                                "companyStatus" to "ACTIVE",
-                                "ownerUid" to uid,
-                                "createdAt" to FieldValue.serverTimestamp(),
-                                "updatedAt" to FieldValue.serverTimestamp(),
-                            )
-                        ).await()
+                try {
+                    companyRef.set(
+                        mapOf(
+                            "companyCode" to cleanCode,
+                            "companyName" to cleanName,
+                            "companyStatus" to "ACTIVE",
+                            "ownerUid" to uid,
+                            "adminRoleProof" to adminRoleProof,
+                            "supervisorRoleProof" to supervisorRoleProof,
+                            "createdAt" to FieldValue.serverTimestamp(),
+                            "updatedAt" to FieldValue.serverTimestamp(),
+                        )
+                    ).await()
+                    isOwner = true
+                    companyExistsInCloud = true
+                } catch (e: FirebaseFirestoreException) {
+                    if (e.code == FirebaseFirestoreException.Code.PERMISSION_DENIED) {
+                        // Another user already owns /companies/{cleanCompanyId}; proceed to member join
+                        companyExistsInCloud = true
+                        isOwner = false
+                    } else {
+                        throw e
                     }
+                }
+            } else if (needsRoleProofBackfill) {
+                runCatching {
+                    companyRef.update(
+                        mapOf(
+                            "adminRoleProof" to adminRoleProof,
+                            "supervisorRoleProof" to supervisorRoleProof,
+                            "updatedAt" to FieldValue.serverTimestamp(),
+                        )
+                    ).await()
                 }
             }
 
-            // 3. Ensure member registration exists (proves matching companyCode server-side)
+            if (!knownFromCodeRegistry && (isOwner || isBootstrappedAdmin)) {
+                currentPath = codeRef.path
+                runCatching {
+                    codeRef.set(
+                        mapOf(
+                            "companyId" to cleanCompanyId,
+                            "companyName" to cleanName,
+                            "companyStatus" to "ACTIVE",
+                            "ownerUid" to uid,
+                            "createdAt" to FieldValue.serverTimestamp(),
+                            "updatedAt" to FieldValue.serverTimestamp(),
+                        )
+                    ).await()
+                }
+            }
+
+            // 3. Ensure member registration exists & matches authenticated portal role via server-verified proof
+            val desiredRole = when {
+                isOwner || isBootstrappedAdmin || activePortalRole == "ADMIN" || activePortalRole == "SUPER_ADMIN" -> "ADMIN"
+                activePortalRole == "SUPERVISOR" -> "SUPERVISOR"
+                else -> "MEMBER"
+            }
+            val desiredProof = when (desiredRole) {
+                "ADMIN" -> adminRoleProof
+                "SUPERVISOR" -> supervisorRoleProof
+                else -> ""
+            }
+
             currentPath = memberRef.path
             val memberSnap = memberRef.get().await()
             val memberRole = if (!memberSnap.exists()) {
-                val assignedRole = if (isOwner || isBootstrappedAdmin) "ADMIN" else "MEMBER"
-                memberRef.set(
-                    mapOf(
-                        "userId" to uid,
-                        "companyId" to cleanCompanyId,
-                        "companyCode" to cleanCode,
-                        "syncRole" to assignedRole,
-                        "createdAt" to FieldValue.serverTimestamp(),
-                        "updatedAt" to FieldValue.serverTimestamp(),
-                    )
-                ).await()
-                assignedRole
+                val createPayload = linkedMapOf<String, Any>(
+                    "userId" to uid,
+                    "companyId" to cleanCompanyId,
+                    "companyCode" to cleanCode,
+                    "syncRole" to desiredRole,
+                    "roleProof" to desiredProof,
+                    "createdAt" to FieldValue.serverTimestamp(),
+                    "updatedAt" to FieldValue.serverTimestamp(),
+                )
+                try {
+                    memberRef.set(createPayload).await()
+                    desiredRole
+                } catch (e: FirebaseFirestoreException) {
+                    if (e.code == FirebaseFirestoreException.Code.PERMISSION_DENIED && desiredRole != "MEMBER") {
+                        // Graceful fallback to MEMBER if parent company doc predates roleProof backfill
+                        createPayload["syncRole"] = "MEMBER"
+                        createPayload["roleProof"] = ""
+                        memberRef.set(createPayload).await()
+                        "MEMBER"
+                    } else {
+                        throw e
+                    }
+                }
             } else {
-                memberSnap.getString("syncRole") ?: "MEMBER"
+                val existingRole = memberSnap.getString("syncRole") ?: "MEMBER"
+                val shouldUpgrade = (desiredRole == "ADMIN" && existingRole != "ADMIN") ||
+                    (desiredRole == "SUPERVISOR" && existingRole == "MEMBER")
+                if (shouldUpgrade) {
+                    runCatching {
+                        memberRef.update(
+                            mapOf(
+                                "syncRole" to desiredRole,
+                                "roleProof" to desiredProof,
+                                "updatedAt" to FieldValue.serverTimestamp(),
+                            )
+                        ).await()
+                        desiredRole
+                    }.getOrDefault(existingRole)
+                } else {
+                    existingRole
+                }
             }
 
             val canPublish = isBootstrappedAdmin || isOwner || memberRole == "ADMIN"
+            canPublishSupervisor = canPublish || memberRole == "SUPERVISOR"
             Result.success(canPublish)
         } catch (e: CancellationException) {
             throw e
@@ -851,9 +1562,142 @@ class FirestoreCloudSyncRepository(
     }
 
     /**
+     * Publishes per-device sync heartbeat into `/companies/{companyId}/device_sync/{deviceId}`
+     * so the Super Admin Portal can monitor device-wise synchronization status in real time.
+     */
+    suspend fun publishDeviceSyncHeartbeat(
+        companyId: String,
+        companyCode: String,
+        portalRole: String,
+        syncState: String,
+        pendingCount: Int,
+        lastError: String = "",
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        val cleanCompanyId = resolveAuthoritativeCompanyId(companyId, companyCode)
+        val cleanCode = CloudSyncMapper.normalizeCompanyCode(companyCode)
+        val baseDeviceId = CloudSyncMapper.sanitizeFirestoreId(secureVault.getOrCreateDeviceFingerprint(), "dev-unknown")
+        var docPath = "companies/$cleanCompanyId/device_sync/$baseDeviceId"
+        try {
+            val uid = requireUserId()
+            val deviceId = CloudSyncMapper.sanitizeFirestoreId("${baseDeviceId}_${uid.take(12)}", baseDeviceId)
+            docPath = "companies/$cleanCompanyId/device_sync/$deviceId"
+            val cleanRole = when (portalRole.trim().uppercase(Locale.US)) {
+                "STAFF", "SUPERVISOR", "ADMIN", "SUPER_ADMIN", "PRE_LOGIN" -> portalRole.trim().uppercase(Locale.US)
+                else -> "PRE_LOGIN"
+            }
+            val cleanSyncState = when (syncState.trim().uppercase(Locale.US)) {
+                "SYNCED", "SYNCING", "PENDING", "OFFLINE", "FAILED" -> syncState.trim().uppercase(Locale.US)
+                else -> "SYNCED"
+            }
+            val model = "${Build.MANUFACTURER.orEmpty()} ${Build.MODEL.orEmpty()}".trim().ifBlank { "Android Device" }.take(120)
+            val cleanError = lastError.trim().take(240)
+            val clampedPending = pendingCount.coerceIn(0, 10000)
+            val syncedAtMillis = _syncState.value.lastSyncedAtMillis.coerceAtLeast(0L)
+
+            val docRef = db.collection("companies")
+                .document(cleanCompanyId)
+                .collection("device_sync")
+                .document(deviceId)
+
+            val existing = runCatching { docRef.get().await() }.getOrNull()
+            if (existing == null || !existing.exists()) {
+                docRef.set(
+                    mapOf(
+                        "deviceId" to deviceId,
+                        "userId" to uid,
+                        "companyId" to cleanCompanyId,
+                        "companyCode" to cleanCode,
+                        "portalRole" to cleanRole,
+                        "deviceModel" to model,
+                        "syncState" to cleanSyncState,
+                        "pendingCount" to clampedPending,
+                        "lastSyncedAtMillis" to syncedAtMillis,
+                        "lastError" to cleanError,
+                        "createdAt" to FieldValue.serverTimestamp(),
+                        "updatedAt" to FieldValue.serverTimestamp(),
+                    )
+                ).await()
+            } else {
+                docRef.update(
+                    mapOf(
+                        "companyCode" to cleanCode,
+                        "portalRole" to cleanRole,
+                        "deviceModel" to model,
+                        "syncState" to cleanSyncState,
+                        "pendingCount" to clampedPending,
+                        "lastSyncedAtMillis" to syncedAtMillis,
+                        "lastError" to cleanError,
+                        "updatedAt" to FieldValue.serverTimestamp(),
+                    )
+                ).await()
+            }
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, docPath)
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Grants or revokes Company Admin sync role (`ADMIN` vs `MEMBER`) for a user UID
+     * under `/companies/{companyId}/members/{memberUid}`. Restricted server-side to
+     * authorized Super Admin or Company Owner.
+     */
+    suspend fun setCompanyMemberSyncRole(
+        companyId: String,
+        memberUid: String,
+        companyCode: String,
+        syncRole: String,
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        val cleanCompanyId = CloudSyncMapper.sanitizeFirestoreId(companyId)
+        val cleanMemberUid = CloudSyncMapper.sanitizeFirestoreId(memberUid, fallback = "")
+        val cleanCode = CloudSyncMapper.normalizeCompanyCode(companyCode)
+        val cleanRole = if (syncRole.equals("ADMIN", ignoreCase = true)) "ADMIN" else "MEMBER"
+        if (cleanMemberUid.isBlank()) {
+            return@withContext Result.failure(IllegalArgumentException("Valid member UID is required."))
+        }
+        val docPath = "companies/$cleanCompanyId/members/$cleanMemberUid"
+        try {
+            requireUserId()
+            val memberRef = db.collection("companies")
+                .document(cleanCompanyId)
+                .collection("members")
+                .document(cleanMemberUid)
+            val existing = memberRef.get().await()
+            if (!existing.exists()) {
+                memberRef.set(
+                    mapOf(
+                        "userId" to cleanMemberUid,
+                        "companyId" to cleanCompanyId,
+                        "companyCode" to cleanCode,
+                        "syncRole" to cleanRole,
+                        "createdAt" to FieldValue.serverTimestamp(),
+                        "updatedAt" to FieldValue.serverTimestamp(),
+                    )
+                ).await()
+            } else {
+                memberRef.update(
+                    mapOf(
+                        "syncRole" to cleanRole,
+                        "companyCode" to cleanCode,
+                        "updatedAt" to FieldValue.serverTimestamp(),
+                    )
+                ).await()
+            }
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, docPath)
+            Result.failure(e)
+        }
+    }
+
+    /**
      * Publishes all local Room Supervisor Details & Shift Mobile Numbers for [companyId]
      * to `/companies/{companyId}/sync_state/supervisors`.
-     * Triggered automatically whenever Admin saves, edits, or deletes a Supervisor or Shift Mobile!
      */
     suspend fun publishSupervisorsForCompany(
         companyId: String,
@@ -861,15 +1705,23 @@ class FirestoreCloudSyncRepository(
         companyName: String,
         actorCode: String,
     ): Result<Int> = withContext(Dispatchers.IO) {
-        val cleanCompanyId = CloudSyncMapper.sanitizeFirestoreId(companyId)
+        val cleanCompanyId = resolveAuthoritativeCompanyId(companyId, companyCode)
         val docPath = "companies/$cleanCompanyId/sync_state/supervisors"
+        if (!isNetworkOnline) {
+            queuePendingTopic(PendingSyncTopic.SUPERVISORS, actorCode)
+            return@withContext Result.failure(IllegalStateException("Offline: queued supervisor sync."))
+        }
         try {
             val uid = requireUserId()
             ensureCompanyWorkspaceReady(cleanCompanyId, companyCode, companyName).getOrThrow()
 
             val allLocal = officeOsDao.getAllSupervisorsSnapshot()
             val companyRecords = allLocal
-                .filter { it.companyId.equals(cleanCompanyId, ignoreCase = true) || it.companyId.isBlank() }
+                .filter {
+                    it.companyId.equals(cleanCompanyId, ignoreCase = true) ||
+                        it.companyId.equals(companyId, ignoreCase = true) ||
+                        it.companyId.isBlank()
+                }
                 .take(100)
                 .map { CloudSyncMapper.supervisorToCloudMap(it.copy(companyId = cleanCompanyId)) }
 
@@ -904,11 +1756,26 @@ class FirestoreCloudSyncRepository(
                     )
                 ).await()
             }
+            pendingTopics.remove(PendingSyncTopic.SUPERVISORS)
+            refreshIndicatorState(isSyncing = false, errorMessage = null)
+            operationsSyncRepository?.publishLiveAdminUpdate(
+                companyId = cleanCompanyId,
+                companyCode = companyCode,
+                companyName = companyName,
+                module = "SUPERVISORS",
+                title = "Supervisors & Shift Contacts Updated",
+                message = "Admin updated on-duty supervisors and shift mobile contacts (${companyRecords.size} active).",
+                actorCode = cleanActor,
+                actorName = cleanActor,
+                actorRole = activePortalRole
+            )
             Result.success(companyRecords.size)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            pendingTopics[PendingSyncTopic.SUPERVISORS] = actorCode
             handleFirestoreError(e, OperationType.WRITE, docPath)
+            refreshIndicatorState(isSyncing = false, errorMessage = e.localizedMessage)
             Result.failure(e)
         }
     }
@@ -920,8 +1787,12 @@ class FirestoreCloudSyncRepository(
         config: WorkplaceModeConfigEntity,
         companyCode: String,
     ): Result<Unit> = withContext(Dispatchers.IO) {
-        val cleanCompanyId = CloudSyncMapper.sanitizeFirestoreId(config.companyId)
+        val cleanCompanyId = resolveAuthoritativeCompanyId(config.companyId, companyCode)
         val docPath = "companies/$cleanCompanyId/sync_state/theme"
+        if (!isNetworkOnline) {
+            queuePendingTopic(PendingSyncTopic.THEME, config.updatedByCode)
+            return@withContext Result.failure(IllegalStateException("Offline: queued theme sync."))
+        }
         try {
             val uid = requireUserId()
             val cleanName = config.companyName.trim().ifBlank { cleanCompanyId }.take(120)
@@ -974,11 +1845,31 @@ class FirestoreCloudSyncRepository(
                     )
                 ).await()
             }
+            pendingTopics.remove(PendingSyncTopic.THEME)
+            refreshIndicatorState(isSyncing = false, errorMessage = null)
+            val modeText = if (normalizedMode == WorkplaceMode.FESTIVAL) {
+                "Festival Mode${if (cleanTitle.isNotBlank()) " ($cleanTitle)" else ""}"
+            } else {
+                "Duty Mode"
+            }
+            operationsSyncRepository?.publishLiveAdminUpdate(
+                companyId = cleanCompanyId,
+                companyCode = companyCode,
+                companyName = cleanName,
+                module = "WORKPLACE_MODE",
+                title = "Workplace Mode Changed to $modeText",
+                message = "$cleanActorName switched $cleanName to $modeText.",
+                actorCode = cleanActorCode,
+                actorName = cleanActorName,
+                actorRole = activePortalRole
+            )
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            pendingTopics[PendingSyncTopic.THEME] = config.updatedByCode
             handleFirestoreError(e, OperationType.WRITE, docPath)
+            refreshIndicatorState(isSyncing = false, errorMessage = e.localizedMessage)
             Result.failure(e)
         }
     }
@@ -992,8 +1883,12 @@ class FirestoreCloudSyncRepository(
         companyName: String,
         actorCode: String,
     ): Result<Unit> = withContext(Dispatchers.IO) {
-        val cleanCompanyId = CloudSyncMapper.sanitizeFirestoreId(site.companyId)
+        val cleanCompanyId = resolveAuthoritativeCompanyId(site.companyId, companyCode)
         val docPath = "companies/$cleanCompanyId/sync_state/geofence"
+        if (!isNetworkOnline) {
+            queuePendingTopic(PendingSyncTopic.GEOFENCE, actorCode)
+            return@withContext Result.failure(IllegalStateException("Offline: queued geofence sync."))
+        }
         try {
             val uid = requireUserId()
             ensureCompanyWorkspaceReady(cleanCompanyId, companyCode, companyName).getOrThrow()
@@ -1052,11 +1947,26 @@ class FirestoreCloudSyncRepository(
                     )
                 ).await()
             }
+            pendingTopics.remove(PendingSyncTopic.GEOFENCE)
+            refreshIndicatorState(isSyncing = false, errorMessage = null)
+            operationsSyncRepository?.publishLiveAdminUpdate(
+                companyId = cleanCompanyId,
+                companyCode = companyCode,
+                companyName = companyName,
+                module = "GEOFENCE",
+                title = "Campus Geofence Updated",
+                message = "Admin updated campus boundary '$cleanName' (${clampedRadius.toInt()}m radius).",
+                actorCode = cleanActor,
+                actorName = cleanActor,
+                actorRole = activePortalRole
+            )
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            pendingTopics[PendingSyncTopic.GEOFENCE] = actorCode
             handleFirestoreError(e, OperationType.WRITE, docPath)
+            refreshIndicatorState(isSyncing = false, errorMessage = e.localizedMessage)
             Result.failure(e)
         }
     }
@@ -1070,8 +1980,12 @@ class FirestoreCloudSyncRepository(
         companyName: String,
         actorCode: String,
     ): Result<Int> = withContext(Dispatchers.IO) {
-        val cleanCompanyId = CloudSyncMapper.sanitizeFirestoreId(companyId)
+        val cleanCompanyId = resolveAuthoritativeCompanyId(companyId, companyCode)
         val docPath = "companies/$cleanCompanyId/sync_state/directory"
+        if (!isNetworkOnline) {
+            queuePendingTopic(PendingSyncTopic.DIRECTORY, actorCode)
+            return@withContext Result.failure(IllegalStateException("Offline: queued directory sync."))
+        }
         try {
             val uid = requireUserId()
             ensureCompanyWorkspaceReady(cleanCompanyId, companyCode, companyName).getOrThrow()
@@ -1079,11 +1993,12 @@ class FirestoreCloudSyncRepository(
             val companyStaff = officeOsDao.getAllEmployeesSnapshot()
                 .filter {
                     (it.companyId.equals(cleanCompanyId, ignoreCase = true) ||
+                        it.companyId.equals(companyId, ignoreCase = true) ||
                         it.companyName.equals(companyName, ignoreCase = true)) &&
                         !it.isSuperAdmin
                 }
                 .take(250)
-                .map { CloudSyncMapper.employeeToCloudDirectoryMap(it) }
+                .map { CloudSyncMapper.employeeToCloudDirectoryMap(it.copy(companyId = cleanCompanyId)) }
 
             val docRef = db.collection("companies")
                 .document(cleanCompanyId)
@@ -1116,18 +2031,125 @@ class FirestoreCloudSyncRepository(
                     )
                 ).await()
             }
+            pendingTopics.remove(PendingSyncTopic.DIRECTORY)
+            refreshIndicatorState(isSyncing = false, errorMessage = null)
+            operationsSyncRepository?.publishLiveAdminUpdate(
+                companyId = cleanCompanyId,
+                companyCode = companyCode,
+                companyName = companyName,
+                module = "DIRECTORY",
+                title = "Staff Directory & Assignments Updated",
+                message = "Admin updated staff profiles, shifts, or floor assignments (${companyStaff.size} member(s)).",
+                actorCode = cleanActor,
+                actorName = cleanActor,
+                actorRole = activePortalRole
+            )
             Result.success(companyStaff.size)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            pendingTopics[PendingSyncTopic.DIRECTORY] = actorCode
             handleFirestoreError(e, OperationType.WRITE, docPath)
+            refreshIndicatorState(isSyncing = false, errorMessage = e.localizedMessage)
             Result.failure(e)
         }
     }
 
     /**
-     * Publishes a company registration to `/companies/{companyId}` and `/company_codes/{codeKey}`
-     * so newly created companies on Phone 1 can be verified immediately on Phone 2.
+     * Conflict-safe publish of company attendance sessions to `/companies/{companyId}/sync_state/attendance`.
+     * Allowed for any verified member of the same company regardless of their personal Google account!
+     */
+    suspend fun publishAttendanceForCompany(
+        companyId: String,
+        companyCode: String,
+        companyName: String,
+        actorCode: String,
+    ): Result<Int> = withContext(Dispatchers.IO) {
+        val cleanCompanyId = resolveAuthoritativeCompanyId(companyId, companyCode)
+        val docPath = "companies/$cleanCompanyId/sync_state/attendance"
+        if (!isNetworkOnline) {
+            queuePendingTopic(PendingSyncTopic.ATTENDANCE, actorCode)
+            return@withContext Result.failure(IllegalStateException("Offline: queued attendance sync."))
+        }
+        try {
+            val uid = requireUserId()
+            ensureCompanyWorkspaceReady(cleanCompanyId, companyCode, companyName).getOrThrow()
+
+            val docRef = db.collection("companies")
+                .document(cleanCompanyId)
+                .collection("sync_state")
+                .document("attendance")
+
+            val existing = docRef.get().await()
+            val remoteRecords = (existing.get("records") as? List<*>)
+                ?.mapNotNull { it as? Map<*, *> }
+                ?.mapNotNull { CloudSyncMapper.cloudMapToAttendance(it, cleanCompanyId) }
+                .orEmpty()
+
+            val localSessions = officeOsDao.getAllAttendanceSnapshot()
+            val merged = CloudSyncMapper.mergeAttendanceRecords(
+                local = localSessions,
+                remote = remoteRecords,
+                companyId = cleanCompanyId
+            )
+            val payloadRecords = merged.map { CloudSyncMapper.attendanceToCloudMap(it, cleanCompanyId) }
+            val cleanActor = actorCode.trim().ifBlank { "STAFF" }.take(60)
+
+            if (!existing.exists()) {
+                docRef.set(
+                    mapOf(
+                        "companyId" to cleanCompanyId,
+                        "records" to payloadRecords,
+                        "revision" to 1L,
+                        "updatedByCode" to cleanActor,
+                        "updatedByUid" to uid,
+                        "createdAt" to FieldValue.serverTimestamp(),
+                        "updatedAt" to FieldValue.serverTimestamp(),
+                    )
+                ).await()
+            } else {
+                val nextRevision = ((existing.getLong("revision") ?: 0L) + 1L).coerceAtLeast(1L)
+                docRef.update(
+                    mapOf(
+                        "records" to payloadRecords,
+                        "revision" to nextRevision,
+                        "updatedByCode" to cleanActor,
+                        "updatedByUid" to uid,
+                        "updatedAt" to FieldValue.serverTimestamp(),
+                    )
+                ).await()
+            }
+
+            if (merged.isNotEmpty()) {
+                officeOsDao.markAttendanceSynced(merged.map { it.id })
+            }
+            pendingTopics.remove(PendingSyncTopic.ATTENDANCE)
+            _syncState.value = _syncState.value.copy(
+                syncedAttendanceCount = merged.size,
+                lastSyncedAtMillis = System.currentTimeMillis()
+            )
+            refreshIndicatorState(isSyncing = false, errorMessage = null)
+            publishDeviceSyncHeartbeat(
+                companyId = cleanCompanyId,
+                companyCode = companyCode,
+                portalRole = activePortalRole,
+                syncState = _syncState.value.indicatorState.name,
+                pendingCount = pendingTopics.size,
+                lastError = ""
+            )
+            Result.success(merged.size)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            pendingTopics[PendingSyncTopic.ATTENDANCE] = actorCode
+            handleFirestoreError(e, OperationType.WRITE, docPath)
+            refreshIndicatorState(isSyncing = false, errorMessage = e.localizedMessage)
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Publishes a company registration to `/companies/{companyId}` and `/company_codes/{codeKey}`.
      */
     suspend fun publishCompanyRegistry(company: CompanyEntity): Result<Unit> = withContext(Dispatchers.IO) {
         val cleanCompanyId = CloudSyncMapper.sanitizeFirestoreId(company.id)
@@ -1140,6 +2162,8 @@ class FirestoreCloudSyncRepository(
         var currentPath = "companies/$cleanCompanyId"
         try {
             val uid = requireUserId()
+            val adminRoleProof = CloudSyncMapper.deriveCompanyRoleProof(cleanCompanyId, cleanCode, "ADMIN")
+            val supervisorRoleProof = CloudSyncMapper.deriveCompanyRoleProof(cleanCompanyId, cleanCode, "SUPERVISOR")
             val companyRef = db.collection("companies").document(cleanCompanyId)
             val companySnap = companyRef.get().await()
             if (!companySnap.exists()) {
@@ -1149,6 +2173,8 @@ class FirestoreCloudSyncRepository(
                         "companyName" to cleanName,
                         "companyStatus" to cleanStatus,
                         "ownerUid" to uid,
+                        "adminRoleProof" to adminRoleProof,
+                        "supervisorRoleProof" to supervisorRoleProof,
                         "createdAt" to FieldValue.serverTimestamp(),
                         "updatedAt" to FieldValue.serverTimestamp(),
                     )
@@ -1159,6 +2185,8 @@ class FirestoreCloudSyncRepository(
                         "companyCode" to cleanCode,
                         "companyName" to cleanName,
                         "companyStatus" to cleanStatus,
+                        "adminRoleProof" to adminRoleProof,
+                        "supervisorRoleProof" to supervisorRoleProof,
                         "updatedAt" to FieldValue.serverTimestamp(),
                     )
                 ).await()
@@ -1230,7 +2258,8 @@ class FirestoreCloudSyncRepository(
 
     /**
      * Explicit bidirectional Cloud Sync ("Sync Now"): pulls latest supervisors, shift mobiles,
-     * festival theme, geofence, and directory from Firestore AND pushes local changes when permitted.
+     * festival theme, geofence, directory, and attendance from Firestore AND pushes local changes
+     * when permitted.
      */
     suspend fun forceFullSync(
         companyId: String,
@@ -1239,14 +2268,17 @@ class FirestoreCloudSyncRepository(
         actorCode: String,
         pushLocalFirst: Boolean = false,
     ): Result<String> = withContext(Dispatchers.IO) {
-        val cleanCompanyId = CloudSyncMapper.sanitizeFirestoreId(companyId)
+        val cleanCompanyId = resolveAuthoritativeCompanyId(companyId, companyCode)
         val cleanCode = CloudSyncMapper.normalizeCompanyCode(companyCode)
         val cleanName = companyName.trim().ifBlank { "Carelon" }.take(120)
         val basePath = "companies/$cleanCompanyId/sync_state"
+        if (!isNetworkOnline) {
+            refreshIndicatorState(isSyncing = false, statusSummary = "Offline — pending changes will sync automatically.")
+            return@withContext Result.failure(IllegalStateException("Device is offline. Pending changes are queued automatically."))
+        }
         try {
-            val uid = requireUserId()
-            val email = auth.currentUser?.email
-            _syncState.value = _syncState.value.copy(isSyncing = true, errorMessage = null)
+            requireUserId()
+            refreshIndicatorState(isConnected = true, isSyncing = true, errorMessage = null)
 
             val canPublish = ensureCompanyWorkspaceReady(cleanCompanyId, cleanCode, cleanName).getOrThrow()
 
@@ -1258,6 +2290,8 @@ class FirestoreCloudSyncRepository(
                 .collection("sync_state").document("geofence")
             val dirDocRef = db.collection("companies").document(cleanCompanyId)
                 .collection("sync_state").document("directory")
+            val attDocRef = db.collection("companies").document(cleanCompanyId)
+                .collection("sync_state").document("attendance")
 
             if (pushLocalFirst && canPublish) {
                 publishSupervisorsForCompany(cleanCompanyId, cleanCode, cleanName, actorCode)
@@ -1272,11 +2306,19 @@ class FirestoreCloudSyncRepository(
                     publishGeofenceForCompany(site.copy(companyId = cleanCompanyId), cleanCode, cleanName, actorCode)
                 }
                 publishDirectoryForCompany(cleanCompanyId, cleanCode, cleanName, actorCode)
+                operationsSyncRepository?.publishDutyPolicy(cleanCompanyId, cleanCode, cleanName, actorCode)
+                operationsSyncRepository?.publishOrgStructure(cleanCompanyId, cleanCode, cleanName, actorCode)
+                operationsSyncRepository?.publishWeeklyRosters(cleanCompanyId, cleanCode, cleanName, actorCode)
             }
+
+            if (pushLocalFirst || pendingTopics.containsKey(PendingSyncTopic.ATTENDANCE)) {
+                publishAttendanceForCompany(cleanCompanyId, cleanCode, cleanName, actorCode)
+            }
+            operationsSyncRepository?.flushPendingOperations(cleanCompanyId, cleanCode, cleanName)
 
             // Pull fresh snapshots from server/cache and hydrate local Room DB immediately
             val supSnap = supDocRef.get().await()
-            handleSupervisorSnapshot(supSnap, cleanCompanyId, cleanCode, cleanName, canPublish, email)
+            handleSupervisorSnapshot(supSnap, cleanCompanyId, cleanCode, cleanName, canPublish)
 
             val themeSnap = themeDocRef.get().await()
             handleThemeSnapshot(themeSnap, cleanCompanyId, cleanCode, cleanName, canPublish)
@@ -1287,41 +2329,70 @@ class FirestoreCloudSyncRepository(
             val dirSnap = dirDocRef.get().await()
             handleDirectorySnapshot(dirSnap, cleanCompanyId, cleanCode, cleanName, canPublish)
 
-            // Ensure real-time listeners are running for this company
+            val attSnap = attDocRef.get().await()
+            handleAttendanceSnapshot(attSnap, cleanCompanyId, cleanCode, cleanName)
+
+            operationsSyncRepository?.forcePullOperationalState(
+                companyId = cleanCompanyId,
+                companyCode = cleanCode,
+                companyName = cleanName,
+                canPublishAdmin = canPublish,
+                canPublishSupervisor = canPublishSupervisor
+            )
+
             startLiveCompanySync(cleanCompanyId, cleanCode, cleanName)
 
             val state = _syncState.value
-            val summary = "Cloud synced for $cleanName • ${state.syncedSupervisorsCount} supervisor(s), ${state.syncedShiftMobilesCount} shift mobile(s)."
-            _syncState.value = state.copy(isSyncing = false, errorMessage = null)
+            val summary = "$cleanName synchronized • ${state.syncedSupervisorsCount} supervisor(s), ${state.syncedShiftMobilesCount} shift mobile(s)."
+            refreshIndicatorState(isConnected = true, isSyncing = false, errorMessage = null, statusSummary = summary)
+            publishDeviceSyncHeartbeat(
+                companyId = cleanCompanyId,
+                companyCode = cleanCode,
+                portalRole = activePortalRole,
+                syncState = SyncIndicatorState.SYNCED.name,
+                pendingCount = pendingTopics.size,
+                lastError = ""
+            )
             Result.success(summary)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.GET, basePath)
             Log.w(TAG, "Cloud sync failed for $cleanCompanyId", e)
-            _syncState.value = _syncState.value.copy(
+            refreshIndicatorState(
                 isSyncing = false,
                 errorMessage = e.localizedMessage ?: "Cloud sync failed."
+            )
+            publishDeviceSyncHeartbeat(
+                companyId = cleanCompanyId,
+                companyCode = cleanCode,
+                portalRole = activePortalRole,
+                syncState = SyncIndicatorState.FAILED.name,
+                pendingCount = pendingTopics.size,
+                lastError = e.localizedMessage ?: "Cloud sync failed."
             )
             Result.failure(e)
         }
     }
 
+    /**
+     * Strictly email-free status summary for generic logging & diagnostics.
+     * Never includes Google email, Super Admin email, or backup credentials.
+     */
     private fun buildStatusLine(
-        email: String?,
         companyName: String,
         supervisors: Int,
         shiftMobiles: Int,
         canPublish: Boolean,
     ): String {
-        val roleHint = if (canPublish) "Admin Sync" else "Live Read Sync"
-        val accountPart = email?.let { "$it • " }.orEmpty()
-        return "$accountPart$companyName ($roleHint) • $supervisors supervisor(s), $shiftMobiles shift mobile(s)"
+        val modeLabel = if (canPublish) "Live Two-Way Sync" else "Live Company Sync"
+        return "$companyName • $modeLabel ($supervisors supervisor(s), $shiftMobiles shift mobile(s))"
     }
 
     companion object {
         private const val TAG = "FirestoreCloudSync"
-        private const val BOOTSTRAPPED_SUPER_ADMIN_EMAIL = "vineethkv563@gmail.com"
+        const val BOOTSTRAPPED_SUPER_ADMIN_EMAIL = "vineethkv563@gmail.com"
+        const val BOOTSTRAPPED_SUPER_ADMIN_DISPLAY_EMAIL = "Vineethkv563@gmail.com"
         private const val DEFAULT_SYNCED_STAFF_PASSWORD = "KVWork@2026"
     }
 }

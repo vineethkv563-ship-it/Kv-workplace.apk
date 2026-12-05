@@ -62,6 +62,7 @@ class BootRecoveryReceiver : BroadcastReceiver() {
         val vault = SecureVault(appContext)
         val prefs = vault.getSnapshot()
         if (prefs.activeUserId.isNullOrBlank() || prefs.activeRole != UserRole.EMPLOYEE) {
+            StaffNotificationGuard.deactivate(appContext)
             return false
         }
 
@@ -102,6 +103,8 @@ class BootRecoveryReceiver : BroadcastReceiver() {
             if (shouldEnforce) {
                 val allowedApps = officeDao.getAllowedAppsSnapshot()
                 KvDevicePolicyController.reapplyPersistentDeviceOwnerPolicy(appContext, allowedApps, policy)
+            } else {
+                StaffNotificationGuard.deactivate(appContext)
             }
 
             officeDao.insertAuditLog(

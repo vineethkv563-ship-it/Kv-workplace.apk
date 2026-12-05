@@ -13,8 +13,23 @@ service cloud.firestore {
       return request.auth != null;
     }
 
+    function hasVerifiedEmail() {
+      return isSignedIn() &&
+             ('email' in request.auth.token) &&
+             ('email_verified' in request.auth.token) &&
+             request.auth.token.email is string &&
+             request.auth.token.email_verified == true;
+    }
+
     function isValidId(id) {
       return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidEmail(email) {
+      return email is string &&
+             email.size() >= 5 &&
+             email.size() <= 160 &&
+             email.matches('^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$');
     }
 
     function incoming() {
@@ -25,34 +40,83 @@ service cloud.firestore {
       return resource.data;
     }
 
-    // Bootstrapped Super Admin (requires verified email claim)
+    // Primary Bootstrapped Super Admin (zero DB lookups — safe for list & get)
     function isBootstrappedSuperAdmin() {
-      return isSignedIn() &&
-             ('email' in request.auth.token) &&
-             ('email_verified' in request.auth.token) &&
-             request.auth.token.email == 'vineethkv563@gmail.com' &&
-             request.auth.token.email_verified == true;
+      return hasVerifiedEmail() &&
+             request.auth.token.email == 'vineethkv563@gmail.com';
     }
 
-    // Relational Parent-Gate Helpers (used ONLY in get/create/update/delete, NEVER in list)
+    // Authorized Super Admin (supports verified primary email + verified transferred email in system_config)
+    function isAuthorizedSuperAdmin() {
+      return isBootstrappedSuperAdmin() ||
+             (hasVerifiedEmail() &&
+              exists(/databases/$(database)/documents/system_config/super_admin_backup) &&
+              get(/databases/$(database)/documents/system_config/super_admin_backup).data.primarySuperAdminEmail == request.auth.token.email);
+    }
+
+    // Company Membership & Role Helpers (constant-path lookups bound to path parameter companyId)
     function companyExists(companyId) {
       return exists(/databases/$(database)/documents/companies/$(companyId));
     }
 
+    function companyData(companyId) {
+      return get(/databases/$(database)/documents/companies/$(companyId)).data;
+    }
+
     function isCompanyOwner(companyId) {
       return companyExists(companyId) &&
-             get(/databases/$(database)/documents/companies/$(companyId)).data.ownerUid == request.auth.uid;
+             companyData(companyId).ownerUid == request.auth.uid;
     }
 
     function isCompanyMember(companyId) {
       return exists(/databases/$(database)/documents/companies/$(companyId)/members/$(request.auth.uid));
     }
 
+    function memberSyncRole(companyId) {
+      return get(/databases/$(database)/documents/companies/$(companyId)/members/$(request.auth.uid)).data.syncRole;
+    }
+
+    function canAccessCompany(companyId) {
+      return isSignedIn() &&
+             isValidId(companyId) &&
+             (isAuthorizedSuperAdmin() || isCompanyOwner(companyId) || isCompanyMember(companyId));
+    }
+
     function isCompanyAdmin(companyId) {
-      return isBootstrappedSuperAdmin() ||
+      return isAuthorizedSuperAdmin() ||
              isCompanyOwner(companyId) ||
-             (isCompanyMember(companyId) &&
-              get(/databases/$(database)/documents/companies/$(companyId)/members/$(request.auth.uid)).data.syncRole == 'ADMIN');
+             (isCompanyMember(companyId) && memberSyncRole(companyId) == 'ADMIN');
+    }
+
+    function isCompanySupervisorOrAdmin(companyId) {
+      return isAuthorizedSuperAdmin() ||
+             isCompanyOwner(companyId) ||
+             (isCompanyMember(companyId) && memberSyncRole(companyId) in ['ADMIN', 'SUPERVISOR']);
+    }
+
+    // Server-side Role Proof verification so Company Admins & Supervisors signing in with
+    // ANY personal Google account receive exact role-based cloud write access while blocking
+    // unauthorized Staff self-escalation.
+    function hasValidAdminRoleProof(companyId, data) {
+      return ('roleProof' in data) &&
+             data.roleProof is string &&
+             data.roleProof.size() >= 16 &&
+             data.roleProof.size() <= 128 &&
+             ('adminRoleProof' in companyData(companyId)) &&
+             companyData(companyId).adminRoleProof is string &&
+             companyData(companyId).adminRoleProof.size() >= 16 &&
+             data.roleProof == companyData(companyId).adminRoleProof;
+    }
+
+    function hasValidSupervisorRoleProof(companyId, data) {
+      return ('roleProof' in data) &&
+             data.roleProof is string &&
+             data.roleProof.size() >= 16 &&
+             data.roleProof.size() <= 128 &&
+             ('supervisorRoleProof' in companyData(companyId)) &&
+             companyData(companyId).supervisorRoleProof is string &&
+             companyData(companyId).supervisorRoleProof.size() >= 16 &&
+             data.roleProof == companyData(companyId).supervisorRoleProof;
     }
 
     // 3. Entity Validation Blueprints (Anti-Update-Gap)
@@ -62,6 +126,62 @@ service cloud.firestore {
              data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120 &&
              data.activeCompanyId is string && isValidId(data.activeCompanyId) &&
              data.activeCompanyCode is string && data.activeCompanyCode.size() >= 2 && data.activeCompanyCode.size() <= 40 &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidSuperAdminBackupConfig(data) {
+      return isValidEmail(data.primarySuperAdminEmail) &&
+             data.backupEnabled is bool &&
+             data.autoBackupIntervalHours is int && data.autoBackupIntervalHours >= 1 && data.autoBackupIntervalHours <= 168 &&
+             data.retentionCount is int && data.retentionCount >= 1 && data.retentionCount <= 50 &&
+             data.lastBackupAtMillis is int && data.lastBackupAtMillis >= 0 &&
+             data.lastBackupStatus is string && data.lastBackupStatus in ['IDLE', 'RUNNING', 'SUCCESS', 'FAILED'] &&
+             data.lastBackupId is string && data.lastBackupId.size() <= 128 &&
+             data.lastSyncAtMillis is int && data.lastSyncAtMillis >= 0 &&
+             data.updatedByUid is string && data.updatedByUid == request.auth.uid && isValidId(data.updatedByUid) &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidCentralBackupSnapshot(data) {
+      return data.companyId is string && isValidId(data.companyId) &&
+             data.companyCode is string && data.companyCode.size() >= 2 && data.companyCode.size() <= 40 &&
+             data.companyName is string && data.companyName.size() >= 1 && data.companyName.size() <= 120 &&
+             data.triggerType is string && data.triggerType in ['MANUAL', 'SCHEDULED', 'PRE_RESTORE'] &&
+             data.status is string && data.status in ['VERIFIED', 'FAILED', 'RESTORED'] &&
+             data.checksumSha256 is string && data.checksumSha256.size() == 64 &&
+             data.supervisorCount is int && data.supervisorCount >= 0 && data.supervisorCount <= 100 &&
+             data.shiftMobileCount is int && data.shiftMobileCount >= 0 && data.shiftMobileCount <= 100 &&
+             data.staffCount is int && data.staffCount >= 0 && data.staffCount <= 250 &&
+             data.attendanceCount is int && data.attendanceCount >= 0 && data.attendanceCount <= 150 &&
+             data.supervisorsPayload is list && data.supervisorsPayload.size() <= 100 &&
+             (data.supervisorsPayload.size() == 0 || data.supervisorsPayload[0] is map) &&
+             data.directoryPayload is list && data.directoryPayload.size() <= 250 &&
+             (data.directoryPayload.size() == 0 || data.directoryPayload[0] is map) &&
+             data.attendancePayload is list && data.attendancePayload.size() <= 150 &&
+             (data.attendancePayload.size() == 0 || data.attendancePayload[0] is map) &&
+             data.themePayload is map &&
+             data.geofencePayload is map &&
+             isValidEmail(data.superAdminEmail) &&
+             data.createdByUid is string && isValidId(data.createdByUid) &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidSystemSyncAuditRecord(data) {
+      return data.companyId is string && isValidId(data.companyId) &&
+             data.companyName is string && data.companyName.size() >= 1 && data.companyName.size() <= 120 &&
+             data.eventType is string && data.eventType in [
+               'BACKUP_CREATED', 'BACKUP_RESTORED', 'INTEGRITY_VERIFIED',
+               'SYNC_FAILED', 'SYNC_RETRIED', 'SUPER_ADMIN_EMAIL_CHANGED', 'SCHEDULE_UPDATED'
+             ] &&
+             data.severity is string && data.severity in ['INFO', 'WARNING', 'ERROR'] &&
+             data.resolved is bool &&
+             data.deviceId is string && isValidId(data.deviceId) &&
+             data.summary is string && data.summary.size() >= 1 && data.summary.size() <= 320 &&
+             isValidEmail(data.superAdminEmail) &&
+             data.actorUid is string && isValidId(data.actorUid) &&
              data.createdAt is timestamp && data.createdAt <= request.time &&
              data.updatedAt is timestamp && data.updatedAt <= request.time;
     }
@@ -80,6 +200,8 @@ service cloud.firestore {
              data.companyName is string && data.companyName.size() >= 2 && data.companyName.size() <= 120 &&
              data.companyStatus is string && data.companyStatus in ['ACTIVE', 'INACTIVE', 'SUSPENDED'] &&
              data.ownerUid is string && isValidId(data.ownerUid) &&
+             (!('adminRoleProof' in data) || (data.adminRoleProof is string && data.adminRoleProof.size() <= 128)) &&
+             (!('supervisorRoleProof' in data) || (data.supervisorRoleProof is string && data.supervisorRoleProof.size() <= 128)) &&
              data.createdAt is timestamp && data.createdAt <= request.time &&
              data.updatedAt is timestamp && data.updatedAt <= request.time;
     }
@@ -88,7 +210,23 @@ service cloud.firestore {
       return data.userId is string && data.userId == memberUid && isValidId(data.userId) &&
              data.companyId is string && data.companyId == companyId && isValidId(data.companyId) &&
              data.companyCode is string && data.companyCode.size() >= 2 && data.companyCode.size() <= 40 &&
-             data.syncRole is string && data.syncRole in ['MEMBER', 'ADMIN'] &&
+             data.syncRole is string && data.syncRole in ['MEMBER', 'SUPERVISOR', 'ADMIN'] &&
+             (!('roleProof' in data) || (data.roleProof is string && data.roleProof.size() <= 128)) &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidDeviceSyncStatus(data, companyId, deviceId) {
+      return data.deviceId is string && data.deviceId == deviceId && isValidId(data.deviceId) &&
+             data.userId is string && isValidId(data.userId) &&
+             data.companyId is string && data.companyId == companyId && isValidId(data.companyId) &&
+             data.companyCode is string && data.companyCode.size() >= 2 && data.companyCode.size() <= 40 &&
+             data.portalRole is string && data.portalRole in ['STAFF', 'SUPERVISOR', 'ADMIN', 'SUPER_ADMIN', 'PRE_LOGIN'] &&
+             data.deviceModel is string && data.deviceModel.size() >= 1 && data.deviceModel.size() <= 120 &&
+             data.syncState is string && data.syncState in ['SYNCED', 'SYNCING', 'PENDING', 'OFFLINE', 'FAILED'] &&
+             data.pendingCount is int && data.pendingCount >= 0 && data.pendingCount <= 10000 &&
+             data.lastSyncedAtMillis is int && data.lastSyncedAtMillis >= 0 &&
+             data.lastError is string && data.lastError.size() <= 240 &&
              data.createdAt is timestamp && data.createdAt <= request.time &&
              data.updatedAt is timestamp && data.updatedAt <= request.time;
     }
@@ -147,7 +285,357 @@ service cloud.firestore {
              data.updatedAt is timestamp && data.updatedAt <= request.time;
     }
 
+    function isValidAttendanceSyncState(data, companyId) {
+      return data.companyId is string && data.companyId == companyId && isValidId(data.companyId) &&
+             data.records is list && data.records.size() <= 150 &&
+             (data.records.size() == 0 || data.records[0] is map) &&
+             data.revision is int && data.revision >= 1 && data.revision <= 1000000000 &&
+             data.updatedByCode is string && data.updatedByCode.size() >= 1 && data.updatedByCode.size() <= 60 &&
+             data.updatedByUid is string && data.updatedByUid == request.auth.uid && isValidId(data.updatedByUid) &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidDutyPolicySyncState(data, companyId) {
+      return data.companyId is string && data.companyId == companyId && isValidId(data.companyId) &&
+             data.policyPayload is map &&
+             data.allowedAppsPayload is list && data.allowedAppsPayload.size() <= 50 &&
+             data.movementSettingsPayload is map &&
+             data.revision is int && data.revision >= 1 && data.revision <= 1000000000 &&
+             data.updatedByCode is string && data.updatedByCode.size() >= 1 && data.updatedByCode.size() <= 60 &&
+             data.updatedByUid is string && data.updatedByUid == request.auth.uid && isValidId(data.updatedByUid) &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidOrgStructureSyncState(data, companyId) {
+      return data.companyId is string && data.companyId == companyId && isValidId(data.companyId) &&
+             data.buildings is list && data.buildings.size() <= 100 &&
+             data.orgFloors is list && data.orgFloors.size() <= 200 &&
+             data.dynamicFloors is list && data.dynamicFloors.size() <= 100 &&
+             data.masterOptions is list && data.masterOptions.size() <= 200 &&
+             data.shiftConfigs is list && data.shiftConfigs.size() <= 60 &&
+             data.zones is list && data.zones.size() <= 200 &&
+             data.categories is list && data.categories.size() <= 100 &&
+             data.revision is int && data.revision >= 1 && data.revision <= 1000000000 &&
+             data.updatedByCode is string && data.updatedByCode.size() >= 1 && data.updatedByCode.size() <= 60 &&
+             data.updatedByUid is string && data.updatedByUid == request.auth.uid && isValidId(data.updatedByUid) &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidWeeklyRostersSyncState(data, companyId) {
+      return data.companyId is string && data.companyId == companyId && isValidId(data.companyId) &&
+             data.weeklyRosters is list && data.weeklyRosters.size() <= 60 &&
+             data.weeklyEntries is list && data.weeklyEntries.size() <= 400 &&
+             data.dailyRosters is list && data.dailyRosters.size() <= 300 &&
+             data.revision is int && data.revision >= 1 && data.revision <= 1000000000 &&
+             data.updatedByCode is string && data.updatedByCode.size() >= 1 && data.updatedByCode.size() <= 60 &&
+             data.updatedByUid is string && data.updatedByUid == request.auth.uid && isValidId(data.updatedByUid) &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidFloorDeploymentsSyncState(data, companyId) {
+      return data.companyId is string && data.companyId == companyId && isValidId(data.companyId) &&
+             data.assignments is list && data.assignments.size() <= 300 &&
+             data.qrScans is list && data.qrScans.size() <= 200 &&
+             data.revision is int && data.revision >= 1 && data.revision <= 1000000000 &&
+             data.updatedByCode is string && data.updatedByCode.size() >= 1 && data.updatedByCode.size() <= 60 &&
+             data.updatedByUid is string && data.updatedByUid == request.auth.uid && isValidId(data.updatedByUid) &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidSupervisorShiftReportsSyncState(data, companyId) {
+      return data.companyId is string && data.companyId == companyId && isValidId(data.companyId) &&
+             data.reports is list && data.reports.size() <= 200 &&
+             (data.reports.size() == 0 || data.reports[0] is map) &&
+             data.revision is int && data.revision >= 1 && data.revision <= 1000000000 &&
+             data.updatedByCode is string && data.updatedByCode.size() >= 1 && data.updatedByCode.size() <= 60 &&
+             data.updatedByUid is string && data.updatedByUid == request.auth.uid && isValidId(data.updatedByUid) &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidLiveBroadcastSyncState(data, companyId) {
+      return data.companyId is string && data.companyId == companyId && isValidId(data.companyId) &&
+             data.eventId is string && isValidId(data.eventId) &&
+             data.module is string && data.module.size() >= 1 && data.module.size() <= 60 &&
+             data.title is string && data.title.size() >= 1 && data.title.size() <= 140 &&
+             data.message is string && data.message.size() >= 1 && data.message.size() <= 320 &&
+             data.actorName is string && data.actorName.size() >= 1 && data.actorName.size() <= 120 &&
+             data.actorRole is string && data.actorRole.size() >= 1 && data.actorRole.size() <= 30 &&
+             data.eventTimestampMillis is int && data.eventTimestampMillis > 0 &&
+             data.recentEvents is list && data.recentEvents.size() <= 25 &&
+             data.revision is int && data.revision >= 1 && data.revision <= 1000000000 &&
+             data.updatedByCode is string && data.updatedByCode.size() >= 1 && data.updatedByCode.size() <= 60 &&
+             data.updatedByUid is string && data.updatedByUid == request.auth.uid && isValidId(data.updatedByUid) &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidSupervisorShiftReportsSyncState(data, companyId) {
+      return data.companyId is string && data.companyId == companyId && isValidId(data.companyId) &&
+             data.reports is list && data.reports.size() <= 200 &&
+             (data.reports.size() == 0 || data.reports[0] is map) &&
+             data.revision is int && data.revision >= 1 && data.revision <= 1000000000 &&
+             data.updatedByCode is string && data.updatedByCode.size() >= 1 && data.updatedByCode.size() <= 60 &&
+             data.updatedByUid is string && data.updatedByUid == request.auth.uid && isValidId(data.updatedByUid) &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidLiveBroadcastSyncState(data, companyId) {
+      return data.companyId is string && data.companyId == companyId && isValidId(data.companyId) &&
+             data.eventId is string && isValidId(data.eventId) &&
+             data.module is string && data.module.size() >= 1 && data.module.size() <= 60 &&
+             data.title is string && data.title.size() >= 1 && data.title.size() <= 140 &&
+             data.message is string && data.message.size() >= 1 && data.message.size() <= 320 &&
+             data.actorName is string && data.actorName.size() >= 1 && data.actorName.size() <= 120 &&
+             data.actorRole is string && data.actorRole.size() >= 1 && data.actorRole.size() <= 30 &&
+             data.eventTimestampMillis is int && data.eventTimestampMillis > 0 &&
+             data.recentEvents is list && data.recentEvents.size() <= 25 &&
+             data.revision is int && data.revision >= 1 && data.revision <= 1000000000 &&
+             data.updatedByCode is string && data.updatedByCode.size() >= 1 && data.updatedByCode.size() <= 60 &&
+             data.updatedByUid is string && data.updatedByUid == request.auth.uid && isValidId(data.updatedByUid) &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidCloudPhotoMedia(data, companyId, mediaId) {
+      return data.mediaId is string && data.mediaId == mediaId && isValidId(data.mediaId) &&
+             data.companyId is string && data.companyId == companyId && isValidId(data.companyId) &&
+             data.category is string && data.category in ['DUTY_PHOTO', 'COMPLAINT_BEFORE', 'COMPLAINT_AFTER', 'INSPECTION_PHOTO'] &&
+             data.mimeType is string && data.mimeType in ['image/jpeg', 'image/png', 'image/webp'] &&
+             data.imageBase64 is string && data.imageBase64.size() >= 16 && data.imageBase64.size() <= 920000 &&
+             data.sizeBytes is int && data.sizeBytes >= 1 && data.sizeBytes <= 700000 &&
+             data.employeeCode is string && data.employeeCode.size() >= 1 && data.employeeCode.size() <= 60 &&
+             data.employeeName is string && data.employeeName.size() >= 1 && data.employeeName.size() <= 120 &&
+             data.floorName is string && data.floorName.size() <= 80 &&
+             data.uploadedByUid is string && data.uploadedByUid == request.auth.uid && isValidId(data.uploadedByUid) &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidDutyPhotoDoc(data, companyId, photoId) {
+      return data.id is string && data.id == photoId && isValidId(data.id) &&
+             data.companyId is string && data.companyId == companyId && isValidId(data.companyId) &&
+             data.companyName is string && data.companyName.size() >= 1 && data.companyName.size() <= 120 &&
+             data.employeeId is string && data.employeeId.size() >= 1 && data.employeeId.size() <= 120 &&
+             data.employeeCode is string && data.employeeCode.size() >= 1 && data.employeeCode.size() <= 60 &&
+             data.employeeName is string && data.employeeName.size() >= 1 && data.employeeName.size() <= 120 &&
+             data.dateKey is string && data.dateKey.size() >= 8 && data.dateKey.size() <= 20 &&
+             data.siteName is string && data.siteName.size() <= 120 &&
+             data.building is string && data.building.size() <= 120 &&
+             data.floorName is string && data.floorName.size() <= 80 &&
+             data.workArea is string && data.workArea.size() <= 120 &&
+             data.activityCategory is string && data.activityCategory.size() >= 1 && data.activityCategory.size() <= 120 &&
+             data.notes is string && data.notes.size() <= 500 &&
+             data.cloudMediaId is string && isValidId(data.cloudMediaId) &&
+             data.capturedAtMillis is int && data.capturedAtMillis > 0 &&
+             data.uploadedByUid is string && isValidId(data.uploadedByUid) &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidComplaintDoc(data, companyId, complaintId) {
+      return data.id is string && data.id == complaintId && isValidId(data.id) &&
+             data.companyId is string && data.companyId == companyId && isValidId(data.companyId) &&
+             data.ticketCode is string && data.ticketCode.size() >= 2 && data.ticketCode.size() <= 40 &&
+             data.zoneId is string && data.zoneId.size() >= 1 && data.zoneId.size() <= 120 &&
+             data.qrCode is string && data.qrCode.size() <= 60 &&
+             data.building is string && data.building.size() <= 120 &&
+             data.floorName is string && data.floorName.size() >= 1 && data.floorName.size() <= 80 &&
+             data.wing is string && data.wing.size() <= 80 &&
+             data.areaName is string && data.areaName.size() >= 1 && data.areaName.size() <= 120 &&
+             data.category is string && data.category.size() >= 1 && data.category.size() <= 120 &&
+             data.description is string && data.description.size() >= 1 && data.description.size() <= 600 &&
+             data.priority is string && data.priority in ['LOW', 'MEDIUM', 'HIGH', 'CRITICAL'] &&
+             data.status is string && data.status.size() >= 2 && data.status.size() <= 40 &&
+             data.reportedById is string && data.reportedById.size() >= 1 && data.reportedById.size() <= 120 &&
+             data.reportedByCode is string && data.reportedByCode.size() >= 1 && data.reportedByCode.size() <= 60 &&
+             data.reportedByName is string && data.reportedByName.size() >= 1 && data.reportedByName.size() <= 120 &&
+             data.beforeCloudMediaId is string && data.beforeCloudMediaId.size() <= 128 &&
+             data.afterCloudMediaId is string && data.afterCloudMediaId.size() <= 128 &&
+             data.assignedEmployeeId is string && data.assignedEmployeeId.size() <= 120 &&
+             data.assignedEmployeeCode is string && data.assignedEmployeeCode.size() <= 60 &&
+             data.assignedEmployeeName is string && data.assignedEmployeeName.size() <= 120 &&
+             data.completionRemarks is string && data.completionRemarks.size() <= 500 &&
+             data.rejectionRemarks is string && data.rejectionRemarks.size() <= 500 &&
+             data.verifiedByName is string && data.verifiedByName.size() <= 120 &&
+             data.reportedAtMillis is int && data.reportedAtMillis > 0 &&
+             data.dueAtMillis is int && data.dueAtMillis >= 0 &&
+             data.acceptedAtMillis is int && data.acceptedAtMillis >= 0 &&
+             data.startedAtMillis is int && data.startedAtMillis >= 0 &&
+             data.completedAtMillis is int && data.completedAtMillis >= 0 &&
+             data.verifiedAtMillis is int && data.verifiedAtMillis >= 0 &&
+             data.updatedByUid is string && data.updatedByUid == request.auth.uid && isValidId(data.updatedByUid) &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidStaffRequestDoc(data, companyId, requestId) {
+      return data.id is string && data.id == requestId && isValidId(data.id) &&
+             data.companyId is string && data.companyId == companyId && isValidId(data.companyId) &&
+             data.ticketCode is string && data.ticketCode.size() >= 2 && data.ticketCode.size() <= 40 &&
+             data.requestType is string && data.requestType in [
+               'EARLY_LOGOUT', 'LEAVE', 'ATTENDANCE_CORRECTION', 'SHIFT_CHANGE',
+               'DUTY_CHANGE', 'MAINTENANCE', 'FLOOR_REPORT', 'FEEDBACK', 'PASSWORD_RESET'
+             ] &&
+             data.status is string && data.status in [
+               'PENDING', 'APPROVED', 'REJECTED', 'CLARIFICATION_REQUIRED', 'CANCELLED'
+             ] &&
+             data.requesterUid is string && isValidId(data.requesterUid) &&
+             data.employeeId is string && data.employeeId.size() >= 1 && data.employeeId.size() <= 120 &&
+             data.employeeCode is string && data.employeeCode.size() >= 1 && data.employeeCode.size() <= 60 &&
+             data.employeeName is string && data.employeeName.size() >= 1 && data.employeeName.size() <= 120 &&
+             data.requesterRole is string && data.requesterRole.size() >= 2 && data.requesterRole.size() <= 30 &&
+             data.floorName is string && data.floorName.size() <= 80 &&
+             data.shiftId is string && data.shiftId.size() <= 120 &&
+             data.title is string && data.title.size() >= 1 && data.title.size() <= 160 &&
+             data.reason is string && data.reason.size() >= 1 && data.reason.size() <= 800 &&
+             data.category is string && data.category.size() <= 80 &&
+             data.priority is string && data.priority in ['LOW', 'MEDIUM', 'HIGH', 'URGENT'] &&
+             data.approverRemarks is string && data.approverRemarks.size() <= 500 &&
+             data.decidedByCode is string && data.decidedByCode.size() <= 60 &&
+             data.decidedByName is string && data.decidedByName.size() <= 120 &&
+             data.decidedByRole is string && data.decidedByRole.size() <= 30 &&
+             data.decidedAtMillis is int && data.decidedAtMillis >= 0 &&
+             data.requestedAtMillis is int && data.requestedAtMillis > 0 &&
+             data.approvalHistory is list && data.approvalHistory.size() <= 40 &&
+             data.updatedByUid is string && data.updatedByUid == request.auth.uid && isValidId(data.updatedByUid) &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function canUpdateStaffRequest(companyId, requestId, data, old) {
+      let changed = data.diff(old).affectedKeys();
+      let validMutableFields =
+        data.id == requestId &&
+        data.id == old.id &&
+        data.companyId == companyId &&
+        data.companyId == old.companyId &&
+        data.requesterUid == old.requesterUid &&
+        data.requestType == old.requestType &&
+        data.createdAt == old.createdAt &&
+        data.status in ['PENDING', 'APPROVED', 'REJECTED', 'CLARIFICATION_REQUIRED', 'CANCELLED'] &&
+        data.reason is string && data.reason.size() >= 1 && data.reason.size() <= 800 &&
+        data.approverRemarks is string && data.approverRemarks.size() <= 500 &&
+        data.decidedByCode is string && data.decidedByCode.size() <= 60 &&
+        data.decidedByName is string && data.decidedByName.size() <= 120 &&
+        data.decidedByRole is string && data.decidedByRole.size() <= 30 &&
+        data.decidedAtMillis is int && data.decidedAtMillis >= 0 &&
+        data.approvalHistory is list && data.approvalHistory.size() <= 40 &&
+        data.updatedByUid == request.auth.uid &&
+        data.updatedAt is timestamp && data.updatedAt <= request.time;
+      let isRequesterAction =
+        old.requesterUid == request.auth.uid &&
+        data.status in ['CANCELLED', 'PENDING'] &&
+        changed.hasOnly(['status', 'reason', 'approvalHistory', 'updatedByUid', 'updatedAt']) &&
+        canAccessCompany(companyId);
+      let isApproverAction =
+        changed.hasOnly([
+          'status', 'approverRemarks', 'decidedByCode', 'decidedByName',
+          'decidedByRole', 'decidedAtMillis', 'approvalHistory', 'updatedByUid', 'updatedAt'
+        ]) &&
+        isCompanySupervisorOrAdmin(companyId);
+      return validMutableFields && (isRequesterAction || isApproverAction);
+    }
+
     // 4. Collection Rules
+
+    // Exclusive Super Admin Centralized Backup Configuration (INVISIBLE to Staff, Supervisors, Regular Admins)
+    match /system_config/super_admin_backup {
+      allow get: if isAuthorizedSuperAdmin();
+      allow list: if false;
+
+      allow create: if isAuthorizedSuperAdmin() &&
+                       incoming().keys().hasAll(['primarySuperAdminEmail', 'backupEnabled', 'autoBackupIntervalHours', 'retentionCount', 'lastBackupAtMillis', 'lastBackupStatus', 'lastBackupId', 'lastSyncAtMillis', 'updatedByUid', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['primarySuperAdminEmail', 'backupEnabled', 'autoBackupIntervalHours', 'retentionCount', 'lastBackupAtMillis', 'lastBackupStatus', 'lastBackupId', 'lastSyncAtMillis', 'updatedByUid', 'createdAt', 'updatedAt']) &&
+                       isValidSuperAdminBackupConfig(incoming());
+
+      allow update: if isAuthorizedSuperAdmin() &&
+                       isValidSuperAdminBackupConfig(incoming()) &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly([
+                         'primarySuperAdminEmail', 'backupEnabled', 'autoBackupIntervalHours',
+                         'retentionCount', 'lastBackupAtMillis', 'lastBackupStatus',
+                         'lastBackupId', 'lastSyncAtMillis', 'updatedByUid', 'updatedAt'
+                       ]);
+
+      allow delete: if false;
+    }
+
+    // Exclusive Super Admin Centralized Backup Snapshots
+    match /system_backups/{backupId} {
+      allow get: if isSignedIn() && isValidId(backupId) && isAuthorizedSuperAdmin();
+      allow list: if hasVerifiedEmail() &&
+                     (isBootstrappedSuperAdmin() || resource.data.superAdminEmail == request.auth.token.email);
+
+      allow create: if isSignedIn() &&
+                       isValidId(backupId) &&
+                       isAuthorizedSuperAdmin() &&
+                       incoming().keys().hasAll([
+                         'companyId', 'companyCode', 'companyName', 'triggerType', 'status', 'checksumSha256',
+                         'supervisorCount', 'shiftMobileCount', 'staffCount', 'attendanceCount',
+                         'supervisorsPayload', 'directoryPayload', 'attendancePayload', 'themePayload', 'geofencePayload',
+                         'superAdminEmail', 'createdByUid', 'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'companyId', 'companyCode', 'companyName', 'triggerType', 'status', 'checksumSha256',
+                         'supervisorCount', 'shiftMobileCount', 'staffCount', 'attendanceCount',
+                         'supervisorsPayload', 'directoryPayload', 'attendancePayload', 'themePayload', 'geofencePayload',
+                         'superAdminEmail', 'createdByUid', 'createdAt', 'updatedAt'
+                       ]) &&
+                       isValidCentralBackupSnapshot(incoming()) &&
+                       incoming().createdByUid == request.auth.uid;
+
+      allow update: if isSignedIn() &&
+                       isValidId(backupId) &&
+                       isAuthorizedSuperAdmin() &&
+                       isValidCentralBackupSnapshot(incoming()) &&
+                       incoming().companyId == existing().companyId &&
+                       incoming().checksumSha256 == existing().checksumSha256 &&
+                       incoming().createdByUid == existing().createdByUid &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']);
+
+      allow delete: if isSignedIn() && isValidId(backupId) && isAuthorizedSuperAdmin();
+    }
+
+    // Exclusive Super Admin Backup History & Failed Synchronization Monitor
+    match /system_sync_audit/{auditId} {
+      allow get: if isSignedIn() && isValidId(auditId) && isAuthorizedSuperAdmin();
+      allow list: if hasVerifiedEmail() &&
+                     (isBootstrappedSuperAdmin() || resource.data.superAdminEmail == request.auth.token.email);
+
+      allow create: if isSignedIn() &&
+                       isValidId(auditId) &&
+                       isAuthorizedSuperAdmin() &&
+                       incoming().keys().hasAll([
+                         'companyId', 'companyName', 'eventType', 'severity', 'resolved',
+                         'deviceId', 'summary', 'superAdminEmail', 'actorUid', 'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'companyId', 'companyName', 'eventType', 'severity', 'resolved',
+                         'deviceId', 'summary', 'superAdminEmail', 'actorUid', 'createdAt', 'updatedAt'
+                       ]) &&
+                       isValidSystemSyncAuditRecord(incoming()) &&
+                       incoming().actorUid == request.auth.uid;
+
+      allow update: if isSignedIn() &&
+                       isValidId(auditId) &&
+                       isAuthorizedSuperAdmin() &&
+                       isValidSystemSyncAuditRecord(incoming()) &&
+                       incoming().companyId == existing().companyId &&
+                       incoming().eventType == existing().eventType &&
+                       incoming().actorUid == existing().actorUid &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['resolved', 'summary', 'updatedAt']);
+
+      allow delete: if isSignedIn() && isValidId(auditId) && isAuthorizedSuperAdmin();
+    }
 
     // Per-user cloud sync profile (strictly owner-isolated)
     match /users/{userId} {
@@ -191,24 +679,22 @@ service cloud.firestore {
                        incoming().companyId == existing().companyId &&
                        incoming().createdAt == existing().createdAt &&
                        incoming().diff(existing()).affectedKeys().hasOnly(['companyName', 'companyStatus', 'updatedAt']) &&
-                       (isBootstrappedSuperAdmin() || existing().ownerUid == request.auth.uid);
+                       (isAuthorizedSuperAdmin() || existing().ownerUid == request.auth.uid);
 
       allow delete: if isSignedIn() &&
                        isValidId(codeKey) &&
-                       (isBootstrappedSuperAdmin() || existing().ownerUid == request.auth.uid);
+                       (isAuthorizedSuperAdmin() || existing().ownerUid == request.auth.uid);
     }
 
-    // Company Workspace + Subcollections
+    // Centralized Company Workspace + All Real-Time Synchronized Operational Subcollections
     match /companies/{companyId} {
-      allow get: if isSignedIn() &&
-                    isValidId(companyId) &&
-                    (isBootstrappedSuperAdmin() || existing().ownerUid == request.auth.uid || isCompanyMember(companyId));
+      allow get: if canAccessCompany(companyId);
       allow list: if false;
 
       allow create: if isSignedIn() &&
                        isValidId(companyId) &&
                        incoming().keys().hasAll(['companyCode', 'companyName', 'companyStatus', 'ownerUid', 'createdAt', 'updatedAt']) &&
-                       incoming().keys().hasOnly(['companyCode', 'companyName', 'companyStatus', 'ownerUid', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['companyCode', 'companyName', 'companyStatus', 'ownerUid', 'adminRoleProof', 'supervisorRoleProof', 'createdAt', 'updatedAt']) &&
                        isValidCompanyWorkspace(incoming()) &&
                        incoming().ownerUid == request.auth.uid;
 
@@ -217,34 +703,35 @@ service cloud.firestore {
                        isValidCompanyWorkspace(incoming()) &&
                        incoming().ownerUid == existing().ownerUid &&
                        incoming().createdAt == existing().createdAt &&
-                       incoming().diff(existing()).affectedKeys().hasOnly(['companyCode', 'companyName', 'companyStatus', 'updatedAt']) &&
-                       (isBootstrappedSuperAdmin() || existing().ownerUid == request.auth.uid);
+                       incoming().diff(existing()).affectedKeys().hasOnly(['companyCode', 'companyName', 'companyStatus', 'adminRoleProof', 'supervisorRoleProof', 'updatedAt']) &&
+                       (isAuthorizedSuperAdmin() || existing().ownerUid == request.auth.uid);
 
       allow delete: if isSignedIn() &&
                        isValidId(companyId) &&
-                       (isBootstrappedSuperAdmin() || existing().ownerUid == request.auth.uid);
+                       (isAuthorizedSuperAdmin() || existing().ownerUid == request.auth.uid);
 
-      // Verified Company Members (joins require matching parent companyCode; self-assigned ADMIN blocked)
+      // Verified Company Members (joins require matching parent companyCode; role escalation blocked without verified proof)
       match /members/{memberUid} {
         allow get: if isSignedIn() &&
                       isValidId(companyId) &&
                       isValidId(memberUid) &&
-                      (request.auth.uid == memberUid || isBootstrappedSuperAdmin() || isCompanyOwner(companyId));
+                      (request.auth.uid == memberUid || isAuthorizedSuperAdmin() || isCompanyOwner(companyId));
         allow list: if false;
 
         allow create: if isSignedIn() &&
                          isValidId(companyId) &&
                          isValidId(memberUid) &&
                          incoming().keys().hasAll(['userId', 'companyId', 'companyCode', 'syncRole', 'createdAt', 'updatedAt']) &&
-                         incoming().keys().hasOnly(['userId', 'companyId', 'companyCode', 'syncRole', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['userId', 'companyId', 'companyCode', 'syncRole', 'roleProof', 'createdAt', 'updatedAt']) &&
                          isValidCompanyMember(incoming(), companyId, memberUid) &&
                          companyExists(companyId) &&
-                         get(/databases/$(database)/documents/companies/$(companyId)).data.companyStatus == 'ACTIVE' &&
-                         get(/databases/$(database)/documents/companies/$(companyId)).data.companyCode == incoming().companyCode &&
+                         companyData(companyId).companyStatus == 'ACTIVE' &&
+                         companyData(companyId).companyCode == incoming().companyCode &&
                          (
                            (request.auth.uid == memberUid && incoming().syncRole == 'MEMBER') ||
-                           (request.auth.uid == memberUid && incoming().syncRole == 'ADMIN' && (isBootstrappedSuperAdmin() || isCompanyOwner(companyId))) ||
-                           (isBootstrappedSuperAdmin() || isCompanyOwner(companyId))
+                           (request.auth.uid == memberUid && incoming().syncRole == 'SUPERVISOR' && (isAuthorizedSuperAdmin() || isCompanyOwner(companyId) || hasValidSupervisorRoleProof(companyId, incoming()))) ||
+                           (request.auth.uid == memberUid && incoming().syncRole == 'ADMIN' && (isAuthorizedSuperAdmin() || isCompanyOwner(companyId) || hasValidAdminRoleProof(companyId, incoming()))) ||
+                           (isAuthorizedSuperAdmin() || isCompanyOwner(companyId))
                          );
 
         allow update: if isSignedIn() &&
@@ -254,24 +741,89 @@ service cloud.firestore {
                          incoming().userId == existing().userId &&
                          incoming().companyId == existing().companyId &&
                          incoming().createdAt == existing().createdAt &&
+                         companyData(companyId).companyCode == incoming().companyCode &&
                          (
                            (
-                             (isBootstrappedSuperAdmin() || isCompanyOwner(companyId)) &&
-                             incoming().diff(existing()).affectedKeys().hasOnly(['syncRole', 'companyCode', 'updatedAt'])
+                             (isAuthorizedSuperAdmin() || isCompanyOwner(companyId)) &&
+                             incoming().diff(existing()).affectedKeys().hasOnly(['syncRole', 'companyCode', 'roleProof', 'updatedAt'])
+                           ) ||
+                           (
+                             request.auth.uid == memberUid &&
+                             incoming().diff(existing()).affectedKeys().hasOnly(['syncRole', 'roleProof', 'updatedAt']) &&
+                             (
+                               incoming().syncRole == 'MEMBER' ||
+                               (incoming().syncRole == 'SUPERVISOR' && hasValidSupervisorRoleProof(companyId, incoming())) ||
+                               (incoming().syncRole == 'ADMIN' && hasValidAdminRoleProof(companyId, incoming()))
+                             )
                            )
                          );
 
         allow delete: if isSignedIn() &&
                          isValidId(companyId) &&
                          isValidId(memberUid) &&
-                         (request.auth.uid == memberUid || isBootstrappedSuperAdmin() || isCompanyOwner(companyId));
+                         (request.auth.uid == memberUid || isAuthorizedSuperAdmin() || isCompanyOwner(companyId));
+      }
+
+      // Per-Device Synchronization Telemetry (owning device writes own heartbeat; Super Admin monitors all devices)
+      match /device_sync/{deviceId} {
+        allow get: if isSignedIn() &&
+                      isValidId(companyId) &&
+                      isValidId(deviceId) &&
+                      (resource == null || existing().userId == request.auth.uid || isAuthorizedSuperAdmin());
+        allow list: if isBootstrappedSuperAdmin() ||
+                       (isSignedIn() && resource.data.userId == request.auth.uid);
+
+        allow create: if isSignedIn() &&
+                         isValidId(companyId) &&
+                         isValidId(deviceId) &&
+                         incoming().keys().hasAll([
+                           'deviceId', 'userId', 'companyId', 'companyCode', 'portalRole',
+                           'deviceModel', 'syncState', 'pendingCount', 'lastSyncedAtMillis',
+                           'lastError', 'createdAt', 'updatedAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'deviceId', 'userId', 'companyId', 'companyCode', 'portalRole',
+                           'deviceModel', 'syncState', 'pendingCount', 'lastSyncedAtMillis',
+                           'lastError', 'createdAt', 'updatedAt'
+                         ]) &&
+                         isValidDeviceSyncStatus(incoming(), companyId, deviceId) &&
+                         incoming().userId == request.auth.uid &&
+                         companyExists(companyId) &&
+                         canAccessCompany(companyId);
+
+        allow update: if isSignedIn() &&
+                         isValidId(companyId) &&
+                         isValidId(deviceId) &&
+                         isValidDeviceSyncStatus(incoming(), companyId, deviceId) &&
+                         incoming().deviceId == existing().deviceId &&
+                         incoming().companyId == existing().companyId &&
+                         incoming().createdAt == existing().createdAt &&
+                         (
+                           (
+                             existing().userId == request.auth.uid &&
+                             incoming().userId == existing().userId &&
+                             incoming().diff(existing()).affectedKeys().hasOnly([
+                               'companyCode', 'portalRole', 'deviceModel', 'syncState',
+                               'pendingCount', 'lastSyncedAtMillis', 'lastError', 'updatedAt'
+                             ])
+                           ) ||
+                           (
+                             isAuthorizedSuperAdmin() &&
+                             incoming().diff(existing()).affectedKeys().hasOnly([
+                               'syncState', 'lastError', 'updatedAt'
+                             ])
+                           )
+                         );
+
+        allow delete: if isSignedIn() &&
+                         isValidId(companyId) &&
+                         isValidId(deviceId) &&
+                         (existing().userId == request.auth.uid || isAuthorizedSuperAdmin());
       }
 
       // Real-Time Sync State: On-Duty Supervisors & Shift Mobile Numbers
       match /sync_state/supervisors {
-        allow get: if isSignedIn() &&
-                      isValidId(companyId) &&
-                      (isBootstrappedSuperAdmin() || isCompanyOwner(companyId) || isCompanyMember(companyId));
+        allow get: if canAccessCompany(companyId);
         allow list: if false;
 
         allow create: if isSignedIn() &&
@@ -293,11 +845,69 @@ service cloud.firestore {
         allow delete: if isSignedIn() && isValidId(companyId) && isCompanyAdmin(companyId);
       }
 
+      // Real-Time Sync State: Supervisor Shift Reports (On-Duty / Upcoming / Completed Board)
+      match /sync_state/supervisor_shift_reports {
+        allow get: if canAccessCompany(companyId);
+        allow list: if false;
+
+        allow create: if isSignedIn() &&
+                         isValidId(companyId) &&
+                         incoming().keys().hasAll(['companyId', 'reports', 'revision', 'updatedByCode', 'updatedByUid', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['companyId', 'reports', 'revision', 'updatedByCode', 'updatedByUid', 'createdAt', 'updatedAt']) &&
+                         isValidSupervisorShiftReportsSyncState(incoming(), companyId) &&
+                         companyExists(companyId) &&
+                         isCompanySupervisorOrAdmin(companyId);
+
+        allow update: if isSignedIn() &&
+                         isValidId(companyId) &&
+                         isValidSupervisorShiftReportsSyncState(incoming(), companyId) &&
+                         incoming().companyId == existing().companyId &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['reports', 'revision', 'updatedByCode', 'updatedByUid', 'updatedAt']) &&
+                         isCompanySupervisorOrAdmin(companyId);
+
+        allow delete: if isSignedIn() && isValidId(companyId) && isCompanyAdmin(companyId);
+      }
+
+      // Real-Time Sync State: Live Admin-to-Staff Update Communication Broadcast Channel
+      match /sync_state/live_broadcast {
+        allow get: if canAccessCompany(companyId);
+        allow list: if false;
+
+        allow create: if isSignedIn() &&
+                         isValidId(companyId) &&
+                         incoming().keys().hasAll([
+                           'companyId', 'eventId', 'module', 'title', 'message', 'actorName', 'actorRole',
+                           'eventTimestampMillis', 'recentEvents', 'revision', 'updatedByCode', 'updatedByUid',
+                           'createdAt', 'updatedAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'companyId', 'eventId', 'module', 'title', 'message', 'actorName', 'actorRole',
+                           'eventTimestampMillis', 'recentEvents', 'revision', 'updatedByCode', 'updatedByUid',
+                           'createdAt', 'updatedAt'
+                         ]) &&
+                         isValidLiveBroadcastSyncState(incoming(), companyId) &&
+                         companyExists(companyId) &&
+                         isCompanySupervisorOrAdmin(companyId);
+
+        allow update: if isSignedIn() &&
+                         isValidId(companyId) &&
+                         isValidLiveBroadcastSyncState(incoming(), companyId) &&
+                         incoming().companyId == existing().companyId &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly([
+                           'eventId', 'module', 'title', 'message', 'actorName', 'actorRole',
+                           'eventTimestampMillis', 'recentEvents', 'revision', 'updatedByCode', 'updatedByUid',
+                           'updatedAt'
+                         ]) &&
+                         isCompanySupervisorOrAdmin(companyId);
+
+        allow delete: if isSignedIn() && isValidId(companyId) && isCompanyAdmin(companyId);
+      }
+
       // Real-Time Sync State: Company-Isolated Duty/Festival Mode & Theme
       match /sync_state/theme {
-        allow get: if isSignedIn() &&
-                      isValidId(companyId) &&
-                      (isBootstrappedSuperAdmin() || isCompanyOwner(companyId) || isCompanyMember(companyId));
+        allow get: if canAccessCompany(companyId);
         allow list: if false;
 
         allow create: if isSignedIn() &&
@@ -321,9 +931,7 @@ service cloud.firestore {
 
       // Real-Time Sync State: Company Campus Geofence
       match /sync_state/geofence {
-        allow get: if isSignedIn() &&
-                      isValidId(companyId) &&
-                      (isBootstrappedSuperAdmin() || isCompanyOwner(companyId) || isCompanyMember(companyId));
+        allow get: if canAccessCompany(companyId);
         allow list: if false;
 
         allow create: if isSignedIn() &&
@@ -347,9 +955,7 @@ service cloud.firestore {
 
       // Real-Time Sync State: Company Staff & Supervisor Operational Roster
       match /sync_state/directory {
-        allow get: if isSignedIn() &&
-                      isValidId(companyId) &&
-                      (isBootstrappedSuperAdmin() || isCompanyOwner(companyId) || isCompanyMember(companyId));
+        allow get: if canAccessCompany(companyId);
         allow list: if false;
 
         allow create: if isSignedIn() &&
@@ -358,7 +964,7 @@ service cloud.firestore {
                          incoming().keys().hasOnly(['companyId', 'records', 'revision', 'updatedByCode', 'updatedByUid', 'createdAt', 'updatedAt']) &&
                          isValidDirectorySyncState(incoming(), companyId) &&
                          companyExists(companyId) &&
-                         isCompanyAdmin(companyId);
+                         isCompanySupervisorOrAdmin(companyId);
 
         allow update: if isSignedIn() &&
                          isValidId(companyId) &&
@@ -366,9 +972,340 @@ service cloud.firestore {
                          incoming().companyId == existing().companyId &&
                          incoming().createdAt == existing().createdAt &&
                          incoming().diff(existing()).affectedKeys().hasOnly(['records', 'revision', 'updatedByCode', 'updatedByUid', 'updatedAt']) &&
+                         isCompanySupervisorOrAdmin(companyId);
+
+        allow delete: if isSignedIn() && isValidId(companyId) && isCompanyAdmin(companyId);
+      }
+
+      // Real-Time Sync State: Centralized Company Attendance & Shift Operational Updates
+      match /sync_state/attendance {
+        allow get: if canAccessCompany(companyId);
+        allow list: if false;
+
+        allow create: if isSignedIn() &&
+                         isValidId(companyId) &&
+                         incoming().keys().hasAll(['companyId', 'records', 'revision', 'updatedByCode', 'updatedByUid', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['companyId', 'records', 'revision', 'updatedByCode', 'updatedByUid', 'createdAt', 'updatedAt']) &&
+                         isValidAttendanceSyncState(incoming(), companyId) &&
+                         companyExists(companyId) &&
+                         canAccessCompany(companyId);
+
+        allow update: if isSignedIn() &&
+                         isValidId(companyId) &&
+                         isValidAttendanceSyncState(incoming(), companyId) &&
+                         incoming().companyId == existing().companyId &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['records', 'revision', 'updatedByCode', 'updatedByUid', 'updatedAt']) &&
+                         canAccessCompany(companyId);
+
+        allow delete: if isSignedIn() && isValidId(companyId) && isCompanyAdmin(companyId);
+      }
+
+      // Real-Time Sync State: Duty Restriction Policy, Allowed Work Apps & Movement Monitoring Settings
+      match /sync_state/duty_policy {
+        allow get: if canAccessCompany(companyId);
+        allow list: if false;
+
+        allow create: if isSignedIn() &&
+                         isValidId(companyId) &&
+                         incoming().keys().hasAll(['companyId', 'policyPayload', 'allowedAppsPayload', 'movementSettingsPayload', 'revision', 'updatedByCode', 'updatedByUid', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['companyId', 'policyPayload', 'allowedAppsPayload', 'movementSettingsPayload', 'revision', 'updatedByCode', 'updatedByUid', 'createdAt', 'updatedAt']) &&
+                         isValidDutyPolicySyncState(incoming(), companyId) &&
+                         companyExists(companyId) &&
+                         isCompanyAdmin(companyId);
+
+        allow update: if isSignedIn() &&
+                         isValidId(companyId) &&
+                         isValidDutyPolicySyncState(incoming(), companyId) &&
+                         incoming().companyId == existing().companyId &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['policyPayload', 'allowedAppsPayload', 'movementSettingsPayload', 'revision', 'updatedByCode', 'updatedByUid', 'updatedAt']) &&
                          isCompanyAdmin(companyId);
 
         allow delete: if isSignedIn() && isValidId(companyId) && isCompanyAdmin(companyId);
+      }
+
+      // Real-Time Sync State: Buildings, Floors, Master Options, Shift Configs, Zones & Complaint Categories
+      match /sync_state/org_structure {
+        allow get: if canAccessCompany(companyId);
+        allow list: if false;
+
+        allow create: if isSignedIn() &&
+                         isValidId(companyId) &&
+                         incoming().keys().hasAll(['companyId', 'buildings', 'orgFloors', 'dynamicFloors', 'masterOptions', 'shiftConfigs', 'zones', 'categories', 'revision', 'updatedByCode', 'updatedByUid', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['companyId', 'buildings', 'orgFloors', 'dynamicFloors', 'masterOptions', 'shiftConfigs', 'zones', 'categories', 'revision', 'updatedByCode', 'updatedByUid', 'createdAt', 'updatedAt']) &&
+                         isValidOrgStructureSyncState(incoming(), companyId) &&
+                         companyExists(companyId) &&
+                         isCompanyAdmin(companyId);
+
+        allow update: if isSignedIn() &&
+                         isValidId(companyId) &&
+                         isValidOrgStructureSyncState(incoming(), companyId) &&
+                         incoming().companyId == existing().companyId &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['buildings', 'orgFloors', 'dynamicFloors', 'masterOptions', 'shiftConfigs', 'zones', 'categories', 'revision', 'updatedByCode', 'updatedByUid', 'updatedAt']) &&
+                         isCompanyAdmin(companyId);
+
+        allow delete: if isSignedIn() && isValidId(companyId) && isCompanyAdmin(companyId);
+      }
+
+      // Real-Time Sync State: Weekly Duty Rosters, Entries & Daily Shift Rosters
+      match /sync_state/weekly_rosters {
+        allow get: if canAccessCompany(companyId);
+        allow list: if false;
+
+        allow create: if isSignedIn() &&
+                         isValidId(companyId) &&
+                         incoming().keys().hasAll(['companyId', 'weeklyRosters', 'weeklyEntries', 'dailyRosters', 'revision', 'updatedByCode', 'updatedByUid', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['companyId', 'weeklyRosters', 'weeklyEntries', 'dailyRosters', 'revision', 'updatedByCode', 'updatedByUid', 'createdAt', 'updatedAt']) &&
+                         isValidWeeklyRostersSyncState(incoming(), companyId) &&
+                         companyExists(companyId) &&
+                         isCompanySupervisorOrAdmin(companyId);
+
+        allow update: if isSignedIn() &&
+                         isValidId(companyId) &&
+                         isValidWeeklyRostersSyncState(incoming(), companyId) &&
+                         incoming().companyId == existing().companyId &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['weeklyRosters', 'weeklyEntries', 'dailyRosters', 'revision', 'updatedByCode', 'updatedByUid', 'updatedAt']) &&
+                         isCompanySupervisorOrAdmin(companyId);
+
+        allow delete: if isSignedIn() && isValidId(companyId) && isCompanyAdmin(companyId);
+      }
+
+      // Real-Time Sync State: Floor Staff Assignments & Location QR Scan Logs
+      match /sync_state/floor_deployments {
+        allow get: if canAccessCompany(companyId);
+        allow list: if false;
+
+        allow create: if isSignedIn() &&
+                         isValidId(companyId) &&
+                         incoming().keys().hasAll(['companyId', 'assignments', 'qrScans', 'revision', 'updatedByCode', 'updatedByUid', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['companyId', 'assignments', 'qrScans', 'revision', 'updatedByCode', 'updatedByUid', 'createdAt', 'updatedAt']) &&
+                         isValidFloorDeploymentsSyncState(incoming(), companyId) &&
+                         companyExists(companyId) &&
+                         canAccessCompany(companyId);
+
+        allow update: if isSignedIn() &&
+                         isValidId(companyId) &&
+                         isValidFloorDeploymentsSyncState(incoming(), companyId) &&
+                         incoming().companyId == existing().companyId &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['assignments', 'qrScans', 'revision', 'updatedByCode', 'updatedByUid', 'updatedAt']) &&
+                         canAccessCompany(companyId);
+
+        allow delete: if isSignedIn() && isValidId(companyId) && isCompanyAdmin(companyId);
+      }
+
+      // Real-Time Sync State: Supervisor Shift Reports (On-Duty / Upcoming / Completed Board)
+      match /sync_state/supervisor_shift_reports {
+        allow get: if canAccessCompany(companyId);
+        allow list: if false;
+
+        allow create: if isSignedIn() &&
+                         isValidId(companyId) &&
+                         incoming().keys().hasAll(['companyId', 'reports', 'revision', 'updatedByCode', 'updatedByUid', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['companyId', 'reports', 'revision', 'updatedByCode', 'updatedByUid', 'createdAt', 'updatedAt']) &&
+                         isValidSupervisorShiftReportsSyncState(incoming(), companyId) &&
+                         companyExists(companyId) &&
+                         isCompanySupervisorOrAdmin(companyId);
+
+        allow update: if isSignedIn() &&
+                         isValidId(companyId) &&
+                         isValidSupervisorShiftReportsSyncState(incoming(), companyId) &&
+                         incoming().companyId == existing().companyId &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['reports', 'revision', 'updatedByCode', 'updatedByUid', 'updatedAt']) &&
+                         isCompanySupervisorOrAdmin(companyId);
+
+        allow delete: if isSignedIn() && isValidId(companyId) && isCompanyAdmin(companyId);
+      }
+
+      // Real-Time Sync State: Live Admin-to-Staff Update Communication Broadcast Channel
+      match /sync_state/live_broadcast {
+        allow get: if canAccessCompany(companyId);
+        allow list: if false;
+
+        allow create: if isSignedIn() &&
+                         isValidId(companyId) &&
+                         incoming().keys().hasAll([
+                           'companyId', 'eventId', 'module', 'title', 'message', 'actorName', 'actorRole',
+                           'eventTimestampMillis', 'recentEvents', 'revision', 'updatedByCode', 'updatedByUid',
+                           'createdAt', 'updatedAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'companyId', 'eventId', 'module', 'title', 'message', 'actorName', 'actorRole',
+                           'eventTimestampMillis', 'recentEvents', 'revision', 'updatedByCode', 'updatedByUid',
+                           'createdAt', 'updatedAt'
+                         ]) &&
+                         isValidLiveBroadcastSyncState(incoming(), companyId) &&
+                         companyExists(companyId) &&
+                         isCompanySupervisorOrAdmin(companyId);
+
+        allow update: if isSignedIn() &&
+                         isValidId(companyId) &&
+                         isValidLiveBroadcastSyncState(incoming(), companyId) &&
+                         incoming().companyId == existing().companyId &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly([
+                           'eventId', 'module', 'title', 'message', 'actorName', 'actorRole',
+                           'eventTimestampMillis', 'recentEvents', 'revision', 'updatedByCode', 'updatedByUid',
+                           'updatedAt'
+                         ]) &&
+                         isCompanySupervisorOrAdmin(companyId);
+
+        allow delete: if isSignedIn() && isValidId(companyId) && isCompanyAdmin(companyId);
+      }
+
+      // Real Cloud Photo Storage (Company-Isolated Compressed Image Blobs — No Enumeration)
+      match /media/{mediaId} {
+        allow get: if isValidId(mediaId) && canAccessCompany(companyId);
+        allow list: if false;
+
+        allow create: if isSignedIn() &&
+                         isValidId(companyId) &&
+                         isValidId(mediaId) &&
+                         incoming().keys().hasAll([
+                           'mediaId', 'companyId', 'category', 'mimeType', 'imageBase64',
+                           'sizeBytes', 'employeeCode', 'employeeName', 'floorName',
+                           'uploadedByUid', 'createdAt', 'updatedAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'mediaId', 'companyId', 'category', 'mimeType', 'imageBase64',
+                           'sizeBytes', 'employeeCode', 'employeeName', 'floorName',
+                           'uploadedByUid', 'createdAt', 'updatedAt'
+                         ]) &&
+                         isValidCloudPhotoMedia(incoming(), companyId, mediaId) &&
+                         companyExists(companyId) &&
+                         canAccessCompany(companyId);
+
+        allow update: if false;
+
+        allow delete: if isValidId(mediaId) &&
+                         (isCompanyAdmin(companyId) || (canAccessCompany(companyId) && existing().uploadedByUid == request.auth.uid));
+      }
+
+      // Real-Time Per-Document Collection: Staff Duty & Inspection Photos
+      match /duty_photos/{photoId} {
+        allow get: if isValidId(photoId) && canAccessCompany(companyId);
+        allow list: if canAccessCompany(companyId);
+
+        allow create: if isSignedIn() &&
+                         isValidId(companyId) &&
+                         isValidId(photoId) &&
+                         incoming().keys().hasAll([
+                           'id', 'companyId', 'companyName', 'employeeId', 'employeeCode', 'employeeName',
+                           'dateKey', 'siteName', 'building', 'floorName', 'workArea',
+                           'activityCategory', 'notes', 'cloudMediaId', 'capturedAtMillis',
+                           'uploadedByUid', 'createdAt', 'updatedAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'id', 'companyId', 'companyName', 'employeeId', 'employeeCode', 'employeeName',
+                           'dateKey', 'siteName', 'building', 'floorName', 'workArea',
+                           'activityCategory', 'notes', 'cloudMediaId', 'capturedAtMillis',
+                           'uploadedByUid', 'createdAt', 'updatedAt'
+                         ]) &&
+                         isValidDutyPhotoDoc(incoming(), companyId, photoId) &&
+                         incoming().uploadedByUid == request.auth.uid &&
+                         companyExists(companyId) &&
+                         canAccessCompany(companyId);
+
+        allow update: if isSignedIn() &&
+                         isValidId(companyId) &&
+                         isValidId(photoId) &&
+                         isValidDutyPhotoDoc(incoming(), companyId, photoId) &&
+                         incoming().id == existing().id &&
+                         incoming().companyId == existing().companyId &&
+                         incoming().uploadedByUid == existing().uploadedByUid &&
+                         incoming().createdAt == existing().createdAt &&
+                         isCompanyAdmin(companyId);
+
+        allow delete: if isValidId(photoId) && isCompanyAdmin(companyId);
+      }
+
+      // Real-Time Per-Document Collection: Cleaning Complaints (With Before/After Cloud Media IDs)
+      match /complaints/{complaintId} {
+        allow get: if isValidId(complaintId) && canAccessCompany(companyId);
+        allow list: if canAccessCompany(companyId);
+
+        allow create: if isSignedIn() &&
+                         isValidId(companyId) &&
+                         isValidId(complaintId) &&
+                         incoming().keys().hasAll([
+                           'id', 'companyId', 'ticketCode', 'zoneId', 'qrCode', 'building', 'floorName',
+                           'wing', 'areaName', 'category', 'description', 'priority', 'status',
+                           'reportedById', 'reportedByCode', 'reportedByName',
+                           'beforeCloudMediaId', 'afterCloudMediaId',
+                           'assignedEmployeeId', 'assignedEmployeeCode', 'assignedEmployeeName',
+                           'completionRemarks', 'rejectionRemarks', 'verifiedByName',
+                           'reportedAtMillis', 'dueAtMillis', 'acceptedAtMillis', 'startedAtMillis',
+                           'completedAtMillis', 'verifiedAtMillis', 'updatedByUid', 'createdAt', 'updatedAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'id', 'companyId', 'ticketCode', 'zoneId', 'qrCode', 'building', 'floorName',
+                           'wing', 'areaName', 'category', 'description', 'priority', 'status',
+                           'reportedById', 'reportedByCode', 'reportedByName',
+                           'beforeCloudMediaId', 'afterCloudMediaId',
+                           'assignedEmployeeId', 'assignedEmployeeCode', 'assignedEmployeeName',
+                           'completionRemarks', 'rejectionRemarks', 'verifiedByName',
+                           'reportedAtMillis', 'dueAtMillis', 'acceptedAtMillis', 'startedAtMillis',
+                           'completedAtMillis', 'verifiedAtMillis', 'updatedByUid', 'createdAt', 'updatedAt'
+                         ]) &&
+                         isValidComplaintDoc(incoming(), companyId, complaintId) &&
+                         companyExists(companyId) &&
+                         canAccessCompany(companyId);
+
+        allow update: if isSignedIn() &&
+                         isValidId(companyId) &&
+                         isValidId(complaintId) &&
+                         isValidComplaintDoc(incoming(), companyId, complaintId) &&
+                         incoming().id == existing().id &&
+                         incoming().companyId == existing().companyId &&
+                         incoming().ticketCode == existing().ticketCode &&
+                         incoming().createdAt == existing().createdAt &&
+                         canAccessCompany(companyId);
+
+        allow delete: if isValidId(complaintId) && isCompanyAdmin(companyId);
+      }
+
+      // Real-Time Per-Document Collection: Staff Requests & Approvals (Early Logout, Feedback, Password Reset, etc.)
+      // Enforces server-side RBAC: Staff can submit PENDING & cancel/clarify own request,
+      // while ONLY Company Supervisors or Admins can Approve, Reject, or Request Clarification!
+      match /requests/{requestId} {
+        allow get: if isValidId(requestId) && canAccessCompany(companyId);
+        allow list: if canAccessCompany(companyId);
+
+        allow create: if isSignedIn() &&
+                         isValidId(companyId) &&
+                         isValidId(requestId) &&
+                         incoming().keys().hasAll([
+                           'id', 'companyId', 'ticketCode', 'requestType', 'status', 'requesterUid',
+                           'employeeId', 'employeeCode', 'employeeName', 'requesterRole',
+                           'floorName', 'shiftId', 'title', 'reason', 'category', 'priority',
+                           'approverRemarks', 'decidedByCode', 'decidedByName', 'decidedByRole',
+                           'decidedAtMillis', 'requestedAtMillis', 'approvalHistory',
+                           'updatedByUid', 'createdAt', 'updatedAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'id', 'companyId', 'ticketCode', 'requestType', 'status', 'requesterUid',
+                           'employeeId', 'employeeCode', 'employeeName', 'requesterRole',
+                           'floorName', 'shiftId', 'title', 'reason', 'category', 'priority',
+                           'approverRemarks', 'decidedByCode', 'decidedByName', 'decidedByRole',
+                           'decidedAtMillis', 'requestedAtMillis', 'approvalHistory',
+                           'updatedByUid', 'createdAt', 'updatedAt'
+                         ]) &&
+                         isValidStaffRequestDoc(incoming(), companyId, requestId) &&
+                         incoming().requesterUid == request.auth.uid &&
+                         incoming().status == 'PENDING' &&
+                         companyExists(companyId) &&
+                         canAccessCompany(companyId);
+
+        allow update: if isSignedIn() &&
+                         isValidId(companyId) &&
+                         isValidId(requestId) &&
+                         canUpdateStaffRequest(companyId, requestId, request.resource.data, resource.data);
+
+        allow delete: if isValidId(requestId) && isCompanyAdmin(companyId);
       }
     }
   }

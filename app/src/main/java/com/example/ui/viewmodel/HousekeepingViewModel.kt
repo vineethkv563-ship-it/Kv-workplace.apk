@@ -13,6 +13,7 @@ import com.example.data.local.QrScanLogEntity
 import com.example.data.local.QrScanType
 import com.example.data.repository.HousekeepingRepository
 import com.example.data.repository.QrScanOutcome
+import com.example.device.BulkQrImportPreview
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -26,6 +27,8 @@ data class HousekeepingUiState(
     val assignments: List<FloorAssignmentEntity> = emptyList(),
     val qrScans: List<QrScanLogEntity> = emptyList(),
     val complaints: List<CleaningComplaintEntity> = emptyList(),
+    val bulkQrPreview: BulkQrImportPreview? = null,
+    val lastBulkCreatedZoneIds: Set<String> = emptySet(),
     val statusBanner: String? = null,
     val warningDialogMessage: String? = null,
     val pendingShareIntent: Intent? = null,
@@ -33,6 +36,8 @@ data class HousekeepingUiState(
 )
 
 private data class HousekeepingTransient(
+    val bulkQrPreview: BulkQrImportPreview? = null,
+    val lastBulkCreatedZoneIds: Set<String> = emptySet(),
     val statusBanner: String? = null,
     val warningDialogMessage: String? = null,
     val pendingShareIntent: Intent? = null,
@@ -57,6 +62,8 @@ class HousekeepingViewModel(
             assignments = assignments,
             qrScans = scans,
             complaints = complaints,
+            bulkQrPreview = t.bulkQrPreview,
+            lastBulkCreatedZoneIds = t.lastBulkCreatedZoneIds,
             statusBanner = t.statusBanner,
             warningDialogMessage = t.warningDialogMessage,
             pendingShareIntent = t.pendingShareIntent,
@@ -391,6 +398,193 @@ class HousekeepingViewModel(
                     onSuccess = { bytes -> "Saved Housekeeping PDF report (${bytes / 1024} KB)." },
                     onFailure = { "PDF save failed: ${it.message}" }
                 )
+            )
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Bulk QR Import, Generation & ZIP / Printable PDF Export
+    // -------------------------------------------------------------------------
+
+    fun previewBulkQrFile(
+        actorRole: String,
+        uri: Uri,
+        fileName: String,
+        defaultCompanyName: String
+    ) {
+        viewModelScope.launch {
+            transient.value = transient.value.copy(isBusy = true)
+            val res = repository.parseBulkQrImportUri(actorRole, uri, fileName, defaultCompanyName)
+            transient.value = res.fold(
+                onSuccess = { preview ->
+                    transient.value.copy(
+                        isBusy = false,
+                        bulkQrPreview = preview
+                    )
+                },
+                onFailure = { err ->
+                    transient.value.copy(
+                        isBusy = false,
+                        bulkQrPreview = null,
+                        statusBanner = err.message ?: "Unable to read uploaded QR file."
+                    )
+                }
+            )
+        }
+    }
+
+    fun dismissBulkQrPreview() {
+        transient.value = transient.value.copy(bulkQrPreview = null)
+    }
+
+    fun confirmBulkQrImport(actorCode: String, actorRole: String) {
+        val preview = transient.value.bulkQrPreview ?: return
+        viewModelScope.launch {
+            transient.value = transient.value.copy(isBusy = true)
+            val res = repository.commitBulkQrImport(actorCode, actorRole, preview)
+            transient.value = res.fold(
+                onSuccess = { created ->
+                    transient.value.copy(
+                        isBusy = false,
+                        bulkQrPreview = null,
+                        lastBulkCreatedZoneIds = created.map { it.id }.toSet(),
+                        statusBanner = "Generated ${created.size} unique floor QR codes and synced to cloud. Ready to export ZIP or Printable PDF."
+                    )
+                },
+                onFailure = { err ->
+                    transient.value.copy(
+                        isBusy = false,
+                        statusBanner = err.message ?: "Bulk QR generation failed."
+                    )
+                }
+            )
+        }
+    }
+
+    fun exportBulkQrZip(
+        actorRole: String,
+        zones: List<HousekeepingZoneEntity>,
+        companyName: String
+    ) {
+        if (zones.isEmpty()) {
+            showMessage("Select at least one QR code to export.")
+            return
+        }
+        viewModelScope.launch {
+            transient.value = transient.value.copy(isBusy = true)
+            val res = repository.exportBulkQrZipForShare(actorRole, zones, companyName)
+            transient.value = res.fold(
+                onSuccess = { (file, intent) ->
+                    transient.value.copy(
+                        isBusy = false,
+                        pendingShareIntent = intent,
+                        statusBanner = "Exported ${zones.size} QR codes to ZIP (${file.byteSize / 1024} KB)."
+                    )
+                },
+                onFailure = { err ->
+                    transient.value.copy(
+                        isBusy = false,
+                        statusBanner = "ZIP export failed: ${err.message}"
+                    )
+                }
+            )
+        }
+    }
+
+    fun saveBulkQrZipToUri(
+        actorRole: String,
+        uri: Uri,
+        zones: List<HousekeepingZoneEntity>,
+        companyName: String
+    ) {
+        if (zones.isEmpty()) {
+            showMessage("Select at least one QR code to save.")
+            return
+        }
+        viewModelScope.launch {
+            transient.value = transient.value.copy(isBusy = true)
+            val res = repository.saveBulkQrZipToUri(actorRole, uri, zones, companyName)
+            transient.value = transient.value.copy(
+                isBusy = false,
+                statusBanner = res.fold(
+                    onSuccess = { bytes -> "Saved ${zones.size} QR codes ZIP (${bytes / 1024} KB)." },
+                    onFailure = { "ZIP save failed: ${it.message}" }
+                )
+            )
+        }
+    }
+
+    fun exportBulkQrPdf(
+        actorRole: String,
+        zones: List<HousekeepingZoneEntity>,
+        companyName: String
+    ) {
+        if (zones.isEmpty()) {
+            showMessage("Select at least one QR code to export.")
+            return
+        }
+        viewModelScope.launch {
+            transient.value = transient.value.copy(isBusy = true)
+            val res = repository.exportBulkQrPdfForShare(actorRole, zones, companyName)
+            transient.value = res.fold(
+                onSuccess = { (file, intent) ->
+                    transient.value.copy(
+                        isBusy = false,
+                        pendingShareIntent = intent,
+                        statusBanner = "Generated printable PDF for ${zones.size} QR codes (${file.byteSize / 1024} KB)."
+                    )
+                },
+                onFailure = { err ->
+                    transient.value.copy(
+                        isBusy = false,
+                        statusBanner = "Printable PDF failed: ${err.message}"
+                    )
+                }
+            )
+        }
+    }
+
+    fun saveBulkQrPdfToUri(
+        actorRole: String,
+        uri: Uri,
+        zones: List<HousekeepingZoneEntity>,
+        companyName: String
+    ) {
+        if (zones.isEmpty()) {
+            showMessage("Select at least one QR code to save.")
+            return
+        }
+        viewModelScope.launch {
+            transient.value = transient.value.copy(isBusy = true)
+            val res = repository.saveBulkQrPdfToUri(actorRole, uri, zones, companyName)
+            transient.value = transient.value.copy(
+                isBusy = false,
+                statusBanner = res.fold(
+                    onSuccess = { bytes -> "Saved printable PDF for ${zones.size} QR codes (${bytes / 1024} KB)." },
+                    onFailure = { "PDF save failed: ${it.message}" }
+                )
+            )
+        }
+    }
+
+    fun downloadBulkQrTemplate(actorRole: String, companyName: String) {
+        viewModelScope.launch {
+            transient.value = transient.value.copy(isBusy = true)
+            val res = repository.downloadBulkQrTemplateForShare(actorRole, companyName)
+            transient.value = res.fold(
+                onSuccess = { (file, intent) ->
+                    transient.value.copy(
+                        isBusy = false,
+                        pendingShareIntent = intent,
+                        statusBanner = "Ready to share/save Excel template ${file.fileName}."
+                    )
+                },
+                onFailure = { err ->
+                    transient.value.copy(
+                        isBusy = false,
+                        statusBanner = "Template generation failed: ${err.message}"
+                    )
+                }
             )
         }
     }

@@ -65,6 +65,9 @@ interface MasterOpsDao {
     @Query("SELECT * FROM complaint_categories ORDER BY sortOrder ASC, name ASC")
     fun observeAllCategories(): Flow<List<ComplaintCategoryEntity>>
 
+    @Query("SELECT * FROM complaint_categories ORDER BY sortOrder ASC, name ASC")
+    suspend fun getAllCategoriesSnapshot(): List<ComplaintCategoryEntity>
+
     @Query("SELECT COUNT(*) FROM complaint_categories")
     suspend fun countCategories(): Int
 
@@ -166,6 +169,9 @@ interface MasterOpsDao {
     // --- Supervisor Shift Reporting ---
     @Query("SELECT * FROM supervisor_shift_reports ORDER BY rosterDate DESC, reportedAt DESC, updatedAt DESC")
     fun observeSupervisorShiftReports(): Flow<List<SupervisorShiftReportEntity>>
+
+    @Query("SELECT * FROM supervisor_shift_reports ORDER BY rosterDate DESC, reportedAt DESC, updatedAt DESC")
+    suspend fun getAllSupervisorShiftReportsSnapshot(): List<SupervisorShiftReportEntity>
 
     @Query("SELECT * FROM supervisor_shift_reports WHERE companyId = :companyId AND rosterDate = :rosterDate ORDER BY reportedShiftName ASC, supervisorName ASC")
     suspend fun getSupervisorShiftReportsForDate(companyId: String, rosterDate: String): List<SupervisorShiftReportEntity>

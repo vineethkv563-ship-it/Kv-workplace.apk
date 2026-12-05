@@ -83,10 +83,20 @@ class MasterPortalManager(
     private val officeOsDao: OfficeOsDao,
     private val housekeepingDao: HousekeepingDao,
     private val masterOpsDao: MasterOpsDao,
-    private val secureVault: SecureVault
+    private val secureVault: SecureVault,
+    private val cloudSyncRepository: com.example.data.remote.FirestoreCloudSyncRepository? = null,
+    private val operationsSyncRepository: com.example.data.remote.CompanyOperationsSyncRepository? = null
 ) {
     val excelEngine = MasterStaffExcelEngine(context)
     private val dateKeyFormat = SimpleDateFormat("yyyy-MM-dd", Locale.US)
+
+    private suspend fun resolveSyncContext(actor: EmployeeEntity): Triple<String, String, String> {
+        val snap = secureVault.getSnapshot()
+        val cid = actor.companyId.ifBlank { snap.verifiedCompanyId ?: "comp-carelon" }
+        val ccode = snap.verifiedCompanyCode?.takeIf { it.isNotBlank() } ?: "CARELONDTSS"
+        val cname = actor.companyName.ifBlank { snap.verifiedCompanyName ?: "Carelon" }
+        return Triple(cid, ccode, cname)
+    }
 
     val staffImportHistoryFlow: Flow<List<StaffImportHistoryEntity>> = masterOpsDao.observeStaffImportHistory()
     val dailyShiftRostersFlow: Flow<List<DailyShiftRosterEntity>> = masterOpsDao.observeDailyShiftRosters()
@@ -328,6 +338,10 @@ class MasterPortalManager(
                 createdAt = nowMillis
             )
         )
+        val (cid, ccode, cname) = resolveSyncContext(admin)
+        cloudSyncRepository?.publishDirectoryForCompany(cid, ccode, cname, admin.employeeCode)
+        cloudSyncRepository?.publishSupervisorsForCompany(cid, ccode, cname, admin.employeeCode)
+        operationsSyncRepository?.publishFloorDeployments(cid, ccode, cname, admin.employeeCode)
 
         Result.success(history)
     }
@@ -499,6 +513,10 @@ class MasterPortalManager(
                 createdAt = nowMillis
             )
         )
+        val (cid, ccode, cname) = resolveSyncContext(actor)
+        operationsSyncRepository?.publishWeeklyRosters(cid, ccode, cname, actor.employeeCode)
+        operationsSyncRepository?.publishFloorDeployments(cid, ccode, cname, actor.employeeCode)
+        cloudSyncRepository?.publishDirectoryForCompany(cid, ccode, cname, actor.employeeCode)
 
         Result.success(rosterEntry)
     }
@@ -941,6 +959,16 @@ class MasterPortalManager(
                 createdAt = nowMillis
             )
         )
+        operationsSyncRepository?.submitStaffRequest(
+            employee = actor,
+            requestType = com.example.data.remote.StaffRequestType.FEEDBACK,
+            title = cleanTitle,
+            reason = cleanDesc,
+            category = safeCategory,
+            priority = safePriority,
+            explicitRequestId = request.id,
+            explicitTicketCode = ticketCode
+        )
 
         Result.success(request)
     }
@@ -968,6 +996,17 @@ class MasterPortalManager(
             updatedAt = nowMillis
         )
         masterOpsDao.upsertFeedbackRequest(updated)
+        val mappedCloudStatus = when (safeStatus) {
+            FeedbackStatus.COMPLETED -> com.example.data.remote.StaffRequestStatus.APPROVED
+            FeedbackStatus.DECLINED -> com.example.data.remote.StaffRequestStatus.REJECTED
+            else -> com.example.data.remote.StaffRequestStatus.CLARIFICATION_REQUIRED
+        }
+        operationsSyncRepository?.decideStaffRequest(
+            approver = admin,
+            requestId = updated.id,
+            newStatus = mappedCloudStatus,
+            remarks = updated.backendTeamResponse.ifBlank { "Status updated to $safeStatus" }
+        )
 
         officeOsDao.insertAuditLog(
             SecurityAuditEntity(

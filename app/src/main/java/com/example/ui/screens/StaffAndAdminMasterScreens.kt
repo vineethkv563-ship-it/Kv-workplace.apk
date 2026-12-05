@@ -422,7 +422,9 @@ fun AdminMasterConfigSubTab(
         endHour: Int,
         disabledFloorsCsv: String,
         disabledStaffCodesCsv: String
-    ) -> Unit
+    ) -> Unit,
+    companyRequests: List<com.example.data.remote.SyncedStaffRequestRecord> = emptyList(),
+    onDecideOperationalRequest: (String, String, String) -> Unit = { _, _, _ -> }
 ) {
     var newFloorName by rememberSaveable { mutableStateOf("") }
     var selectedFloorId by rememberSaveable(masterState.floors) {
@@ -598,6 +600,14 @@ fun AdminMasterConfigSubTab(
                     }
                 }
             }
+        }
+
+        // 1.5 Live Synchronized Early Logout & Staff Operational Requests
+        item {
+            com.example.ui.components.ApproverStaffRequestsCard(
+                requests = companyRequests,
+                onDecideRequest = onDecideOperationalRequest
+            )
         }
 
         // 2. 9-Hour Shift Emergency Unlock

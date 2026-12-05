@@ -4,13 +4,18 @@ import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
 import android.util.Log
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -19,18 +24,18 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.CloudDone
 import androidx.compose.material.icons.outlined.CloudOff
-import androidx.compose.material.icons.outlined.CloudSync
+import androidx.compose.material.icons.outlined.CloudUpload
 import androidx.compose.material.icons.outlined.Login
 import androidx.compose.material.icons.outlined.Sync
+import androidx.compose.material.icons.outlined.SyncProblem
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -39,6 +44,8 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
@@ -48,8 +55,11 @@ import androidx.credentials.CustomCredential
 import androidx.credentials.GetCredentialRequest
 import androidx.credentials.exceptions.GetCredentialCancellationException
 import com.example.R
+import com.example.ui.theme.AmberShift
+import com.example.ui.theme.CobaltBright
 import com.example.ui.theme.CobaltContainer
 import com.example.ui.theme.CobaltPrimary
+import com.example.ui.theme.CrimsonAlert
 import com.example.ui.theme.EmeraldLive
 import com.example.ui.theme.EmeraldSoft
 import com.google.android.libraries.identity.googleid.GetGoogleIdOption
@@ -223,6 +233,205 @@ fun signOutCloudSync(
 }
 
 /**
+ * Minimal, privacy-safe Synchronization Status Icon Badge for Staff, Supervisor, and Regular Admin
+ * portals. Displays ONLY a visual synchronization icon reflecting the live state:
+ * - SYNCED: synchronization success icon
+ * - SYNCING: rotating refresh/sync icon
+ * - PENDING: pending upload indicator
+ * - OFFLINE: offline indicator
+ * - FAILED: retry synchronization icon (tappable to retry immediately)
+ *
+ * Strictly NEVER displays any email address, Super Admin identity, or internal backup account details.
+ */
+@Composable
+fun SyncStatusIconBadge(
+    syncStatus: CloudSyncStatusUiState,
+    onRetryClick: () -> Unit,
+    onStatusHint: (String) -> Unit = {},
+    darkSurface: Boolean = false,
+    modifier: Modifier = Modifier,
+) {
+    val state = syncStatus.indicatorState
+    val rotationAngle = if (state == SyncIndicatorState.SYNCING) {
+        val infiniteTransition = rememberInfiniteTransition(label = "sync_icon_rotation")
+        val animated by infiniteTransition.animateFloat(
+            initialValue = 0f,
+            targetValue = 360f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 1000, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart
+            ),
+            label = "sync_rotation_angle"
+        )
+        animated
+    } else {
+        0f
+    }
+
+    val (icon, tint, contentDesc, hintMessage) = when (state) {
+        SyncIndicatorState.SYNCED -> Quad(
+            Icons.Outlined.CloudDone,
+            if (darkSurface) Color(0xFF34D399) else EmeraldLive,
+            "Synced",
+            "Company data synchronized."
+        )
+        SyncIndicatorState.SYNCING -> Quad(
+            Icons.Outlined.Sync,
+            if (darkSurface) CobaltBright else CobaltPrimary,
+            "Syncing",
+            "Synchronizing company data..."
+        )
+        SyncIndicatorState.PENDING -> Quad(
+            Icons.Outlined.CloudUpload,
+            AmberShift,
+            "Sync pending",
+            "Pending changes queued for automatic sync."
+        )
+        SyncIndicatorState.OFFLINE -> Quad(
+            Icons.Outlined.CloudOff,
+            if (darkSurface) Color(0xFF94A3B8) else MaterialTheme.colorScheme.onSurfaceVariant,
+            "Offline",
+            "Offline — changes will sync automatically when connected."
+        )
+        SyncIndicatorState.FAILED -> Quad(
+            Icons.Outlined.SyncProblem,
+            if (darkSurface) Color(0xFFF87171) else CrimsonAlert,
+            "Sync failed, tap to retry",
+            "Retrying synchronization..."
+        )
+    }
+
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val credentialManager = remember(context) { CredentialManager.create(context) }
+
+    IconButton(
+        onClick = {
+            if (!syncStatus.isConnected) {
+                onStatusHint("Connecting with your own Google account...")
+                onGoogleSignInClicked(
+                    context = context,
+                    credentialManager = credentialManager,
+                    onAuthSuccess = {
+                        onStatusHint("Live company sync connected.")
+                        onRetryClick()
+                    },
+                    onAuthError = { msg -> onStatusHint(msg) },
+                    scope = scope,
+                    onAuthCancelled = {}
+                )
+            } else if (state == SyncIndicatorState.FAILED || state == SyncIndicatorState.PENDING) {
+                onStatusHint(hintMessage)
+                onRetryClick()
+            } else {
+                onStatusHint(hintMessage)
+            }
+        },
+        modifier = modifier.testTag("sync_status_icon")
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = if (!syncStatus.isConnected) "Tap to connect company sync" else contentDesc,
+            tint = tint,
+            modifier = Modifier
+                .size(22.dp)
+                .rotate(rotationAngle)
+        )
+    }
+}
+
+/**
+ * Slim, privacy-safe one-tap banner shown ONLY when a device has not yet connected its own
+ * Google account to centralized company sync. Disappears automatically once connected.
+ * Strictly NEVER exposes any email address or backend credential details.
+ */
+@Composable
+fun ConnectOwnGoogleSyncBanner(
+    syncStatus: CloudSyncStatusUiState,
+    message: String,
+    onConnected: () -> Unit,
+    onError: (String) -> Unit,
+    darkSurface: Boolean = false,
+    modifier: Modifier = Modifier,
+) {
+    if (syncStatus.isConnected) return
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val credentialManager = remember(context) { CredentialManager.create(context) }
+    var isLoading by remember { mutableStateOf(false) }
+
+    Surface(
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag("connect_own_google_sync_banner"),
+        shape = RoundedCornerShape(12.dp),
+        color = if (darkSurface) Color(0xFF172554) else CobaltContainer.copy(alpha = 0.72f),
+        border = BorderStroke(
+            width = 1.dp,
+            color = if (darkSurface) CobaltBright.copy(alpha = 0.45f) else CobaltPrimary.copy(alpha = 0.35f)
+        )
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Outlined.CloudOff,
+                contentDescription = "Company sync paused",
+                tint = if (darkSurface) CobaltBright else CobaltPrimary,
+                modifier = Modifier.size(20.dp)
+            )
+            Text(
+                text = message,
+                style = MaterialTheme.typography.bodySmall,
+                color = if (darkSurface) Color(0xFFE2E8F0) else MaterialTheme.colorScheme.onSurface,
+                modifier = Modifier.weight(1f)
+            )
+            Button(
+                onClick = {
+                    isLoading = true
+                    onGoogleSignInClicked(
+                        context = context,
+                        credentialManager = credentialManager,
+                        onAuthSuccess = {
+                            isLoading = false
+                            onConnected()
+                        },
+                        onAuthError = { msg ->
+                            isLoading = false
+                            onError(msg)
+                        },
+                        scope = scope,
+                        onAuthCancelled = { isLoading = false }
+                    )
+                },
+                enabled = !isLoading,
+                shape = RoundedCornerShape(10.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = CobaltPrimary),
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .testTag("banner_connect_google_sync_button")
+            ) {
+                if (isLoading) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(16.dp),
+                        color = Color.White,
+                        strokeWidth = 2.dp
+                    )
+                } else {
+                    Text("Connect")
+                }
+            }
+        }
+    }
+}
+
+private data class Quad<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
+
+/**
  * Visible interactive "Sign in with Google" button for connecting real-time cross-phone cloud sync.
  */
 @Composable
@@ -271,7 +480,7 @@ fun CloudSyncGoogleSignInButton(
                 strokeWidth = 2.dp
             )
             Spacer(modifier = Modifier.width(8.dp))
-            Text("Connecting Cloud Sync...")
+            Text("Connecting...")
         } else {
             Icon(
                 imageVector = Icons.Outlined.Login,
@@ -285,9 +494,9 @@ fun CloudSyncGoogleSignInButton(
 }
 
 /**
- * Compact Cloud Sync Status Banner placed in Login / Admin / Supervisor views so every phone
- * clearly displays live cross-phone sync status, synced Supervisor & Shift Mobile counts,
- * and one-tap Sign in with Google or Sync Now controls.
+ * Privacy-safe compact Cloud Sync strip for Auth / pre-login setup.
+ * Strictly NEVER shows any email address, Super Admin identity, or internal backup details.
+ * Once connected, displays only the clean synchronization icon badge and minimal status label.
  */
 @Composable
 fun CloudSyncStatusCard(
@@ -298,126 +507,97 @@ fun CloudSyncStatusCard(
     onDisconnectCloudSync: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-    val credentialManager = remember(context) { CredentialManager.create(context) }
+    // Keep unused callback parameter signature-compatible for callers without exposing account management in non-Super Admin portals
+    val unusedDisconnect = onDisconnectCloudSync
+    val isConnected = syncStatus.isConnected
 
     Surface(
         modifier = modifier
             .fillMaxWidth()
             .testTag("cloud_sync_status_card"),
         shape = RoundedCornerShape(14.dp),
-        color = if (syncStatus.isConnected) EmeraldSoft else CobaltContainer.copy(alpha = 0.55f),
+        color = if (isConnected) EmeraldSoft.copy(alpha = 0.7f) else CobaltContainer.copy(alpha = 0.55f),
         border = BorderStroke(
             width = 1.dp,
-            color = if (syncStatus.isConnected) EmeraldLive.copy(alpha = 0.45f) else CobaltPrimary.copy(alpha = 0.35f)
+            color = if (isConnected) EmeraldLive.copy(alpha = 0.35f) else CobaltPrimary.copy(alpha = 0.3f)
         )
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+        if (!isConnected) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.weight(1f)
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Icon(
-                        imageVector = when {
-                            syncStatus.isSyncing -> Icons.Outlined.CloudSync
-                            syncStatus.isConnected -> Icons.Outlined.CloudDone
-                            else -> Icons.Outlined.CloudOff
-                        },
-                        contentDescription = "Cloud Sync Status",
-                        tint = if (syncStatus.isConnected) EmeraldLive else CobaltPrimary,
-                        modifier = Modifier.size(22.dp)
+                        imageVector = Icons.Outlined.CloudOff,
+                        contentDescription = "Cloud sync offline",
+                        tint = CobaltPrimary,
+                        modifier = Modifier.size(20.dp)
                     )
-                    Column {
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Text(
-                            text = if (syncStatus.isConnected) {
-                                "Live Multi-Phone Cloud Sync Active"
-                            } else {
-                                "Connect Multi-Phone Cloud Sync"
-                            },
-                            style = MaterialTheme.typography.titleSmall,
+                            text = "Automatic Company Sync (Use Your Own Google Account)",
+                            style = MaterialTheme.typography.labelLarge,
                             color = MaterialTheme.colorScheme.onSurface
                         )
                         Text(
-                            text = syncStatus.statusSummary,
+                            text = "Sign in once with this phone's own Google account. Admin's email is never required — updates sync automatically by Company Code.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
                 }
-            }
-
-            if (!syncStatus.errorMessage.isNullOrBlank()) {
-                Text(
-                    text = syncStatus.errorMessage,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.error
-                )
-            }
-
-            if (!syncStatus.isConnected) {
                 CloudSyncGoogleSignInButton(
                     onAuthSuccess = onGoogleAuthSuccess,
                     onAuthError = onGoogleAuthError,
-                    label = "Sign in with Google for Live Sync",
+                    label = "Continue with Your Google Account",
                     modifier = Modifier.fillMaxWidth()
                 )
-            } else {
+            }
+        } else {
+            val stateLabel = when (syncStatus.indicatorState) {
+                SyncIndicatorState.SYNCED -> "Synced"
+                SyncIndicatorState.SYNCING -> "Syncing..."
+                SyncIndicatorState.PENDING -> "Sync pending"
+                SyncIndicatorState.OFFLINE -> "Offline"
+                SyncIndicatorState.FAILED -> "Sync failed • Tap icon to retry"
+            }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    OutlinedButton(
+                    SyncStatusIconBadge(
+                        syncStatus = syncStatus,
+                        onRetryClick = onForceSyncNow
+                    )
+                    Text(
+                        text = stateLabel,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                }
+                if (unusedDisconnect != null && syncStatus.indicatorState == SyncIndicatorState.FAILED) {
+                    IconButton(
                         onClick = onForceSyncNow,
-                        enabled = !syncStatus.isSyncing,
-                        shape = RoundedCornerShape(10.dp),
-                        modifier = Modifier
-                            .weight(1f)
-                            .heightIn(min = 48.dp)
-                            .testTag("cloud_sync_now_button")
+                        modifier = Modifier.testTag("cloud_sync_now_button")
                     ) {
-                        if (syncStatus.isSyncing) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(16.dp),
-                                strokeWidth = 2.dp
-                            )
-                        } else {
-                            Icon(
-                                imageVector = Icons.Outlined.Sync,
-                                contentDescription = "Sync now",
-                                modifier = Modifier.size(16.dp)
-                            )
-                        }
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(if (syncStatus.isSyncing) "Syncing..." else "Sync Now")
-                    }
-                    if (onDisconnectCloudSync != null) {
-                        TextButton(
-                            onClick = {
-                                signOutCloudSync(
-                                    credentialManager = credentialManager,
-                                    scope = scope,
-                                    onBeforeSignOut = onDisconnectCloudSync
-                                )
-                            },
-                            modifier = Modifier
-                                .heightIn(min = 48.dp)
-                                .testTag("cloud_sync_disconnect_button")
-                        ) {
-                            Text("Switch Account")
-                        }
+                        Icon(
+                            imageVector = Icons.Outlined.Sync,
+                            contentDescription = "Retry synchronization",
+                            tint = CobaltPrimary
+                        )
                     }
                 }
             }

@@ -20,10 +20,13 @@ import com.example.data.local.SecureVault
 import com.example.data.local.SecurityAuditEntity
 import com.example.data.local.SyncState
 import com.example.data.local.UserRole
+import com.example.device.BulkQrImportPreview
 import com.example.device.GeneratedReportFile
 import com.example.device.HousekeepingNotificationHelper
 import com.example.device.HousekeepingPdfExporter
 import com.example.device.LocationEngine
+import com.example.device.QrBulkExporter
+import com.example.device.QrBulkImportEngine
 import com.example.device.QrCodeEngine
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
@@ -53,9 +56,20 @@ class HousekeepingRepository(
     private val housekeepingDao: HousekeepingDao,
     private val secureVault: SecureVault,
     private val locationEngine: LocationEngine,
-    private val pdfExporter: HousekeepingPdfExporter
+    private val pdfExporter: HousekeepingPdfExporter,
+    private val cloudSyncRepository: com.example.data.remote.FirestoreCloudSyncRepository? = null,
+    private val operationsSyncRepository: com.example.data.remote.CompanyOperationsSyncRepository? = null
 ) {
     private val dateKeyFormat = SimpleDateFormat("yyyy-MM-dd", Locale.US)
+    private val qrBulkExporter = QrBulkExporter(context)
+
+    private suspend fun syncDirectoryForCompany(employee: EmployeeEntity?, actorCode: String) {
+        val snap = secureVault.getSnapshot()
+        val cid = employee?.companyId?.takeIf { it.isNotBlank() } ?: snap.verifiedCompanyId ?: "comp-carelon"
+        val ccode = snap.verifiedCompanyCode?.takeIf { it.isNotBlank() } ?: "CARELONDTSS"
+        val cname = employee?.companyName?.takeIf { it.isNotBlank() } ?: snap.verifiedCompanyName ?: "Carelon"
+        cloudSyncRepository?.publishDirectoryForCompany(cid, ccode, cname, actorCode)
+    }
 
     val allZonesFlow: Flow<List<HousekeepingZoneEntity>> = housekeepingDao.observeAllZones()
     val allAssignmentsFlow: Flow<List<FloorAssignmentEntity>> = housekeepingDao.observeAllAssignments()
@@ -278,6 +292,7 @@ class HousekeepingRepository(
             areaName = areaName.trim()
         )
         housekeepingDao.upsertZone(zone)
+        operationsSyncRepository?.publishOrgStructure(actorCode = actorCode)
         officeOsDao.insertAuditLog(
             SecurityAuditEntity(
                 actorCode = actorCode,
@@ -356,6 +371,12 @@ class HousekeepingRepository(
         )
         housekeepingDao.upsertAssignment(entity)
         syncEmployeeAndActiveShiftLocation(emp, zone.floorName, zone.areaName, zone.building)
+        operationsSyncRepository?.publishFloorDeployments(
+            companyId = emp.companyId.ifBlank { null },
+            companyName = emp.companyName.ifBlank { null },
+            actorCode = actorCode
+        )
+        syncDirectoryForCompany(emp, actorCode)
         officeOsDao.insertAuditLog(
             SecurityAuditEntity(
                 actorCode = actorCode,
@@ -477,6 +498,12 @@ class HousekeepingRepository(
         )
         housekeepingDao.upsertAssignment(entity)
         syncEmployeeAndActiveShiftLocation(emp, cleanFloor, cleanArea, zone.building)
+        operationsSyncRepository?.publishFloorDeployments(
+            companyId = emp.companyId.ifBlank { null },
+            companyName = emp.companyName.ifBlank { null },
+            actorCode = actorCode
+        )
+        syncDirectoryForCompany(emp, actorCode)
 
         officeOsDao.insertAuditLog(
             SecurityAuditEntity(
@@ -559,6 +586,12 @@ class HousekeepingRepository(
         )
         housekeepingDao.upsertAssignment(updated)
         syncEmployeeAndActiveShiftLocation(newEmp, existingAssignment.floorName, existingAssignment.areaName, existingAssignment.building)
+        operationsSyncRepository?.publishFloorDeployments(
+            companyId = newEmp.companyId.ifBlank { null },
+            companyName = newEmp.companyName.ifBlank { null },
+            actorCode = actorCode
+        )
+        syncDirectoryForCompany(newEmp, actorCode)
         officeOsDao.insertAuditLog(
             SecurityAuditEntity(
                 actorCode = actorCode,
@@ -587,13 +620,20 @@ class HousekeepingRepository(
         )
         // Re-sync employee's primary floor/area to their remaining active assignment (if any) or clear
         val remaining = housekeepingDao.getActiveAssignmentsForEmployee(assignment.employeeId).firstOrNull()
-        officeOsDao.findEmployeeById(assignment.employeeId)?.let { emp ->
+        val empObj = officeOsDao.findEmployeeById(assignment.employeeId)
+        empObj?.let { emp ->
             if (remaining != null) {
                 syncEmployeeAndActiveShiftLocation(emp, remaining.floorName, remaining.areaName, remaining.building)
             } else {
                 syncEmployeeAndActiveShiftLocation(emp, "", "", emp.buildingName)
             }
         }
+        operationsSyncRepository?.publishFloorDeployments(
+            companyId = empObj?.companyId?.ifBlank { null },
+            companyName = empObj?.companyName?.ifBlank { null },
+            actorCode = actorCode
+        )
+        syncDirectoryForCompany(empObj, actorCode)
         officeOsDao.insertAuditLog(
             SecurityAuditEntity(
                 actorCode = actorCode,
@@ -683,6 +723,11 @@ class HousekeepingRepository(
                 optionalLng = optionalFix?.longitude
             )
             housekeepingDao.insertQrScan(scan)
+            operationsSyncRepository?.publishFloorDeployments(
+                companyId = employee.companyId.ifBlank { null },
+                companyName = employee.companyName.ifBlank { null },
+                actorCode = employee.employeeCode
+            )
             officeOsDao.insertAuditLog(
                 SecurityAuditEntity(
                     actorCode = employee.employeeCode,
@@ -699,6 +744,11 @@ class HousekeepingRepository(
             if (openScan != null && openScan.zoneId == zone.id) {
                 val closed = openScan.copy(checkOutAt = now, syncStatus = SyncState.PENDING)
                 housekeepingDao.updateQrScan(closed)
+                operationsSyncRepository?.publishFloorDeployments(
+                    companyId = employee.companyId.ifBlank { null },
+                    companyName = employee.companyName.ifBlank { null },
+                    actorCode = employee.employeeCode
+                )
                 officeOsDao.insertAuditLog(
                     SecurityAuditEntity(
                         actorCode = employee.employeeCode,
@@ -736,6 +786,11 @@ class HousekeepingRepository(
             optionalLng = optionalFix?.longitude
         )
         housekeepingDao.insertQrScan(scan)
+        operationsSyncRepository?.publishFloorDeployments(
+            companyId = employee.companyId.ifBlank { null },
+            companyName = employee.companyName.ifBlank { null },
+            actorCode = employee.employeeCode
+        )
         officeOsDao.insertAuditLog(
             SecurityAuditEntity(
                 actorCode = employee.employeeCode,
@@ -756,6 +811,11 @@ class HousekeepingRepository(
                 verifiedBySupervisorCode = supervisor.employeeCode,
                 syncStatus = SyncState.PENDING
             )
+        )
+        operationsSyncRepository?.publishFloorDeployments(
+            companyId = supervisor.companyId.ifBlank { null },
+            companyName = supervisor.companyName.ifBlank { null },
+            actorCode = supervisor.employeeCode
         )
         officeOsDao.insertAuditLog(
             SecurityAuditEntity(
@@ -821,6 +881,7 @@ class HousekeepingRepository(
             dueAt = dueAt
         )
         housekeepingDao.upsertComplaint(complaint)
+        operationsSyncRepository?.publishComplaintWithMedia(complaint, reporter.companyId.ifBlank { null })
 
         officeOsDao.insertAuditLog(
             SecurityAuditEntity(
@@ -873,6 +934,7 @@ class HousekeepingRepository(
             syncStatus = SyncState.PENDING
         )
         housekeepingDao.updateComplaint(updated)
+        operationsSyncRepository?.publishComplaintWithMedia(updated, employee.companyId.ifBlank { null })
 
         officeOsDao.insertAuditLog(
             SecurityAuditEntity(
@@ -922,6 +984,7 @@ class HousekeepingRepository(
             )
         }
         housekeepingDao.updateComplaint(updated)
+        operationsSyncRepository?.publishComplaintWithMedia(updated, supervisor.companyId.ifBlank { null })
 
         officeOsDao.insertAuditLog(
             SecurityAuditEntity(
@@ -968,6 +1031,7 @@ class HousekeepingRepository(
             )
         }
         housekeepingDao.updateComplaint(updated)
+        operationsSyncRepository?.publishComplaintWithMedia(updated, actor.companyId.ifBlank { null })
         officeOsDao.insertAuditLog(
             SecurityAuditEntity(
                 actorCode = actor.employeeCode,
@@ -998,5 +1062,168 @@ class HousekeepingRepository(
             complaints = housekeepingDao.getAllComplaintsSnapshot()
         )
         pdfExporter.writeBytesToUri(uri, bytes)
+    }
+
+    // -------------------------------------------------------------------------
+    // Bulk QR Code Import, Generation & High-Resolution ZIP / Printable PDF Export
+    // Strictly restricted to Admin & Super Admin roles (never Staff).
+    // -------------------------------------------------------------------------
+
+    private fun requireAdminQrPermission(actorRole: String) {
+        if (!actorRole.equals(UserRole.ADMIN, ignoreCase = true)) {
+            throw SecurityException("Only Administrators and Super Administrators can bulk import or export QR codes.")
+        }
+    }
+
+    suspend fun parseBulkQrImportUri(
+        actorRole: String,
+        uri: Uri,
+        sourceFileName: String,
+        defaultCompanyName: String
+    ): Result<BulkQrImportPreview> = withContext(Dispatchers.IO) {
+        runCatching {
+            requireAdminQrPermission(actorRole)
+            val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                ?: error("Unable to read the selected file.")
+            val existingZones = housekeepingDao.getAllZonesSnapshot()
+            QrBulkImportEngine.parseAndValidate(
+                fileBytes = bytes,
+                sourceFileName = sourceFileName,
+                existingZones = existingZones,
+                defaultCompanyName = defaultCompanyName
+            ).getOrThrow()
+        }
+    }
+
+    suspend fun commitBulkQrImport(
+        actorCode: String,
+        actorRole: String,
+        preview: BulkQrImportPreview
+    ): Result<List<HousekeepingZoneEntity>> = withContext(Dispatchers.IO) {
+        runCatching {
+            requireAdminQrPermission(actorRole)
+            val validRows = preview.validRows
+            if (validRows.isEmpty()) {
+                error("No valid new rows available to generate QR codes.")
+            }
+
+            // Re-verify live DB state to prevent any duplicate record race condition
+            val existingZones = housekeepingDao.getAllZonesSnapshot()
+            val existingQrSet = existingZones.map { it.qrCode.trim().uppercase(Locale.US) }.toMutableSet()
+            val existingLocSet = existingZones.map {
+                QrBulkImportEngine.locationFingerprint(it.building, it.floorName, it.wing, it.areaName)
+            }.toMutableSet()
+            var nextNumber = QrBulkImportEngine.computeNextQrNumber(existingQrSet)
+
+            val created = mutableListOf<HousekeepingZoneEntity>()
+            validRows.forEach { row ->
+                val locKey = QrBulkImportEngine.locationFingerprint(
+                    row.building,
+                    row.floorName,
+                    row.wing,
+                    row.areaName
+                )
+                if (locKey in existingLocSet) return@forEach
+
+                var finalQr = row.qrCode.trim().uppercase(Locale.US)
+                if (finalQr.isBlank() || finalQr in existingQrSet) {
+                    if (!row.wasQrAutoGenerated) return@forEach
+                    finalQr = QrBulkImportEngine.formatQrCode(nextNumber++)
+                    while (finalQr in existingQrSet) {
+                        finalQr = QrBulkImportEngine.formatQrCode(nextNumber++)
+                    }
+                }
+
+                val zone = HousekeepingZoneEntity(
+                    qrCode = finalQr,
+                    building = row.building.trim().ifBlank { HousekeepingCatalog.buildings.first() },
+                    floorName = row.floorName.trim(),
+                    wing = row.wing.trim().ifBlank { "Main Wing" },
+                    areaType = row.areaType.trim().ifBlank { "WORKSTATION" },
+                    areaName = row.areaName.trim()
+                )
+                housekeepingDao.upsertZone(zone)
+                existingQrSet.add(finalQr)
+                existingLocSet.add(locKey)
+                created.add(zone)
+            }
+
+            if (created.isEmpty()) {
+                error("All rows already exist as QR codes; no duplicate records were created.")
+            }
+
+            operationsSyncRepository?.publishOrgStructure(actorCode = actorCode)
+            officeOsDao.insertAuditLog(
+                SecurityAuditEntity(
+                    actorCode = actorCode,
+                    action = "BULK_QR_ZONES_IMPORTED",
+                    detail = "Bulk generated ${created.size} unique signed floor QR codes from '${preview.sourceFileName}' " +
+                        "(skipped ${preview.duplicateRows.size} duplicate, ${preview.missingRows.size} missing).",
+                    severity = "INFO"
+                )
+            )
+            created
+        }
+    }
+
+    suspend fun exportBulkQrZipForShare(
+        actorRole: String,
+        zones: List<HousekeepingZoneEntity>,
+        companyName: String
+    ): Result<Pair<GeneratedReportFile, Intent>> = withContext(Dispatchers.IO) {
+        runCatching {
+            requireAdminQrPermission(actorRole)
+            val report = qrBulkExporter.writeZipToCache(zones, companyName)
+            report to qrBulkExporter.createShareIntent(report)
+        }
+    }
+
+    suspend fun saveBulkQrZipToUri(
+        actorRole: String,
+        uri: Uri,
+        zones: List<HousekeepingZoneEntity>,
+        companyName: String
+    ): Result<Long> = withContext(Dispatchers.IO) {
+        runCatching {
+            requireAdminQrPermission(actorRole)
+            val bytes = qrBulkExporter.buildBulkZipBytes(zones, companyName)
+            qrBulkExporter.writeBytesToUri(uri, bytes).getOrThrow()
+        }
+    }
+
+    suspend fun exportBulkQrPdfForShare(
+        actorRole: String,
+        zones: List<HousekeepingZoneEntity>,
+        companyName: String
+    ): Result<Pair<GeneratedReportFile, Intent>> = withContext(Dispatchers.IO) {
+        runCatching {
+            requireAdminQrPermission(actorRole)
+            val report = qrBulkExporter.writePrintablePdfToCache(zones, companyName)
+            report to qrBulkExporter.createShareIntent(report)
+        }
+    }
+
+    suspend fun saveBulkQrPdfToUri(
+        actorRole: String,
+        uri: Uri,
+        zones: List<HousekeepingZoneEntity>,
+        companyName: String
+    ): Result<Long> = withContext(Dispatchers.IO) {
+        runCatching {
+            requireAdminQrPermission(actorRole)
+            val bytes = qrBulkExporter.buildPrintablePdfBytes(zones, companyName)
+            qrBulkExporter.writeBytesToUri(uri, bytes).getOrThrow()
+        }
+    }
+
+    suspend fun downloadBulkQrTemplateForShare(
+        actorRole: String,
+        companyName: String
+    ): Result<Pair<GeneratedReportFile, Intent>> = withContext(Dispatchers.IO) {
+        runCatching {
+            requireAdminQrPermission(actorRole)
+            val report = qrBulkExporter.writeTemplateXlsxToCache(companyName)
+            report to qrBulkExporter.createShareIntent(report)
+        }
     }
 }

@@ -39,9 +39,16 @@ class WorkplaceModeRepository(
     private val officeOsDao: OfficeOsDao,
     private val workplaceModeDao: WorkplaceModeDao,
     private val enterpriseDao: com.example.data.local.EnterprisePortalDao? = null,
-    private val cloudSyncRepository: com.example.data.remote.FirestoreCloudSyncRepository? = null
+    private val cloudSyncRepository: com.example.data.remote.FirestoreCloudSyncRepository? = null,
+    private val operationsSyncRepository: com.example.data.remote.CompanyOperationsSyncRepository? = null
 ) {
     private val dateKeyFormat = SimpleDateFormat("yyyy-MM-dd", Locale.US)
+
+    private suspend fun resolveCompanyCode(companyId: String): String {
+        val cleanId = companyId.trim().ifBlank { "comp-carelon" }
+        return enterpriseDao?.findCompanyById(cleanId)?.companyCode?.takeIf { it.isNotBlank() }
+            ?: "CARELONDTSS"
+    }
 
     val modeConfigFlow: Flow<WorkplaceModeConfigEntity> =
         workplaceModeDao.observeModeConfig().map { it ?: WorkplaceModeConfigEntity() }
@@ -155,6 +162,13 @@ class WorkplaceModeRepository(
             updatedAt = System.currentTimeMillis()
         )
         workplaceModeDao.upsertDutyRestrictionPolicy(saved)
+        val policyCid = admin.companyId.ifBlank { "comp-carelon" }
+        operationsSyncRepository?.publishDutyPolicy(
+            companyId = policyCid,
+            companyCode = resolveCompanyCode(policyCid),
+            companyName = admin.companyName.ifBlank { "Carelon" },
+            actorCode = admin.employeeCode
+        )
         officeOsDao.insertAuditLog(
             SecurityAuditEntity(
                 actorCode = admin.employeeCode,
@@ -201,6 +215,14 @@ class WorkplaceModeRepository(
                 remoteUnlockIssuedBy = admin.employeeCode,
                 remoteUnlockAt = now
             )
+        )
+        val unlockCid = targetEmployee.companyId.ifBlank { admin.companyId }.ifBlank { "comp-carelon" }
+        val unlockCname = targetEmployee.companyName.ifBlank { admin.companyName }.ifBlank { "Carelon" }
+        cloudSyncRepository?.publishAttendanceForCompany(
+            companyId = unlockCid,
+            companyCode = resolveCompanyCode(unlockCid),
+            companyName = unlockCname,
+            actorCode = admin.employeeCode
         )
         officeOsDao.insertAuditLog(
             SecurityAuditEntity(
@@ -288,6 +310,11 @@ class WorkplaceModeRepository(
                     ?.takeIf { it.isNotBlank() }
                     ?: "CARELONDTSS"
                 cloudSyncRepository.publishThemeForCompany(updated, companyCode)
+            } else {
+                cloudSyncRepository?.queuePendingTopic(
+                    com.example.data.remote.PendingSyncTopic.THEME,
+                    admin.employeeCode
+                )
             }
             officeOsDao.insertAuditLog(
                 SecurityAuditEntity(
@@ -348,14 +375,24 @@ class WorkplaceModeRepository(
             updatedAt = System.currentTimeMillis()
         )
         workplaceModeDao.upsertModeConfig(updated)
-        if (admin.companyId.isNotBlank()) {
-            val companyRowId = WorkplaceModeConfigEntity.companyRowId(admin.companyId)
-            workplaceModeDao.upsertModeConfig(
-                updated.copy(
-                    id = companyRowId,
-                    companyId = admin.companyId,
-                    companyName = admin.companyName.ifBlank { admin.companyId }
-                )
+        val targetCid = admin.companyId.ifBlank { "comp-carelon" }
+        val targetCname = admin.companyName.ifBlank { "Carelon" }
+        val companyRowId = WorkplaceModeConfigEntity.companyRowId(targetCid)
+        val companyScopedUpdated = updated.copy(
+            id = companyRowId,
+            companyId = targetCid,
+            companyName = targetCname
+        )
+        workplaceModeDao.upsertModeConfig(companyScopedUpdated)
+        if (cloudSyncRepository?.isCloudAuthenticated() == true) {
+            cloudSyncRepository.publishThemeForCompany(
+                config = companyScopedUpdated,
+                companyCode = resolveCompanyCode(targetCid)
+            )
+        } else {
+            cloudSyncRepository?.queuePendingTopic(
+                com.example.data.remote.PendingSyncTopic.THEME,
+                admin.employeeCode
             )
         }
         officeOsDao.insertAuditLog(
@@ -384,14 +421,34 @@ class WorkplaceModeRepository(
             return@withContext Result.failure(SecurityException("Administrator access required."))
         }
         val current = workplaceModeDao.getModeConfig() ?: WorkplaceModeConfigEntity()
-        workplaceModeDao.upsertModeConfig(
-            current.copy(
-                supervisorDutyPhotoAccess = enabled,
-                updatedByCode = admin.employeeCode,
-                updatedByName = admin.fullName,
-                updatedAt = System.currentTimeMillis()
-            )
+        val updatedGlobal = current.copy(
+            supervisorDutyPhotoAccess = enabled,
+            updatedByCode = admin.employeeCode,
+            updatedByName = admin.fullName,
+            updatedAt = System.currentTimeMillis()
         )
+        workplaceModeDao.upsertModeConfig(updatedGlobal)
+        val targetCid = admin.companyId.ifBlank { "comp-carelon" }
+        val targetCname = admin.companyName.ifBlank { "Carelon" }
+        val rowId = WorkplaceModeConfigEntity.companyRowId(targetCid)
+        val companyRow = (workplaceModeDao.getModeConfigById(rowId) ?: updatedGlobal).copy(
+            id = rowId,
+            companyId = targetCid,
+            companyName = targetCname,
+            supervisorDutyPhotoAccess = enabled,
+            updatedByCode = admin.employeeCode,
+            updatedByName = admin.fullName,
+            updatedAt = updatedGlobal.updatedAt
+        )
+        workplaceModeDao.upsertModeConfig(companyRow)
+        if (cloudSyncRepository?.isCloudAuthenticated() == true) {
+            cloudSyncRepository.publishThemeForCompany(companyRow, resolveCompanyCode(targetCid))
+        } else {
+            cloudSyncRepository?.queuePendingTopic(
+                com.example.data.remote.PendingSyncTopic.THEME,
+                admin.employeeCode
+            )
+        }
         officeOsDao.insertAuditLog(
             SecurityAuditEntity(
                 actorCode = admin.employeeCode,
@@ -417,6 +474,9 @@ class WorkplaceModeRepository(
             return@withContext Result.failure(SecurityException("Administrator access required."))
         }
         officeOsDao.updateSupervisorDutyPhotoPermission(supervisor.id, granted)
+        val cid = supervisor.companyId.ifBlank { admin.companyId }.ifBlank { "comp-carelon" }
+        val cname = supervisor.companyName.ifBlank { admin.companyName }.ifBlank { "Carelon" }
+        cloudSyncRepository?.publishDirectoryForCompany(cid, resolveCompanyCode(cid), cname, admin.employeeCode)
         officeOsDao.insertAuditLog(
             SecurityAuditEntity(
                 actorCode = admin.employeeCode,
@@ -439,6 +499,9 @@ class WorkplaceModeRepository(
             return@withContext Result.failure(SecurityException("Administrator access required."))
         }
         officeOsDao.updateSupervisorAuthorizedBuildings(supervisor.id, authorizedBuildings.trim())
+        val cid = supervisor.companyId.ifBlank { admin.companyId }.ifBlank { "comp-carelon" }
+        val cname = supervisor.companyName.ifBlank { admin.companyName }.ifBlank { "Carelon" }
+        cloudSyncRepository?.publishDirectoryForCompany(cid, resolveCompanyCode(cid), cname, admin.employeeCode)
         officeOsDao.insertAuditLog(
             SecurityAuditEntity(
                 actorCode = admin.employeeCode,
@@ -500,6 +563,10 @@ class WorkplaceModeRepository(
             filePath = storedPath
         )
         workplaceModeDao.insertDutyPhoto(photo)
+        operationsSyncRepository?.publishDutyPhotoWithMedia(
+            photo = photo,
+            companyId = employee.companyId.ifBlank { null }
+        )
         officeOsDao.insertAuditLog(
             SecurityAuditEntity(
                 actorCode = employee.employeeCode,
@@ -520,6 +587,10 @@ class WorkplaceModeRepository(
             }
             workplaceModeDao.deleteDutyPhotoById(photo.id)
             runCatching { File(photo.filePath).delete() }
+            operationsSyncRepository?.deleteCloudDutyPhoto(
+                photoId = photo.id,
+                companyId = admin.companyId.ifBlank { null }
+            )
             officeOsDao.insertAuditLog(
                 SecurityAuditEntity(
                     actorCode = admin.employeeCode,

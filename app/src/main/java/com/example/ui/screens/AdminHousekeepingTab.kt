@@ -1,5 +1,9 @@
 package com.example.ui.screens
 
+import android.net.Uri
+import android.provider.OpenableColumns
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -32,6 +36,7 @@ import androidx.compose.material.icons.outlined.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -52,6 +57,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -65,6 +71,8 @@ import com.example.data.local.HousekeepingZoneEntity
 import com.example.data.local.MovementAlertStatus
 import com.example.data.local.ShiftStatus
 import com.example.data.local.UserRole
+import com.example.ui.components.BulkQrImportPreviewDialog
+import com.example.ui.components.BulkQrOperationsCard
 import com.example.ui.components.EmptyLedgerCard
 import com.example.ui.components.MetricTile
 import com.example.ui.components.OfficeCard
@@ -116,6 +124,17 @@ fun AdminHousekeepingTab(
     ) -> Unit = { _, _, _, _ -> },
     onReassignEmployee: (assignment: FloorAssignmentEntity, newEmployeeId: String, reason: String) -> Unit,
     onUnassignEmployee: (assignment: FloorAssignmentEntity) -> Unit,
+    companyRequests: List<com.example.data.remote.SyncedStaffRequestRecord> = emptyList(),
+    onDecideOperationalRequest: (String, String, String) -> Unit = { _, _, _ -> },
+    activeCompanyName: String = "",
+    onPreviewBulkQrFile: (uri: Uri, fileName: String, companyName: String) -> Unit = { _, _, _ -> },
+    onConfirmBulkQrImport: () -> Unit = {},
+    onDismissBulkQrPreview: () -> Unit = {},
+    onDownloadBulkQrTemplate: (companyName: String) -> Unit = {},
+    onExportBulkQrZip: (zones: List<HousekeepingZoneEntity>, companyName: String) -> Unit = { _, _ -> },
+    onSaveBulkQrZipToUri: (uri: Uri, zones: List<HousekeepingZoneEntity>, companyName: String) -> Unit = { _, _, _ -> },
+    onExportBulkQrPdf: (zones: List<HousekeepingZoneEntity>, companyName: String) -> Unit = { _, _ -> },
+    onSaveBulkQrPdfToUri: (uri: Uri, zones: List<HousekeepingZoneEntity>, companyName: String) -> Unit = { _, _, _ -> },
     initialSubTab: Int = 0,
     modifier: Modifier = Modifier
 ) {
@@ -198,8 +217,18 @@ fun AdminHousekeepingTab(
             )
 
             3 -> AdminHkQrManagerSubTab(
+                adminRole = admin.role,
+                companyName = activeCompanyName.ifBlank { admin.companyName }.ifBlank { "KV Workplace" },
                 hkState = hkState,
-                onCreateZone = onCreateZone
+                onCreateZone = onCreateZone,
+                onPreviewBulkQrFile = onPreviewBulkQrFile,
+                onConfirmBulkQrImport = onConfirmBulkQrImport,
+                onDismissBulkQrPreview = onDismissBulkQrPreview,
+                onDownloadBulkQrTemplate = onDownloadBulkQrTemplate,
+                onExportBulkQrZip = onExportBulkQrZip,
+                onSaveBulkQrZipToUri = onSaveBulkQrZipToUri,
+                onExportBulkQrPdf = onExportBulkQrPdf,
+                onSaveBulkQrPdfToUri = onSaveBulkQrPdfToUri
             )
 
             else -> AdminMasterConfigSubTab(
@@ -223,7 +252,9 @@ fun AdminHousekeepingTab(
                         disabledFloorsCsv = disFloors,
                         disabledStaffCodesCsv = disStaff
                     )
-                }
+                },
+                companyRequests = companyRequests,
+                onDecideOperationalRequest = onDecideOperationalRequest
             )
         }
     }
@@ -946,9 +977,21 @@ private fun AdminHkAssignmentsSubTab(
 
 @Composable
 private fun AdminHkQrManagerSubTab(
+    adminRole: String,
+    companyName: String,
     hkState: HousekeepingUiState,
-    onCreateZone: (String, String, String, String, String, String) -> Unit
+    onCreateZone: (String, String, String, String, String, String) -> Unit,
+    onPreviewBulkQrFile: (uri: Uri, fileName: String, companyName: String) -> Unit,
+    onConfirmBulkQrImport: () -> Unit,
+    onDismissBulkQrPreview: () -> Unit,
+    onDownloadBulkQrTemplate: (companyName: String) -> Unit,
+    onExportBulkQrZip: (zones: List<HousekeepingZoneEntity>, companyName: String) -> Unit,
+    onSaveBulkQrZipToUri: (uri: Uri, zones: List<HousekeepingZoneEntity>, companyName: String) -> Unit,
+    onExportBulkQrPdf: (zones: List<HousekeepingZoneEntity>, companyName: String) -> Unit,
+    onSaveBulkQrPdfToUri: (uri: Uri, zones: List<HousekeepingZoneEntity>, companyName: String) -> Unit
 ) {
+    val context = LocalContext.current
+    val isAuthorizedAdmin = adminRole == UserRole.ADMIN
     var qrCode by rememberSaveable { mutableStateOf("QR009") }
     var building by rememberSaveable { mutableStateOf(HousekeepingCatalog.buildings.first()) }
     var floor by rememberSaveable { mutableStateOf("4th Floor") }
@@ -956,15 +999,98 @@ private fun AdminHkQrManagerSubTab(
     var areaType by rememberSaveable { mutableStateOf("RESTROOM") }
     var areaName by rememberSaveable { mutableStateOf("Ladies Restroom") }
     var previewZone by remember { mutableStateOf<HousekeepingZoneEntity?>(null) }
+    var selectedZoneIds by rememberSaveable { mutableStateOf<List<String>>(emptyList()) }
+
+    val activeZoneIds = remember(hkState.zones) { hkState.zones.map { it.id }.toSet() }
+    val cleanSelectedIds = remember(selectedZoneIds, activeZoneIds) {
+        selectedZoneIds.filter { it in activeZoneIds }
+    }
+    val selectedSet = remember(cleanSelectedIds) { cleanSelectedIds.toSet() }
+
+    fun resolveZonesForExport(): List<HousekeepingZoneEntity> {
+        return if (selectedSet.isNotEmpty()) {
+            hkState.zones.filter { it.id in selectedSet }
+        } else {
+            hkState.zones
+        }
+    }
+
+    val importFileLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri != null && isAuthorizedAdmin) {
+            val resolvedName = resolveDisplayFileName(context, uri)
+            onPreviewBulkQrFile(uri, resolvedName, companyName)
+        }
+    }
+
+    val saveZipLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/zip")
+    ) { uri: Uri? ->
+        if (uri != null && isAuthorizedAdmin) {
+            onSaveBulkQrZipToUri(uri, resolveZonesForExport(), companyName)
+        }
+    }
+
+    val savePdfLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/pdf")
+    ) { uri: Uri? ->
+        if (uri != null && isAuthorizedAdmin) {
+            onSaveBulkQrPdfToUri(uri, resolveZonesForExport(), companyName)
+        }
+    }
+
+    val exportTimestamp = remember { SimpleDateFormat("yyyyMMdd_HHmm", Locale.US) }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
+        if (isAuthorizedAdmin) {
+            item {
+                BulkQrOperationsCard(
+                    companyName = companyName,
+                    totalZonesCount = hkState.zones.size,
+                    selectedCount = cleanSelectedIds.size,
+                    lastImportedCount = hkState.lastBulkCreatedZoneIds.count { it in activeZoneIds },
+                    isBusy = hkState.isBusy,
+                    onPickImportFile = {
+                        importFileLauncher.launch(
+                            arrayOf(
+                                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                                "text/csv",
+                                "text/comma-separated-values",
+                                "text/tab-separated-values",
+                                "text/plain",
+                                "application/octet-stream",
+                                "*/*"
+                            )
+                        )
+                    },
+                    onDownloadTemplate = { onDownloadBulkQrTemplate(companyName) },
+                    onSelectAll = { selectedZoneIds = hkState.zones.map { it.id } },
+                    onClearSelection = { selectedZoneIds = emptyList() },
+                    onSelectLastImported = {
+                        selectedZoneIds = hkState.zones
+                            .filter { it.id in hkState.lastBulkCreatedZoneIds }
+                            .map { it.id }
+                    },
+                    onExportPdfShare = { onExportBulkQrPdf(resolveZonesForExport(), companyName) },
+                    onExportZipShare = { onExportBulkQrZip(resolveZonesForExport(), companyName) },
+                    onSavePdfDirect = {
+                        savePdfLauncher.launch("KV_Workplace_QR_Posters_${exportTimestamp.format(Date())}.pdf")
+                    },
+                    onSaveZipDirect = {
+                        saveZipLauncher.launch("KV_Workplace_QR_Bundle_${exportTimestamp.format(Date())}.zip")
+                    }
+                )
+            }
+        }
+
         item {
             OfficeCard {
-                Text("Generate Location QR Code", style = MaterialTheme.typography.titleMedium)
+                Text("Generate Single Location QR Code", style = MaterialTheme.typography.titleMedium)
                 Spacer(modifier = Modifier.height(8.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedTextField(
@@ -1031,12 +1157,23 @@ private fun AdminHkQrManagerSubTab(
         item {
             SectionHeader(
                 title = "Wall-Mounted Floor QR Codes (${hkState.zones.size})",
-                subtitle = "Tap any location to display & print its cryptographically signed QR poster"
+                subtitle = if (cleanSelectedIds.isNotEmpty()) {
+                    "${cleanSelectedIds.size} selected for targeted export • Tap any card to preview its QR poster"
+                } else {
+                    "Check boxes to select specific QR codes for export, or tap any card to preview & print"
+                }
             )
         }
 
         items(hkState.zones, key = { it.id }) { zone ->
+            val isSelected = zone.id in selectedSet
+            val isNewlyImported = zone.id in hkState.lastBulkCreatedZoneIds
             OfficeCard(
+                borderColor = when {
+                    isSelected -> CobaltPrimary
+                    isNewlyImported -> EmeraldLive.copy(alpha = 0.65f)
+                    else -> MaterialTheme.colorScheme.outlineVariant
+                },
                 modifier = Modifier.clickable { previewZone = zone }
             ) {
                 Row(
@@ -1044,19 +1181,50 @@ private fun AdminHkQrManagerSubTab(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = "${zone.qrCode} • ${zone.floorName} • ${zone.areaName}",
-                            style = MaterialTheme.typography.titleSmall.copy(fontFamily = JetBrainsMonoFontFamily),
-                            color = CobaltPrimary
+                    if (isAuthorizedAdmin) {
+                        Checkbox(
+                            checked = isSelected,
+                            onCheckedChange = { checked ->
+                                selectedZoneIds = if (checked) {
+                                    (cleanSelectedIds + zone.id).distinct()
+                                } else {
+                                    cleanSelectedIds.filterNot { it == zone.id }
+                                }
+                            },
+                            modifier = Modifier.testTag("qr_zone_select_${zone.qrCode}")
                         )
+                        Spacer(modifier = Modifier.width(4.dp))
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                text = "${zone.qrCode} • ${zone.floorName} • ${zone.areaName}",
+                                style = MaterialTheme.typography.titleSmall.copy(fontFamily = JetBrainsMonoFontFamily),
+                                color = CobaltPrimary,
+                                modifier = Modifier.weight(1f, fill = false)
+                            )
+                            if (isNewlyImported) {
+                                StatusPill(
+                                    label = "NEW",
+                                    containerColor = EmeraldSoft,
+                                    contentColor = EmeraldLive
+                                )
+                            }
+                        }
                         Text(
                             text = "${zone.building} • ${zone.wing} • ${zone.areaType}",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
-                    Icon(Icons.Outlined.QrCode2, contentDescription = "View QR poster for ${zone.qrCode}", tint = CobaltPrimary)
+                    Icon(
+                        Icons.Outlined.QrCode2,
+                        contentDescription = "View QR poster for ${zone.qrCode}",
+                        tint = CobaltPrimary
+                    )
                 }
             }
         }
@@ -1111,5 +1279,26 @@ private fun AdminHkQrManagerSubTab(
 
     previewZone?.let { zone ->
         QrWallPosterDialog(zone = zone, onDismiss = { previewZone = null })
+    }
+
+    val activePreview = hkState.bulkQrPreview
+    if (isAuthorizedAdmin && activePreview != null) {
+        BulkQrImportPreviewDialog(
+            preview = activePreview,
+            isBusy = hkState.isBusy,
+            onConfirmGenerate = onConfirmBulkQrImport,
+            onDismiss = onDismissBulkQrPreview
+        )
+    }
+}
+
+private fun resolveDisplayFileName(context: android.content.Context, uri: Uri): String {
+    return runCatching {
+        context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+            val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+            if (idx >= 0 && cursor.moveToFirst()) cursor.getString(idx) else null
+        }
+    }.getOrNull().orEmpty().ifBlank {
+        uri.lastPathSegment?.substringAfterLast('/') ?: "bulk_qr_upload.xlsx"
     }
 }

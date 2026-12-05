@@ -466,14 +466,16 @@ fun AdminWorkforceTab(
             )
         }
 
-        item(key = "supervisors_cloud_sync_card") {
-            CloudSyncStatusCard(
-                syncStatus = uiState.cloudSyncStatus,
-                onGoogleAuthSuccess = onGoogleAuthSuccess,
-                onGoogleAuthError = onGoogleAuthError,
-                onForceSyncNow = onForceSyncNow,
-                onDisconnectCloudSync = onDisconnectCloudSync
-            )
+        if (!uiState.cloudSyncStatus.isConnected) {
+            item(key = "supervisors_cloud_sync_card") {
+                CloudSyncStatusCard(
+                    syncStatus = uiState.cloudSyncStatus,
+                    onGoogleAuthSuccess = onGoogleAuthSuccess,
+                    onGoogleAuthError = onGoogleAuthError,
+                    onForceSyncNow = onForceSyncNow,
+                    onDisconnectCloudSync = null
+                )
+            }
         }
 
         items(uiState.supervisors, key = { it.id }) { sup ->
